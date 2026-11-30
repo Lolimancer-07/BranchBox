@@ -1,0 +1,38 @@
+[unix_http_server]
+file=/var/run/supervisor.sock
+chmod=0700
+
+[supervisord]
+nodaemon=true
+logfile=/dev/null
+logfile_maxbytes=0
+pidfile=/var/run/supervisord.pid
+user=root
+
+[rpcinterface:supervisor]
+supervisor.rpcinterface_factory=supervisor.rpcinterface:make_main_rpcinterface
+
+[supervisorctl]
+serverurl=unix:///var/run/supervisor.sock
+
+{% for svc in services %}
+[program:{{ svc.name }}]
+command=/usr/local/bin/bb-wrap {{ svc.name }} {{ svc.escaped_cmd }}
+directory={{ svc.cwd }}
+priority={{ svc.priority }}
+autostart=true
+autorestart=true
+startsecs=1
+startretries=15
+stopsignal=TERM
+stopwaitsecs=5
+stopasgroup=true
+killasgroup=true
+redirect_stderr=false
+stdout_logfile=/dev/fd/1
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/fd/2
+stderr_logfile_maxbytes=0
+{% if svc.env_line %}environment={{ svc.env_line }}
+{% endif %}
+{% endfor %}

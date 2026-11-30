@@ -1,0 +1,115 @@
+# syntax=docker/dockerfile:1
+FROM {{ prewarmed_base or "python:3.12-slim" }}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/app \
+    PIP_DEFAULT_TIMEOUT=120 \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+    NEXT_TELEMETRY_DISABLED=1
+
+{% if not prewarmed_has_supervisor or ((stack.has_c or stack.has_mosquitto) and not prewarmed_has_c_mosquitto) %}
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        supervisor \
+        {% if stack.has_c %}build-essential libmosquitto-dev libpaho-mqtt-dev {% endif %}\
+        {% if stack.has_mosquitto %}mosquitto mosquitto-clients {% endif %}\
+    && rm -rf /var/lib/apt/lists/*
+{% endif %}
+
+{% if stack.has_node and not prewarmed_has_node %}
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=node:22-bookworm-slim /usr/local/include/node /usr/local/include/node
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    {% if stack.node_package_manager == "pnpm" %}&& npm install -g pnpm --no-audit --no-fund \
+    {% elif stack.node_package_manager == "yarn" %}&& npm install -g yarn --no-audit --no-fund \
+    {% endif %}&& node --version && npm --version
+{% endif %}
+
+WORKDIR /app
+
+{% for req_file in stack.python_requirements_files %}
+COPY {{ req_file }} /app/{{ req_file }}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --disable-pip-version-check -r /app/{{ req_file }}
+{% endfor %}
+
+{% if stack.has_node %}
+{% set node_dir = "/app" if stack.node_workdir == "." else "/app/" + stack.node_workdir %}
+{% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
+{% set node_prefix = "" if stack.node_workdir == "." else stack.node_workdir + "/" %}
+{% if stack.node_is_monorepo %}
+COPY . /app
+{% else %}
+COPY {{ node_prefix }}package.json {{ node_prefix }}package-lock.json* {{ node_prefix }}pnpm-lock.yaml* {{ node_prefix }}pnpm-workspace.yaml* {{ node_prefix }}yarn.lock* {{ install_dir }}/
+{% endif %}
+{% if stack.node_package_manager == "pnpm" %}
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
+    cd {{ install_dir }} && (pnpm install --frozen-lockfile || pnpm install)
+{% elif stack.node_package_manager == "yarn" %}
+RUN --mount=type=cache,target=/usr/local/share/.cache/yarn \
+    cd {{ install_dir }} && (yarn install --frozen-lockfile || yarn install)
+{% else %}
+RUN --mount=type=cache,target=/root/.npm \
+    cd {{ install_dir }} && if [ -f package-lock.json ]; then npm ci --prefer-offline --no-audit --no-fund; else npm install --prefer-offline --no-audit --no-fund; fi
+{% endif %}
+{% endif %}
+
+{% if not (stack.has_node and stack.node_is_monorepo) %}
+COPY . /app
+{% endif %}
+
+{% for pkg in stack.python_editable_packages %}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --no-deps -e /app/{{ pkg }}
+{% endfor %}
+
+{% for svc in stack.services %}
+{% if svc.build_cmd %}
+RUN cd {{ svc.cwd }} && {{ svc.build_cmd }}
+{% endif %}
+{% endfor %}
+
+{% if stack.has_node and (stack.node_has_build_script or (stack.node_is_monorepo and stack.node_root_has_build_script)) %}
+{% set node_dir = "/app" if stack.node_workdir == "." else "/app/" + stack.node_workdir %}
+{% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
+{% set node_build_cmd = "pnpm run build" if stack.node_package_manager == "pnpm" else ("yarn build" if stack.node_package_manager == "yarn" else "npm run build") %}
+ARG NEXT_PUBLIC_API_URL=
+ARG NEXT_PUBLIC_WS_URL=
+ARG NEXT_PUBLIC_TELEMETRY_WS_URL=
+ARG NEXT_PUBLIC_MQTT_WS_URL=
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
+    NEXT_PUBLIC_WS_URL=${NEXT_PUBLIC_WS_URL} \
+    NEXT_PUBLIC_TELEMETRY_WS_URL=${NEXT_PUBLIC_TELEMETRY_WS_URL} \
+    NEXT_PUBLIC_MQTT_WS_URL=${NEXT_PUBLIC_MQTT_WS_URL}
+RUN --mount=type=cache,target={{ node_dir }}/.next/cache \
+    {% if stack.node_is_monorepo and stack.node_root_has_build_script %}(cd {{ install_dir }} && {{ node_build_cmd }}){% if stack.node_has_build_script and node_dir != install_dir %} || (cd {{ node_dir }} && {{ node_build_cmd }}){% endif %}{% else %}(cd {{ node_dir }} && {{ node_build_cmd }}){% endif %} || ( ( [ -f {{ node_dir }}/node_modules/.bin/next ] || [ -f {{ install_dir }}/node_modules/.bin/next ] ) && echo "[branchbox] WARN: next build failed; falling back to next dev runtime" && rm -rf {{ node_dir }}/.next )
+{% endif %}
+
+{% if not prewarmed_has_supervisor %}
+RUN printf '%s\n' \
+    '#!/bin/bash' \
+    'set -o pipefail' \
+    'TAG="$1"' \
+    'shift' \
+    'stdbuf -oL -eL /bin/bash -c "$*" 2>&1 | sed -u "s/^/[${TAG}] /"' \
+    > /usr/local/bin/bb-wrap && chmod +x /usr/local/bin/bb-wrap
+{% endif %}
+
+{% if stack.has_mosquitto %}
+COPY .branchbox/mosquitto.conf /etc/mosquitto/branchbox.conf
+{% endif %}
+COPY .branchbox/branchbox.conf /etc/supervisor/conf.d/branchbox.conf
+
+{% if exposed_ports %}
+EXPOSE {{ exposed_ports | join(" ") }}
+{% endif %}
+
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/branchbox.conf"]

@@ -1,0 +1,139 @@
+networks:
+  branchbox-net:
+    name: branchbox-net
+    driver: bridge
+
+services:
+  traefik:
+    image: traefik:v3
+    container_name: branchbox-traefik
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+    networks:
+      - branchbox-net
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: branchbox-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    networks:
+      - branchbox-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  orchestrator:
+    build:
+      context: ./apps/orchestrator
+      dockerfile: Dockerfile
+    container_name: branchbox-orchestrator
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      traefik:
+        condition: service_healthy
+    environment:
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      MAX_CONCURRENT_BUILDS: ${MAX_CONCURRENT_BUILDS:-1}
+      DOCKER_BUILDKIT: ${DOCKER_BUILDKIT:-1}
+      SANDBOX_TTL_MINUTES: ${SANDBOX_TTL_MINUTES:-15}
+      SANDBOX_IDLE_TTL_MINUTES: ${SANDBOX_IDLE_TTL_MINUTES:-15}
+      SANDBOX_MAX_LIFETIME_MINUTES: ${SANDBOX_MAX_LIFETIME_MINUTES:-60}
+      SANDBOX_BASE_DIR: ${SANDBOX_BASE_DIR:-/tmp/branchbox-sandboxes}
+      SANDBOX_MEM_LIMIT: ${SANDBOX_MEM_LIMIT:-512m}
+      SANDBOX_NANO_CPUS: ${SANDBOX_NANO_CPUS:-500000000}
+      SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT:-256}
+      SANDBOX_READINESS_TIMEOUT_SECONDS: ${SANDBOX_READINESS_TIMEOUT_SECONDS:-30}
+      SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runsc}
+      REQUIRE_GVISOR: ${REQUIRE_GVISOR:-true}
+      SANDBOX_NOFILE_SOFT: ${SANDBOX_NOFILE_SOFT:-1024}
+      SANDBOX_NOFILE_HARD: ${SANDBOX_NOFILE_HARD:-2048}
+      MAX_REPO_SIZE_MB: ${MAX_REPO_SIZE_MB:-250}
+      CLONE_TIMEOUT_SECONDS: ${CLONE_TIMEOUT_SECONDS:-60}
+      BUILD_TIMEOUT_SECONDS: ${BUILD_TIMEOUT_SECONDS:-300}
+      DISK_GC_THRESHOLD_PERCENT: ${DISK_GC_THRESHOLD_PERCENT:-75}
+      DISK_MONITOR_PATH: ${DISK_MONITOR_PATH:-/}
+      DISK_BUILDER_KEEP_STORAGE: ${DISK_BUILDER_KEEP_STORAGE:-15GB}
+      RESOURCE_MONITOR_INTERVAL_SECONDS: ${RESOURCE_MONITOR_INTERVAL_SECONDS:-3}
+      ACTIVITY_HEARTBEAT_SECONDS: ${ACTIVITY_HEARTBEAT_SECONDS:-30}
+      ALLOW_LOCAL_FIXTURES: ${ALLOW_LOCAL_FIXTURES:-false}
+      BRANCHBOX_NETWORK: ${BRANCHBOX_NETWORK:-branchbox-net}
+      BRANCHBOX_DOMAIN: ${BRANCHBOX_DOMAIN:-localtest.me}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      ORCHESTRATOR_HOST: ${ORCHESTRATOR_HOST:-0.0.0.0}
+      ORCHESTRATOR_PORT: ${ORCHESTRATOR_PORT:-8000}
+      TAP_IMAGE: ${TAP_IMAGE:-branchbox-tap:latest}
+      TAP_MEM_LIMIT: ${TAP_MEM_LIMIT:-64m}
+      TAP_NANO_CPUS: ${TAP_NANO_CPUS:-200000000}
+      TAP_PIDS_LIMIT: ${TAP_PIDS_LIMIT:-64}
+      TAP_MAX_CAPTURE_BYTES: ${TAP_MAX_CAPTURE_BYTES:-65536}
+      CORRELATION_WINDOW_MS: ${CORRELATION_WINDOW_MS:-2500}
+    ports:
+      - "${ORCHESTRATOR_PORT:-8000}:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/branchbox-sandboxes:/tmp/branchbox-sandboxes
+    networks:
+      - branchbox-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=branchbox-net"
+      - "traefik.http.routers.branchbox-api.rule=(Host(`branchbox.localtest.me`) || Host(`localhost`) || Host(`127.0.0.1`)) && (PathPrefix(`/api`) || PathPrefix(`/ws`) || Path(`/health`))"
+      - "traefik.http.routers.branchbox-api.entrypoints=web"
+      - "traefik.http.routers.branchbox-api.priority=100"
+      - "traefik.http.services.branchbox-api.loadbalancer.server.port=8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+    container_name: branchbox-web
+    restart: unless-stopped
+    depends_on:
+      orchestrator:
+        condition: service_healthy
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+      ORCHESTRATOR_INTERNAL_URL: ${ORCHESTRATOR_INTERNAL_URL:-http://orchestrator:8000}
+    ports:
+      - "${WEB_PORT:-3002}:3000"
+    networks:
+      - branchbox-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=branchbox-net"
+      - "traefik.http.routers.branchbox-web.rule=Host(`branchbox.localtest.me`) || Host(`localhost`) || Host(`127.0.0.1`)"
+      - "traefik.http.routers.branchbox-web.entrypoints=web"
+      - "traefik.http.routers.branchbox-web.priority=10"
+      - "traefik.http.services.branchbox-web.loadbalancer.server.port=3000"
+
+  tap-sidecar:
+    build:
+      context: ./apps/tap-sidecar
+      dockerfile: Dockerfile
+    image: branchbox-tap:latest
+    profiles: ["build"]

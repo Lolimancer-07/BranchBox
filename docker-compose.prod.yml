@@ -1,0 +1,179 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+networks:
+  branchbox-net:
+    name: branchbox-net
+    driver: bridge
+
+volumes:
+  letsencrypt:
+    name: branchbox-letsencrypt
+  snapshot-data:
+    name: branchbox-snapshot-data
+  redis-data:
+    name: branchbox-redis-data
+
+services:
+  traefik:
+    image: traefik:v3
+    container_name: branchbox-traefik
+    restart: unless-stopped
+    logging: *default-logging
+    env_file:
+      - path: .env.prod
+        required: false
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required in .env.prod}
+      ACME_DNS_PROVIDER: ${ACME_DNS_PROVIDER:-cloudflare}
+      CF_DNS_API_TOKEN: ${CF_DNS_API_TOKEN:-}
+      CF_API_EMAIL: ${CF_API_EMAIL:-}
+      CF_API_KEY: ${CF_API_KEY:-}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mkdir -p /letsencrypt
+        touch /letsencrypt/acme.json
+        chmod 600 /letsencrypt/acme.json
+        EMAIL_VAL="$${ACME_EMAIL:?ACME_EMAIL must be set}"
+        PROV_VAL="$${ACME_DNS_PROVIDER:-cloudflare}"
+        sed -e "s|\$${ACME_EMAIL}|$${EMAIL_VAL}|g" \
+            -e "s|\$${ACME_DNS_PROVIDER:-cloudflare}|$${PROV_VAL}|g" \
+            /etc/traefik/traefik.prod.yml > /tmp/traefik.resolved.yml
+        exec traefik --configFile=/tmp/traefik.resolved.yml
+    ports:
+      - "80:80"
+      - "443:443"
+      # Bound exclusively to localhost for SSH tunnel inspection; never exposed publicly
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik/traefik.prod.yml:/etc/traefik/traefik.prod.yml:ro
+      - ./traefik/traefik.dynamic.prod.yml:/etc/traefik/traefik.dynamic.prod.yml:ro
+      - letsencrypt:/letsencrypt
+    networks:
+      - branchbox-net
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping", "--configFile=/tmp/traefik.resolved.yml"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: branchbox-redis
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["redis-server", "--appendonly", "yes", "--save", "60 1"]
+    volumes:
+      - redis-data:/data
+    networks:
+      - branchbox-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  orchestrator:
+    build:
+      context: ./apps/orchestrator
+      dockerfile: Dockerfile
+    container_name: branchbox-orchestrator
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      redis:
+        condition: service_healthy
+      traefik:
+        condition: service_healthy
+    env_file:
+      - path: .env.prod
+        required: false
+    environment:
+      BASE_DOMAIN: ${BASE_DOMAIN:?BASE_DOMAIN is required in .env.prod}
+      PUBLIC_SCHEME: ${PUBLIC_SCHEME:-https}
+      BRANCHBOX_DOMAIN: ${BASE_DOMAIN:?BASE_DOMAIN is required in .env.prod}
+      MAX_CONCURRENT_BUILDS: ${MAX_CONCURRENT_BUILDS:-4}
+      MAX_ACTIVE_SESSIONS: ${MAX_ACTIVE_SESSIONS:-8}
+      RATE_LIMIT_SESSIONS_PER_HOUR: ${RATE_LIMIT_SESSIONS_PER_HOUR:-5}
+      ADMIN_BYPASS_TOKEN: ${ADMIN_BYPASS_TOKEN:-}
+      SNAPSHOT_DB_PATH: ${SNAPSHOT_DB_PATH:-/data/branchbox.db}
+      TRAEFIK_API_URL: ${TRAEFIK_API_URL:-http://traefik:8080}
+      TRAEFIK_PROXY_URL: ${TRAEFIK_PROXY_URL:-https://traefik:443}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runsc}
+      REQUIRE_GVISOR: ${REQUIRE_GVISOR:-true}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/branchbox-sandboxes:/tmp/branchbox-sandboxes
+      - snapshot-data:/data
+    networks:
+      - branchbox-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=branchbox-net"
+      - "traefik.http.routers.branchbox-api.rule=Host(`${BASE_DOMAIN}`) && (PathPrefix(`/api`) || PathPrefix(`/ws`) || Path(`/health`))"
+      - "traefik.http.routers.branchbox-api.entrypoints=websecure"
+      - "traefik.http.routers.branchbox-api.tls=true"
+      - "traefik.http.routers.branchbox-api.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.branchbox-api.priority=100"
+      - "traefik.http.services.branchbox-api.loadbalancer.server.port=8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile.prod
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+    container_name: branchbox-web
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      orchestrator:
+        condition: service_healthy
+    env_file:
+      - path: .env.prod
+        required: false
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+      ORCHESTRATOR_INTERNAL_URL: ${ORCHESTRATOR_INTERNAL_URL:-http://orchestrator:8000}
+    networks:
+      - branchbox-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=branchbox-net"
+      - "traefik.http.routers.web-root.rule=Host(`${BASE_DOMAIN}`)"
+      - "traefik.http.routers.web-root.entrypoints=websecure"
+      - "traefik.http.routers.web-root.tls=true"
+      - "traefik.http.routers.web-root.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.web-root.tls.domains[0].main=${BASE_DOMAIN}"
+      - "traefik.http.routers.web-root.tls.domains[0].sans=*.${BASE_DOMAIN}"
+      - "traefik.http.routers.web-root.priority=10"
+      - "traefik.http.services.web-root.loadbalancer.server.port=3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  tap-sidecar:
+    build:
+      context: ./apps/tap-sidecar
+      dockerfile: Dockerfile
+    image: branchbox-tap:latest
+    profiles: ["build"]

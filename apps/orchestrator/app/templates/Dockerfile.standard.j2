@@ -1,0 +1,84 @@
+# syntax=docker/dockerfile:1
+{% if stack.has_python and not stack.has_node %}
+FROM {{ prewarmed_base or "python:3.12-slim" }}
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PYTHONPATH=/app \
+    PORT={{ primary_port }} \
+    HOST=0.0.0.0
+
+WORKDIR /app
+
+{% for req_file in stack.python_requirements_files %}
+COPY {{ req_file }} /app/{{ req_file }}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --disable-pip-version-check -r /app/{{ req_file }}
+{% endfor %}
+
+COPY . /app
+
+{% for pkg in stack.python_editable_packages %}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --disable-pip-version-check --no-deps -e /app/{{ pkg }}
+{% endfor %}
+
+EXPOSE {{ primary_port }}
+CMD ["/bin/bash", "-c", {{ start_cmd_json }}]
+{% else %}
+FROM {{ prewarmed_base or "node:22-bookworm-slim" }}
+
+ENV NEXT_TELEMETRY_DISABLED=1 \
+    NPM_CONFIG_AUDIT=false \
+    NPM_CONFIG_FUND=false \
+    NPM_CONFIG_UPDATE_NOTIFIER=false \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+    PORT={{ primary_port }} \
+    HOST=0.0.0.0 \
+    HOSTNAME=0.0.0.0
+
+WORKDIR /app
+
+{% if not prewarmed_has_node %}
+{% if stack.node_package_manager == "pnpm" %}
+RUN --mount=type=cache,target=/root/.npm npm install -g pnpm --prefer-offline --no-audit --no-fund
+{% elif stack.node_package_manager == "yarn" %}
+RUN command -v yarn >/dev/null 2>&1 || npm install -g yarn --prefer-offline --no-audit --no-fund
+{% endif %}
+{% endif %}
+
+{% set node_dir = "/app" if stack.node_workdir == "." else "/app/" + stack.node_workdir %}
+{% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
+{% set node_prefix = "" if stack.node_workdir == "." else stack.node_workdir + "/" %}
+{% if stack.node_is_monorepo %}
+COPY . /app
+{% else %}
+COPY {{ node_prefix }}package.json {{ node_prefix }}package-lock.json* {{ node_prefix }}pnpm-lock.yaml* {{ node_prefix }}pnpm-workspace.yaml* {{ node_prefix }}yarn.lock* {{ install_dir }}/
+{% endif %}
+
+{% if stack.node_package_manager == "pnpm" %}
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
+    cd {{ install_dir }} && (pnpm install --frozen-lockfile || pnpm install)
+{% elif stack.node_package_manager == "yarn" %}
+RUN --mount=type=cache,target=/usr/local/share/.cache/yarn \
+    cd {{ install_dir }} && (yarn install --frozen-lockfile || yarn install)
+{% else %}
+RUN --mount=type=cache,target=/root/.npm \
+    cd {{ install_dir }} && if [ -f package-lock.json ]; then npm ci --prefer-offline --no-audit --no-fund; else npm install --prefer-offline --no-audit --no-fund; fi
+{% endif %}
+
+{% if not stack.node_is_monorepo %}
+COPY . /app
+{% endif %}
+
+{% if stack.node_has_build_script or (stack.node_is_monorepo and stack.node_root_has_build_script) %}
+{% set node_build_cmd = "pnpm run build" if stack.node_package_manager == "pnpm" else ("yarn build" if stack.node_package_manager == "yarn" else "npm run build") %}
+RUN --mount=type=cache,target={{ node_dir }}/.next/cache \
+    {% if stack.node_is_monorepo and stack.node_root_has_build_script %}(cd {{ install_dir }} && {{ node_build_cmd }}){% if stack.node_has_build_script and node_dir != install_dir %} || (cd {{ node_dir }} && {{ node_build_cmd }}){% endif %}{% else %}(cd {{ node_dir }} && {{ node_build_cmd }}){% endif %} || ( ( [ -f {{ node_dir }}/node_modules/.bin/next ] || [ -f {{ install_dir }}/node_modules/.bin/next ] ) && echo "[branchbox] WARN: next build failed; falling back to next dev runtime" && rm -rf {{ node_dir }}/.next )
+{% endif %}
+
+WORKDIR {{ node_dir }}
+EXPOSE {{ primary_port }}
+CMD ["/bin/sh", "-c", {{ start_cmd_json }}]
+{% endif %}

@@ -1,0 +1,629 @@
+import asyncio
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import PurePosixPath
+import re
+import secrets
+import signal
+import time
+from typing import Any
+
+from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
+from multidict import CIMultiDict
+from redis.asyncio import Redis
+
+HOP_BY_HOP_REQUEST_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+}
+
+HOP_BY_HOP_RESPONSE_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-encoding",
+    "content-length",
+    "x-frame-options",
+}
+
+STATIC_EXTENSIONS = {
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".css",
+    ".map",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".ico",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+    ".otf",
+    ".wasm",
+}
+
+STATIC_PREFIXES = ("/_next/static/", "/static/", "/assets/")
+FRAME_ANCESTORS_RE = re.compile(r"(?:^|;)\s*frame-ancestors[^;]*", re.IGNORECASE)
+ALLOWED_FRAME_ANCESTORS = (
+    "frame-ancestors 'self' http://localhost:3000 http://localhost:3001 http://localhost:3002 "
+    "http://127.0.0.1:3000 http://127.0.0.1:3001 http://127.0.0.1:3002 "
+    "http://localhost:* http://127.0.0.1:* http://*.localtest.me"
+)
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+UPSTREAM_HOST = os.environ.get("UPSTREAM_HOST", "app").strip() or "app"
+UPSTREAM_PORT = _env_int("UPSTREAM_PORT", 3000)
+LISTEN_PORT = _env_int("LISTEN_PORT", 8081)
+SESSION_ID = os.environ.get("SESSION_ID", "unknown").strip()
+BRANCH_NAME = os.environ.get("BRANCH_NAME", "").strip()
+BRANCH_SLUG = os.environ.get("BRANCH_SLUG", "unknown").strip()
+REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0").strip()
+MAX_CAPTURE_BYTES = _env_int("MAX_CAPTURE_BYTES", 65536)
+STREAM_MAXLEN = _env_int("STREAM_MAXLEN", 500)
+WS_THROTTLE_SECONDS = float(os.environ.get("WS_THROTTLE_SECONDS", "0.1"))
+ACTIVITY_HEARTBEAT_SECONDS = float(os.environ.get("ACTIVITY_HEARTBEAT_SECONDS", "30"))
+
+
+def parse_port_mappings() -> list[tuple[int, int]]:
+    mappings: list[tuple[int, int]] = [(LISTEN_PORT, UPSTREAM_PORT)]
+    seen_listen = {LISTEN_PORT}
+
+    sec_listen = _env_int("SECONDARY_LISTEN_PORT", 8082)
+    sec_upstream = _env_int("SECONDARY_UPSTREAM_PORT", 0)
+    if sec_upstream > 0 and sec_listen not in seen_listen:
+        mappings.append((sec_listen, sec_upstream))
+        seen_listen.add(sec_listen)
+
+    extra_raw = os.environ.get("EXTRA_PORT_MAPPINGS", "").strip()
+    if extra_raw:
+        for item in extra_raw.split(","):
+            item = item.strip()
+            if ":" not in item:
+                continue
+            left, right = item.split(":", 1)
+            try:
+                lp = int(left.strip())
+                up = int(right.strip())
+            except ValueError:
+                continue
+            if lp > 0 and up > 0 and lp not in seen_listen:
+                mappings.append((lp, up))
+                seen_listen.add(lp)
+
+    return mappings
+
+
+def sanitize_csp(value: str) -> str:
+    cleaned = FRAME_ANCESTORS_RE.sub("", value).strip().strip(";").strip()
+    if cleaned:
+        return f"{cleaned}; {ALLOWED_FRAME_ANCESTORS}"
+    return ALLOWED_FRAME_ANCESTORS
+
+
+def is_static_noise(path: str, status_code: int, correlation_id: str | None) -> bool:
+    if correlation_id or status_code >= 400:
+        return False
+    if path == "/favicon.ico" or any(path.startswith(prefix) for prefix in STATIC_PREFIXES):
+        return True
+    suffix = PurePosixPath(path).suffix.lower()
+    return suffix in STATIC_EXTENSIONS
+
+
+def should_capture_http(
+    path: str,
+    status_code: int,
+    content_type: str,
+    correlation_id: str | None,
+) -> bool:
+    if is_static_noise(path, status_code, correlation_id):
+        return False
+    if correlation_id or status_code >= 400:
+        return True
+    ct = content_type.lower()
+    if not ct:
+        return True
+    return any(
+        token in ct
+        for token in (
+            "application/json",
+            "+json",
+            "text/plain",
+            "text/html",
+            "application/xml",
+            "text/xml",
+            "text/csv",
+        )
+    )
+
+
+def decode_payload(
+    raw_bytes: bytes,
+    content_type: str,
+    max_bytes: int,
+) -> tuple[Any, str | None, bool]:
+    truncated = len(raw_bytes) > max_bytes
+    sliced = raw_bytes[:max_bytes] if truncated else raw_bytes
+    if not sliced:
+        return None, None, truncated
+
+    try:
+        text = sliced.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, f"<binary {len(raw_bytes)} bytes>", True
+
+    ct = content_type.lower()
+    stripped = text.lstrip()
+    looks_json = (
+        "json" in ct
+        or (not truncated and (stripped.startswith("{") or stripped.startswith("[")))
+    )
+    if looks_json and not truncated:
+        try:
+            return json.loads(text), None, False
+        except (ValueError, TypeError):
+            pass
+
+    return None, text, truncated
+
+
+def extract_ws_topic(parsed_json: Any, fallback_path: str) -> str:
+    if isinstance(parsed_json, dict):
+        for key in ("topic", "event", "type", "channel", "name"):
+            val = parsed_json.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:128]
+    return fallback_path or "/"
+
+
+def try_decode_mqtt_publish(data: bytes) -> tuple[str | None, bytes | None]:
+    """Decode MQTT 3.1.1/5.0 PUBLISH packet bytes if valid, else (None, None)."""
+    if len(data) < 4:
+        return None, None
+    packet_type = data[0] & 0xF0
+    if packet_type != 0x30:
+        return None, None
+
+    idx = 1
+    multiplier = 1
+    rem_len = 0
+    while idx < len(data) and idx <= 4:
+        encoded = data[idx]
+        idx += 1
+        rem_len += (encoded & 0x7F) * multiplier
+        multiplier *= 128
+        if (encoded & 0x80) == 0:
+            break
+    else:
+        return None, None
+
+    if idx + 2 > len(data):
+        return None, None
+    topic_len = (data[idx] << 8) | data[idx + 1]
+    idx += 2
+    if topic_len <= 0 or idx + topic_len > len(data):
+        return None, None
+
+    try:
+        topic = data[idx : idx + topic_len].decode("utf-8")
+    except UnicodeDecodeError:
+        return None, None
+    idx += topic_len
+
+    qos = (data[0] >> 1) & 0x03
+    if qos > 0:
+        if idx + 2 > len(data):
+            return None, None
+        idx += 2
+
+    payload = data[idx:]
+    return topic, payload
+
+
+class TapState:
+    def __init__(self) -> None:
+        self.redis: Redis = Redis.from_url(REDIS_URL, decode_responses=True)
+        self.http_client: ClientSession = ClientSession(
+            auto_decompress=True,
+            timeout=ClientTimeout(total=60, connect=10),
+        )
+        self.stream_key = f"branchbox:tap:{SESSION_ID}:{BRANCH_SLUG}"
+        self.activity_key = f"branchbox:activity:{SESSION_ID}"
+        self.pending_tasks: set[asyncio.Task[None]] = set()
+        self.ws_last_emit: dict[str, float] = {}
+        self.last_activity_report: float = 0.0
+
+    async def close(self) -> None:
+        if self.pending_tasks:
+            await asyncio.gather(*list(self.pending_tasks), return_exceptions=True)
+        await self.http_client.close()
+        await self.redis.aclose()
+
+    def touch_activity_async(self) -> None:
+        if SESSION_ID == "unknown":
+            return
+        now = time.monotonic()
+        if (now - self.last_activity_report) < ACTIVITY_HEARTBEAT_SECONDS:
+            return
+        if len(self.pending_tasks) >= 256:
+            return
+        self.last_activity_report = now
+        task = asyncio.create_task(self._push_activity_heartbeat())
+        self.pending_tasks.add(task)
+        task.add_done_callback(self.pending_tasks.discard)
+
+    async def _push_activity_heartbeat(self) -> None:
+        try:
+            await self.redis.set(
+                self.activity_key,
+                datetime.now(timezone.utc).isoformat(),
+                ex=7200,
+            )
+        except Exception:
+            pass
+
+    def emit_event_async(self, event: dict[str, Any]) -> None:
+        if len(self.pending_tasks) >= 256:
+            return
+        task = asyncio.create_task(self._push_to_redis(event))
+        self.pending_tasks.add(task)
+        task.add_done_callback(self.pending_tasks.discard)
+
+    async def _push_to_redis(self, event: dict[str, Any]) -> None:
+        try:
+            raw = json.dumps(event, separators=(",", ":"), default=str)
+            await self.redis.xadd(
+                self.stream_key,
+                {"event": raw},
+                maxlen=STREAM_MAXLEN,
+                approximate=True,
+            )
+        except Exception:
+            pass
+
+    def allow_ws_tap(self, topic: str) -> bool:
+        now = time.monotonic()
+        last = self.ws_last_emit.get(topic, 0.0)
+        if now - last < WS_THROTTLE_SECONDS:
+            return False
+        self.ws_last_emit[topic] = now
+        if len(self.ws_last_emit) > 512:
+            oldest_key = min(self.ws_last_emit, key=self.ws_last_emit.get)  # type: ignore[arg-type]
+            self.ws_last_emit.pop(oldest_key, None)
+        return True
+
+
+def build_event(
+    *,
+    channel: str,
+    method: str,
+    path: str,
+    topic: str | None = None,
+    status_code: int | None = None,
+    latency_ms: float = 0.0,
+    correlation_id: str | None = None,
+    content_type: str | None = None,
+    payload_json: Any = None,
+    payload_text: str | None = None,
+    truncated: bool = False,
+) -> dict[str, Any]:
+    return {
+        "event_id": secrets.token_hex(6),
+        "session_id": SESSION_ID,
+        "branch_slug": BRANCH_SLUG,
+        "branch_name": BRANCH_NAME,
+        "channel": channel,
+        "method": method,
+        "path": path,
+        "topic": topic,
+        "status_code": status_code,
+        "latency_ms": latency_ms,
+        "correlation_id": correlation_id,
+        "content_type": content_type,
+        "payload_json": payload_json,
+        "payload_text": payload_text,
+        "truncated": truncated,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def make_proxy_handler(state: TapState, upstream_port: int):
+    async def handle_ws(request: web.Request) -> web.StreamResponse:
+        raw_proto = request.headers.get("Sec-WebSocket-Protocol", "")
+        protocols = [p.strip() for p in raw_proto.split(",") if p.strip()]
+
+        fwd_headers: dict[str, str] = {}
+        for k, v in request.headers.items():
+            kl = k.lower()
+            if kl in HOP_BY_HOP_REQUEST_HEADERS or kl.startswith("sec-websocket-"):
+                continue
+            fwd_headers[k] = v
+
+        ws_url = f"ws://{UPSTREAM_HOST}:{upstream_port}{request.raw_path}"
+        try:
+            upstream_ws = await state.http_client.ws_connect(
+                ws_url,
+                protocols=protocols,
+                headers=fwd_headers,
+                heartbeat=20.0,
+            )
+        except Exception as exc:
+            return web.Response(status=502, text=f"Upstream WebSocket failed: {exc}")
+
+        selected_protocols = [upstream_ws.protocol] if upstream_ws.protocol else ()
+        client_ws = web.WebSocketResponse(protocols=selected_protocols, heartbeat=20.0)
+        await client_ws.prepare(request)
+
+        req_path = request.path or "/"
+        state.touch_activity_async()
+
+        async def client_to_upstream() -> None:
+            async for msg in client_ws:
+                if msg.type == WSMsgType.TEXT:
+                    state.touch_activity_async()
+                    await upstream_ws.send_str(msg.data)
+                elif msg.type == WSMsgType.BINARY:
+                    state.touch_activity_async()
+                    await upstream_ws.send_bytes(msg.data)
+                elif msg.type == WSMsgType.CLOSE:
+                    await upstream_ws.close(code=upstream_ws.close_code or 1000)
+                    break
+
+        async def upstream_to_client() -> None:
+            async for msg in upstream_ws:
+                if msg.type == WSMsgType.TEXT:
+                    state.touch_activity_async()
+                    await client_ws.send_str(msg.data)
+                    raw_b = msg.data.encode("utf-8", errors="replace")
+                    payload_json, payload_text, truncated = decode_payload(
+                        raw_b, "application/json", MAX_CAPTURE_BYTES
+                    )
+                    topic = extract_ws_topic(payload_json, req_path)
+                    if state.allow_ws_tap(topic):
+                        state.emit_event_async(
+                            build_event(
+                                channel="ws_frame",
+                                method="WS",
+                                path=req_path,
+                                topic=topic,
+                                latency_ms=0.0,
+                                content_type="application/json" if payload_json is not None else "text/plain",
+                                payload_json=payload_json,
+                                payload_text=payload_text,
+                                truncated=truncated,
+                            )
+                        )
+                elif msg.type == WSMsgType.BINARY:
+                    await client_ws.send_bytes(msg.data)
+                    mqtt_topic, mqtt_payload = try_decode_mqtt_publish(msg.data)
+                    if mqtt_topic is not None and mqtt_payload is not None:
+                        payload_json, payload_text, truncated = decode_payload(
+                            mqtt_payload, "application/json", MAX_CAPTURE_BYTES
+                        )
+                        if state.allow_ws_tap(mqtt_topic):
+                            state.emit_event_async(
+                                build_event(
+                                    channel="ws_frame",
+                                    method="MQTT",
+                                    path=req_path,
+                                    topic=mqtt_topic,
+                                    latency_ms=0.0,
+                                    content_type="application/json" if payload_json is not None else "text/plain",
+                                    payload_json=payload_json,
+                                    payload_text=payload_text,
+                                    truncated=truncated,
+                                )
+                            )
+                elif msg.type == WSMsgType.CLOSE:
+                    await client_ws.close(code=upstream_ws.close_code or 1000)
+                    break
+
+        t_c2u = asyncio.create_task(client_to_upstream())
+        t_u2c = asyncio.create_task(upstream_to_client())
+        try:
+            _, pending = await asyncio.wait(
+                {t_c2u, t_u2c},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            if not upstream_ws.closed:
+                await upstream_ws.close()
+            if not client_ws.closed:
+                await client_ws.close()
+
+        return client_ws
+
+    async def handle_request(request: web.Request) -> web.StreamResponse:
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            return await handle_ws(request)
+
+        correlation_id = request.headers.get("X-BranchBox-Correlation-Id")
+        is_probe = request.headers.get("X-BranchBox-Probe") == "1"
+        if not is_probe:
+            state.touch_activity_async()
+
+        fwd_headers: dict[str, str] = {}
+        for k, v in request.headers.items():
+            if k.lower() in HOP_BY_HOP_REQUEST_HEADERS:
+                continue
+            fwd_headers[k] = v
+
+        req_body = await request.read()
+        target_url = f"http://{UPSTREAM_HOST}:{upstream_port}{request.raw_path}"
+
+        t0 = time.perf_counter()
+        try:
+            async with state.http_client.request(
+                method=request.method,
+                url=target_url,
+                headers=fwd_headers,
+                data=req_body if req_body else None,
+                allow_redirects=False,
+            ) as upstream_resp:
+                out_headers = CIMultiDict()
+                for k, v in upstream_resp.headers.items():
+                    kl = k.lower()
+                    if kl in HOP_BY_HOP_RESPONSE_HEADERS:
+                        continue
+                    if kl in ("content-security-policy", "content-security-policy-report-only"):
+                        out_headers.add(k, sanitize_csp(v))
+                        continue
+                    out_headers.add(k, v)
+
+                if "content-security-policy" not in {k.lower() for k in out_headers.keys()}:
+                    out_headers.add("Content-Security-Policy", ALLOWED_FRAME_ANCESTORS)
+
+                resp_ct = upstream_resp.headers.get("Content-Type", "")
+                if "text/event-stream" in resp_ct.lower():
+                    stream_resp = web.StreamResponse(
+                        status=upstream_resp.status,
+                        headers=out_headers,
+                    )
+                    await stream_resp.prepare(request)
+                    captured = bytearray()
+                    async for chunk in upstream_resp.content.iter_any():
+                        await stream_resp.write(chunk)
+                        if len(captured) < MAX_CAPTURE_BYTES:
+                            need = MAX_CAPTURE_BYTES - len(captured)
+                            captured.extend(chunk[:need])
+                    await stream_resp.write_eof()
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    if not is_probe:
+                        payload_json, payload_text, truncated = decode_payload(
+                            bytes(captured), resp_ct, MAX_CAPTURE_BYTES
+                        )
+                        state.emit_event_async(
+                            build_event(
+                                channel="http",
+                                method=request.method,
+                                path=request.path_qs or "/",
+                                status_code=upstream_resp.status,
+                                latency_ms=latency_ms,
+                                correlation_id=correlation_id,
+                                content_type=resp_ct or None,
+                                payload_json=payload_json,
+                                payload_text=payload_text,
+                                truncated=truncated,
+                            )
+                        )
+                    return stream_resp
+
+                raw_resp_body = await upstream_resp.read()
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+                if not is_probe and should_capture_http(
+                    request.path or "/",
+                    upstream_resp.status,
+                    resp_ct,
+                    correlation_id,
+                ):
+                    payload_json, payload_text, truncated = decode_payload(
+                        raw_resp_body, resp_ct, MAX_CAPTURE_BYTES
+                    )
+                    state.emit_event_async(
+                        build_event(
+                            channel="http",
+                            method=request.method,
+                            path=request.path_qs or "/",
+                            status_code=upstream_resp.status,
+                            latency_ms=latency_ms,
+                            correlation_id=correlation_id,
+                            content_type=resp_ct or None,
+                            payload_json=payload_json,
+                            payload_text=payload_text,
+                            truncated=truncated,
+                        )
+                    )
+
+                return web.Response(
+                    status=upstream_resp.status,
+                    headers=out_headers,
+                    body=raw_resp_body,
+                )
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            if not is_probe:
+                state.emit_event_async(
+                    build_event(
+                        channel="http",
+                        method=request.method,
+                        path=request.path_qs or "/",
+                        status_code=502,
+                        latency_ms=latency_ms,
+                        correlation_id=correlation_id,
+                        content_type="text/plain",
+                        payload_text=f"Upstream proxy error: {exc}",
+                    )
+                )
+            return web.Response(status=502, text=f"Upstream proxy error: {exc}")
+
+    return handle_request
+
+
+async def main() -> None:
+    state = TapState()
+    mappings = parse_port_mappings()
+    runners: list[web.AppRunner] = []
+
+    for listen_port, upstream_port in mappings:
+        app = web.Application(client_max_size=16 * 1024 * 1024)
+        app.router.add_route("*", "/{tail:.*}", make_proxy_handler(state, upstream_port))
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, host="0.0.0.0", port=listen_port)
+        await site.start()
+        runners.append(runner)
+        print(
+            f"[tap-sidecar] listening 0.0.0.0:{listen_port} -> {UPSTREAM_HOST}:{upstream_port} "
+            f"(session={SESSION_ID}, slug={BRANCH_SLUG})",
+            flush=True,
+        )
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    try:
+        await stop_event.wait()
+    finally:
+        for runner in runners:
+            await runner.cleanup()
+        await state.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

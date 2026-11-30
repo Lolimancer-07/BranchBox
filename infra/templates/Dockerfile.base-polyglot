@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1
+FROM branchbox-base-python-ml:latest
+
+LABEL branchbox.prewarmed="true" \
+      branchbox.base="polyglot" \
+      branchbox.description="Pre-warmed Polyglot C + Mosquitto MQTT + Python ML + Node.js 20 LTS base image"
+
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+    NEXT_TELEMETRY_DISABLED=1 \
+    NPM_CONFIG_UPDATE_NOTIFIER=false
+
+# Ensure C + Mosquitto dev headers are present alongside Python ML layer
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libmosquitto-dev \
+        libpaho-mqtt-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Layer Node.js 20 LTS runtime + package managers from official Node 20 slim image
+COPY --from=node:20-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:20-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=node:20-slim /usr/local/include/node /usr/local/include/node
+
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && ln -sf ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
+    && corepack enable \
+    && (corepack enable pnpm || npm install -g pnpm) \
+    && (corepack enable yarn || npm install -g yarn) \
+    && node --version && npm --version
+
+WORKDIR /app
