@@ -51,12 +51,20 @@ export function ServiceStatusBar({
   const memoryLabel = resourceProfile === "polyglot_ml" ? "2 GB · 2.0 vCPU" : "512 MB · 0.5 vCPU";
   const secondaryEntries = Object.entries(secondaryUrls ?? {});
 
+  const modeLabels: Record<BuildMode, string> = {
+    polyglot_supervisor: "supervisord",
+    native_dockerfile: "dockerfile",
+    static_html: "nginx-static",
+    recipe: "recipe",
+    nixpacks: "nixpacks",
+  };
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E4E7] bg-[#F4F4F5] px-3 py-1 text-[11px]">
       <div className="flex flex-wrap items-center gap-1.5">
         {mode && (
           <span className="rounded border border-[#E4E4E7] bg-[#FFFFFF] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#18181B]">
-            {mode === "polyglot_supervisor" ? "supervisord" : "nixpacks"}
+            {modeLabels[mode] ?? mode}
           </span>
         )}
 

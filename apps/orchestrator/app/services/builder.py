@@ -376,6 +376,58 @@ def select_prewarmed_base_image(
     return None
 
 
+def _write_entrypoint_script(meta_dir: Path) -> Path:
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    entry_tmpl = _JINJA_ENV.get_template("branchbox-entry.sh.j2")
+    entry_path = meta_dir / "branchbox-entry.sh"
+    entry_path.write_text(entry_tmpl.render(), encoding="utf-8")
+    os.chmod(entry_path, 0o755)
+    return entry_path
+
+
+async def _build_with_buildx(
+    *,
+    clone_dir: Path,
+    dockerfile_path: Path,
+    image_name: str,
+    docker_buildkit: bool,
+    log_cb: Callable[[str], Awaitable[None]],
+    timeout_seconds: int,
+    step_label: str,
+    build_args: dict[str, str] | None = None,
+) -> None:
+    env = os.environ.copy()
+    env["DOCKER_BUILDKIT"] = "1" if docker_buildkit else "0"
+    env["BUILDKIT_PROGRESS"] = "plain"
+
+    cmd = [
+        "docker",
+        "buildx",
+        "build",
+        "--load",
+        "--provenance=false",
+        "--progress=plain",
+        "-f",
+        str(dockerfile_path),
+        "-t",
+        image_name,
+    ]
+    if build_args:
+        for k, v in sorted(build_args.items()):
+            cmd.extend(["--build-arg", f"{k}={v}"])
+    cmd.append(str(clone_dir))
+
+    rc = await _run_streaming_command(
+        cmd,
+        env=env,
+        log_cb=log_cb,
+        timeout_seconds=timeout_seconds,
+        step_label=step_label,
+    )
+    if rc != 0:
+        raise BuildError(f"{step_label} failed with exit code {rc}.")
+
+
 def prepare_fast_standard_artifacts(
     clone_dir: Path,
     stack: DetectedStack,
@@ -384,6 +436,7 @@ def prepare_fast_standard_artifacts(
 ) -> Path:
     meta_dir = clone_dir / ".branchbox"
     meta_dir.mkdir(parents=True, exist_ok=True)
+    _write_entrypoint_script(meta_dir)
     primary_port = stack.primary_web_port or stack.services[0].port or 3000
     template = _JINJA_ENV.get_template("Dockerfile.standard.j2")
     content = template.render(
@@ -414,35 +467,17 @@ async def build_fast_standard_image(
         prepare_fast_standard_artifacts, clone_dir, stack, start_cmd, prewarmed_base
     )
 
-    env = os.environ.copy()
-    env["DOCKER_BUILDKIT"] = "1" if docker_buildkit else "0"
-    env["BUILDKIT_PROGRESS"] = "plain"
-
     runtime_label = prewarmed_base or ("python:3.12-slim" if stack.has_python else "node:22-bookworm-slim")
     await log_cb(f"[fast-build] Building '{image_name}' from {runtime_label} (cmd: {start_cmd})")
-
-    cmd = [
-        "docker",
-        "buildx",
-        "build",
-        "--load",
-        "--progress=plain",
-        "-f",
-        str(df_path),
-        "-t",
-        image_name,
-        str(clone_dir),
-    ]
-    rc = await _run_streaming_command(
-        cmd,
-        env=env,
+    await _build_with_buildx(
+        clone_dir=clone_dir,
+        dockerfile_path=df_path,
+        image_name=image_name,
+        docker_buildkit=docker_buildkit,
         log_cb=log_cb,
         timeout_seconds=timeout_seconds,
         step_label=f"fast build ({image_name})",
     )
-    if rc != 0:
-        raise BuildError(f"Fast Docker build failed with exit code {rc}.")
-
     await log_cb(f"[fast-build] Image '{image_name}' built successfully")
 
 
@@ -469,6 +504,7 @@ def prepare_polyglot_artifacts(
 ) -> list[int]:
     meta_dir = clone_dir / ".branchbox"
     meta_dir.mkdir(parents=True, exist_ok=True)
+    _write_entrypoint_script(meta_dir)
 
     if stack.has_mosquitto:
         mosquitto_conf = (
@@ -490,11 +526,15 @@ def prepare_polyglot_artifacts(
         for p in svc.secondary_ports:
             exposed_ports.add(p)
 
+        svc_cwd = svc.cwd
+        if stack.use_workspace_copy and svc_cwd.startswith("/app"):
+            svc_cwd = "/workspace" + svc_cwd[len("/app"):]
+
         rendered_services.append(
             {
                 "name": svc.name,
                 "escaped_cmd": _format_supervisor_cmd(svc.cmd),
-                "cwd": svc.cwd,
+                "cwd": svc_cwd,
                 "priority": svc.priority,
                 "env_line": _format_supervisor_env(svc.env),
             }
@@ -504,11 +544,23 @@ def prepare_polyglot_artifacts(
     sup_conf = sup_template.render(services=rendered_services)
     (meta_dir / "branchbox.conf").write_text(sup_conf, encoding="utf-8")
 
+    pp_dirs: list[str] = []
+    for pp in sorted(clone_dir.rglob("pyproject.toml")):
+        rel = pp.relative_to(clone_dir)
+        if any(part in {".git", "node_modules", ".venv", "venv", ".branchbox"} for part in rel.parts):
+            continue
+        if len(rel.parts) > 3:
+            continue
+        pp_dir = "/app" if rel.parent == Path(".") else f"/app/{rel.parent.as_posix()}"
+        if pp_dir not in pp_dirs:
+            pp_dirs.append(pp_dir)
+
     df_template = _JINJA_ENV.get_template("Dockerfile.polyglot.j2")
     sorted_ports = sorted(exposed_ports)
     dockerfile_content = df_template.render(
         stack=stack,
         exposed_ports=sorted_ports,
+        polyglot_pyproject_dirs=pp_dirs,
         prewarmed_base=prewarmed_base,
         prewarmed_has_supervisor=(prewarmed_base is not None),
         prewarmed_has_c_mosquitto=(
@@ -537,38 +589,164 @@ async def build_polyglot_image(
     prewarmed_base = await asyncio.to_thread(select_prewarmed_base_image, stack, docker_client)
     await asyncio.to_thread(prepare_polyglot_artifacts, clone_dir, stack, prewarmed_base)
 
-    env = os.environ.copy()
-    env["DOCKER_BUILDKIT"] = "1" if docker_buildkit else "0"
-    env["BUILDKIT_PROGRESS"] = "plain"
-
-    cmd = [
-        "docker",
-        "buildx",
-        "build",
-        "--load",
-        "--progress=plain",
-        "-f",
-        str(clone_dir / ".branchbox" / "Dockerfile"),
-        "-t",
-        image_name,
-    ]
-    for k, v in sorted(build_args.items()):
-        cmd.extend(["--build-arg", f"{k}={v}"])
-    cmd.append(str(clone_dir))
-
     base_info = f"base={prewarmed_base}" if prewarmed_base else "base=python:3.12-slim (cold)"
     await log_cb(
         f"[polyglot] Building supervisor image '{image_name}' "
         f"({base_info}, profile={stack.resource_profile}, services={len(stack.services)})"
     )
-    rc = await _run_streaming_command(
-        cmd,
-        env=env,
+    await _build_with_buildx(
+        clone_dir=clone_dir,
+        dockerfile_path=clone_dir / ".branchbox" / "Dockerfile",
+        image_name=image_name,
+        docker_buildkit=docker_buildkit,
         log_cb=log_cb,
         timeout_seconds=timeout_seconds,
         step_label=f"polyglot build ({image_name})",
+        build_args=build_args,
     )
-    if rc != 0:
-        raise BuildError(f"Polyglot Docker build failed with exit code {rc}.")
-
     await log_cb(f"[polyglot] Image '{image_name}' built successfully")
+
+
+async def build_static_html_image(
+    clone_dir: Path,
+    image_name: str,
+    stack: DetectedStack,
+    docker_buildkit: bool,
+    log_cb: Callable[[str], Awaitable[None]],
+    *,
+    timeout_seconds: int = 120,
+) -> None:
+    def _prep() -> Path:
+        meta_dir = clone_dir / ".branchbox"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        static_root = stack.static_root.strip("/")
+        copy_src = "." if not static_root or static_root == "." else f"{static_root}/"
+        tmpl = _JINJA_ENV.get_template("Dockerfile.static.j2")
+        df_path = meta_dir / "Dockerfile.static"
+        df_path.write_text(tmpl.render(static_copy_src=copy_src), encoding="utf-8")
+        return df_path
+
+    df_path = await asyncio.to_thread(_prep)
+    await log_cb(
+        f"[static-html] Building nginx:alpine image '{image_name}' (root={stack.static_root})"
+    )
+    await _build_with_buildx(
+        clone_dir=clone_dir,
+        dockerfile_path=df_path,
+        image_name=image_name,
+        docker_buildkit=docker_buildkit,
+        log_cb=log_cb,
+        timeout_seconds=timeout_seconds,
+        step_label=f"static html build ({image_name})",
+    )
+    await log_cb(f"[static-html] Image '{image_name}' built successfully")
+
+
+async def build_native_dockerfile_image(
+    clone_dir: Path,
+    image_name: str,
+    stack: DetectedStack,
+    build_args: dict[str, str],
+    docker_buildkit: bool,
+    log_cb: Callable[[str], Awaitable[None]],
+    *,
+    timeout_seconds: int = 300,
+) -> None:
+    df_name = stack.dockerfile_path or "Dockerfile"
+    df_path = clone_dir / df_name
+    if not df_path.is_file():
+        raise BuildError(f"Expected root {df_name} was not found.")
+
+    expose_hint = (
+        ",".join(str(p) for p in stack.dockerfile_exposed_ports)
+        if stack.dockerfile_exposed_ports
+        else "auto"
+    )
+    await log_cb(
+        f"[dockerfile] Building native {df_name} -> '{image_name}' (EXPOSE hint={expose_hint})"
+    )
+    await _build_with_buildx(
+        clone_dir=clone_dir,
+        dockerfile_path=df_path,
+        image_name=image_name,
+        docker_buildkit=docker_buildkit,
+        log_cb=log_cb,
+        timeout_seconds=timeout_seconds,
+        step_label=f"dockerfile build ({image_name})",
+        build_args=build_args,
+    )
+    await log_cb(f"[dockerfile] Native image '{image_name}' built successfully")
+
+
+async def build_recipe_image(
+    clone_dir: Path,
+    image_name: str,
+    stack: DetectedStack,
+    docker_buildkit: bool,
+    log_cb: Callable[[str], Awaitable[None]],
+    *,
+    timeout_seconds: int = 300,
+    docker_client: docker.DockerClient | None = None,
+) -> None:
+    prewarmed_base: str | None = None
+    if stack.has_python and not stack.has_go and not stack.has_rust:
+        prewarmed_base = await asyncio.to_thread(select_prewarmed_base_image, stack, docker_client)
+
+    def _prep() -> tuple[Path, str, str]:
+        meta_dir = clone_dir / ".branchbox"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        _write_entrypoint_script(meta_dir)
+
+        primary_svc = stack.services[0] if stack.services else None
+        primary_port = stack.primary_web_port or (primary_svc.port if primary_svc and primary_svc.port else 3000)
+        start_cmd = primary_svc.cmd if primary_svc else "python3 -m http.server 3000"
+        go_build_cmd = (
+            primary_svc.build_cmd if (primary_svc and primary_svc.build_cmd) else "go build -o ./out ."
+        )
+        svc_subdir = ""
+        if primary_svc and primary_svc.cwd.startswith("/app/"):
+            svc_subdir = primary_svc.cwd[len("/app/"):].strip("/")
+
+        pp_dirs: list[str] = []
+        for pp in sorted(clone_dir.rglob("pyproject.toml")):
+            rel = pp.relative_to(clone_dir)
+            if any(part in {".git", "node_modules", ".venv", "venv", ".branchbox"} for part in rel.parts):
+                continue
+            if len(rel.parts) > 3:
+                continue
+            pp_dir = "/app" if rel.parent == Path(".") else f"/app/{rel.parent.as_posix()}"
+            if pp_dir not in pp_dirs:
+                pp_dirs.append(pp_dir)
+
+        tmpl = _JINJA_ENV.get_template("Dockerfile.recipe.j2")
+        content = tmpl.render(
+            stack=stack,
+            primary_port=primary_port,
+            start_cmd_json=json.dumps(start_cmd),
+            go_build_cmd=go_build_cmd,
+            has_go_sum=(clone_dir / "go.sum").is_file(),
+            rust_bin_name=(stack.services[0].name if stack.has_rust and stack.services else ""),
+            has_pyproject=bool(pp_dirs),
+            pyproject_dirs=pp_dirs or ["/app"],
+            svc_subdir=svc_subdir,
+            prewarmed_base=prewarmed_base,
+        )
+        df_path = meta_dir / "Dockerfile.recipe"
+        df_path.write_text(content, encoding="utf-8")
+        return df_path, start_cmd, str(primary_port)
+
+    df_path, start_cmd, port_hint = await asyncio.to_thread(_prep)
+    lang_label = "Go" if stack.has_go else ("Rust" if stack.has_rust else f"Python/{stack.python_tool}")
+    await log_cb(
+        f"[recipe] Building {lang_label} image '{image_name}' (port hint={port_hint}, cmd={start_cmd})"
+    )
+    await _build_with_buildx(
+        clone_dir=clone_dir,
+        dockerfile_path=df_path,
+        image_name=image_name,
+        docker_buildkit=docker_buildkit,
+        log_cb=log_cb,
+        timeout_seconds=timeout_seconds,
+        step_label=f"recipe build ({image_name})",
+    )
+    await log_cb(f"[recipe] Image '{image_name}' built successfully")

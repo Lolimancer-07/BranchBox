@@ -17,7 +17,12 @@ export type SessionAggregateStatus =
   | "stopped";
 
 export type ResourceProfile = "standard" | "polyglot_ml";
-export type BuildMode = "nixpacks" | "polyglot_supervisor";
+export type BuildMode =
+  | "nixpacks"
+  | "polyglot_supervisor"
+  | "native_dockerfile"
+  | "static_html"
+  | "recipe";
 export type SupervisorState =
   | "STARTING"
   | "RUNNING"
@@ -48,11 +53,20 @@ export interface ServiceSpec {
 export interface DetectedStack {
   mode: BuildMode;
   resource_profile: ResourceProfile;
-  source: "branchbox_yml" | "procfile" | "heuristic";
+  source:
+    | "branchbox_yml"
+    | "dockerfile"
+    | "static_html"
+    | "procfile"
+    | "pyproject"
+    | "cargo"
+    | "go_mod"
+    | "heuristic";
   languages: string[];
   has_mosquitto: boolean;
   has_c: boolean;
   has_go?: boolean;
+  has_rust?: boolean;
   has_python: boolean;
   has_ml: boolean;
   has_node: boolean;
@@ -385,6 +399,36 @@ export function getApiWsBase(): string {
   }
   const wsHost = hostname === "0.0.0.0" ? "127.0.0.1" : hostname;
   return `${wsProto}//${wsHost}:8000`;
+}
+
+export async function readApiJson<T = Record<string, unknown>>(
+  res: Response,
+  fallbackError = `Request failed (HTTP ${res.status})`
+): Promise<T> {
+  const raw = await res.text();
+  let parsed: unknown = null;
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      const preview = raw.replace(/\s+/g, " ").trim().slice(0, 140);
+      if (!res.ok) {
+        throw new Error(preview ? `${fallbackError}: ${preview}` : fallbackError);
+      }
+      throw new Error(`Unexpected non-JSON response from server: ${preview}`);
+    }
+  }
+  if (!res.ok) {
+    const detail =
+      parsed &&
+      typeof parsed === "object" &&
+      "detail" in parsed &&
+      typeof (parsed as { detail?: unknown }).detail === "string"
+        ? (parsed as { detail: string }).detail
+        : "";
+    throw new Error(detail || fallbackError);
+  }
+  return (parsed ?? {}) as T;
 }
 
 export function statusBadgeStyle(status: SessionStatus | SessionAggregateStatus): string {

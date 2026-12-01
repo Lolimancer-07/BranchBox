@@ -35,7 +35,15 @@ export async function proxyToOrchestrator(
   const search = req.nextUrl.search || "";
   const forwardHeaders = new Headers();
 
-  for (const headerName of ["content-type", "accept", "x-github-token", "github_token"]) {
+  for (const headerName of [
+    "content-type",
+    "accept",
+    "x-github-token",
+    "github_token",
+    "x-branchbox-admin-key",
+    "x-real-ip",
+    "x-forwarded-for",
+  ]) {
     const val = req.headers.get(headerName);
     if (val) {
       forwardHeaders.set(headerName, val);
@@ -64,9 +72,19 @@ export async function proxyToOrchestrator(
       cachedOrchestratorBase = base;
 
       const respHeaders = new Headers();
-      const ct = upstream.headers.get("content-type");
-      if (ct) {
-        respHeaders.set("content-type", ct);
+      for (const hName of [
+        "content-type",
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+        "x-active-sessions",
+        "x-max-active-sessions",
+        "retry-after",
+      ]) {
+        const hv = upstream.headers.get(hName);
+        if (hv !== null) {
+          respHeaders.set(hName, hv);
+        }
       }
       respHeaders.set("cache-control", "no-store");
 

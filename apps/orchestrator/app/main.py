@@ -3,6 +3,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from typing import Annotated
 
@@ -20,6 +21,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 
 from app.config import settings
@@ -125,6 +127,17 @@ app = FastAPI(
     version="0.3.0",
     lifespan=lifespan,
 )
+
+logger = logging.getLogger("branchbox.orchestrator")
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error handling %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Internal orchestrator error ({type(exc).__name__}): {exc}"},
+    )
 
 app.add_middleware(
     CORSMiddleware,

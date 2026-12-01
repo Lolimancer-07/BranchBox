@@ -22,8 +22,24 @@ SessionAggregateStatus = Literal[
 ]
 
 ResourceProfile = Literal["standard", "polyglot_ml"]
-BuildMode = Literal["nixpacks", "polyglot_supervisor"]
-ServiceKind = Literal["broker", "c_binary", "python_worker", "python_web", "node_web", "custom"]
+BuildMode = Literal[
+    "nixpacks",
+    "polyglot_supervisor",
+    "native_dockerfile",
+    "static_html",
+    "recipe",
+]
+ServiceKind = Literal[
+    "broker",
+    "c_binary",
+    "python_worker",
+    "python_web",
+    "node_web",
+    "go_web",
+    "rust_web",
+    "static_web",
+    "custom",
+]
 SupervisorState = Literal[
     "STARTING",
     "RUNNING",
@@ -56,11 +72,21 @@ class ServiceSpec(BaseModel):
 class DetectedStack(BaseModel):
     mode: BuildMode = "nixpacks"
     resource_profile: ResourceProfile = "standard"
-    source: Literal["branchbox_yml", "procfile", "heuristic"] = "heuristic"
+    source: Literal[
+        "branchbox_yml",
+        "dockerfile",
+        "static_html",
+        "procfile",
+        "pyproject",
+        "cargo",
+        "go_mod",
+        "heuristic",
+    ] = "heuristic"
     languages: list[str] = Field(default_factory=list)
     has_mosquitto: bool = False
     has_c: bool = False
     has_go: bool = False
+    has_rust: bool = False
     has_python: bool = False
     has_ml: bool = False
     has_node: bool = False
@@ -70,8 +96,17 @@ class DetectedStack(BaseModel):
     node_is_monorepo: bool = False
     node_has_build_script: bool = False
     node_root_has_build_script: bool = False
+    python_tool: Literal["pip", "uv", "poetry"] = "pip"
     python_requirements_files: list[str] = Field(default_factory=list)
     python_editable_packages: list[str] = Field(default_factory=list)
+    static_root: str = "."
+    dockerfile_path: str | None = None
+    dockerfile_exposed_ports: list[int] = Field(default_factory=list)
+    needs_writable_workspace: bool = False
+    use_workspace_copy: bool = False
+    writable_paths: list[str] = Field(default_factory=list)
+    has_env_example: bool = False
+    hydrated_env_keys: list[str] = Field(default_factory=list)
     primary_web_port: int | None = 3000
     secondary_http_port: int | None = None
     secondary_ws_port: int | None = None
@@ -174,6 +209,7 @@ class BranchInstance(BaseModel):
     container_id: str | None = None
     tap_container_id: str | None = None
     tap_port_map: dict[str, int] = Field(default_factory=dict)
+    detected_upstream_port: int | None = None
     network_name: str
     preview_url: str
     ws_url: str | None = None

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { GitBranch, GitCompare, Play, Sparkles } from "lucide-react";
-import { DemoPreset, SandboxSession, getApiHttpBase } from "./types";
+import { DemoPreset, SandboxSession, getApiHttpBase, readApiJson } from "./types";
 
 interface DemoShowcaseCardsProps {
   onSessionCreated: (session: SandboxSession) => void;
@@ -50,11 +50,8 @@ export function DemoShowcaseCards({ onSessionCreated }: DemoShowcaseCardsProps) 
           branches,
         }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || `Failed to launch demo (HTTP ${res.status}).`);
-      }
-      onSessionCreated(data as SandboxSession);
+      const data = await readApiJson<SandboxSession>(res, "Failed to launch demo sandbox.");
+      onSessionCreated(data);
     } catch (err) {
       setLaunchError(err instanceof Error ? err.message : "Failed to launch demo sandbox.");
       setLaunchingId(null);

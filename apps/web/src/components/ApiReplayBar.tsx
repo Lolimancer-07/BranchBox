@@ -2,7 +2,7 @@
 
 import { FormEvent, useState } from "react";
 import { Braces, Send } from "lucide-react";
-import { ReplayRequestPayload, RuntimeDeltaEvent, getApiHttpBase } from "./types";
+import { ReplayRequestPayload, RuntimeDeltaEvent, getApiHttpBase, readApiJson } from "./types";
 
 interface ApiReplayBarProps {
   sessionId: string;
@@ -56,11 +56,8 @@ export function ApiReplayBar({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Replay request failed.");
-      }
-      onReplayComplete(data as RuntimeDeltaEvent);
+      const data = await readApiJson<RuntimeDeltaEvent>(res, "Replay request failed.");
+      onReplayComplete(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to replay request.");
     } finally {

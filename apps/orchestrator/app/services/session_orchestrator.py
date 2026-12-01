@@ -36,8 +36,11 @@ from app.schemas import (
 from app.services.builder import (
     BuildError,
     build_fast_standard_image,
+    build_native_dockerfile_image,
     build_polyglot_image,
+    build_recipe_image,
     build_sandbox_slug,
+    build_static_html_image,
     build_with_nixpacks,
     can_use_fast_standard,
     inspect_nixpacks_plan,
@@ -54,8 +57,13 @@ from app.services.diff_comparator import (
     tap_stream_key,
 )
 from app.services.diff_service import get_branch_diff_summary, get_file_diff_contents
+from app.services.env_hydrator import hydrate_env_file, mask_secrets
 from app.services.github_service import check_repo_preflight, validate_branch_name
-from app.services.health_prober import PolyglotStartupError, inspect_polyglot_health
+from app.services.health_prober import (
+    PolyglotStartupError,
+    inspect_polyglot_health,
+    upstream_port_redis_key,
+)
 from app.services.sandbox_manager import SandboxManager, SandboxStartupError
 
 TAG_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_-]+)\]\s*")
@@ -82,6 +90,7 @@ class SessionOrchestrator:
         self._log_tasks: dict[str, asyncio.Task[None]] = {}
         self._health_tasks: dict[str, asyncio.Task[None]] = {}
         self._comparators: dict[str, DiffComparator] = {}
+        self._instance_secrets: dict[str, list[str]] = {}
 
     @staticmethod
     def session_key(session_id: str) -> str:
@@ -313,6 +322,7 @@ class SessionOrchestrator:
         container_id: str | None = None,
         tap_container_id: str | None = None,
         tap_port_map: dict[str, int] | None = None,
+        detected_upstream_port: int | None = None,
         network_name: str | None = None,
         ws_url: str | None = None,
         secondary_urls: dict[str, str] | None = None,
@@ -343,6 +353,8 @@ class SessionOrchestrator:
                         updates["tap_container_id"] = tap_container_id
                     if tap_port_map is not None:
                         updates["tap_port_map"] = tap_port_map
+                    if detected_upstream_port is not None:
+                        updates["detected_upstream_port"] = detected_upstream_port
                     if network_name is not None:
                         updates["network_name"] = network_name
                     if ws_url is not None:
@@ -648,10 +660,12 @@ class SessionOrchestrator:
         started_container_id: str | None = None
 
         async def build_log(line: str) -> None:
-            await self.publish_log(session_id, branch_name, line, default_service="build")
+            safe_line = mask_secrets(line, self._instance_secrets.get(instance_id, ()))
+            await self.publish_log(session_id, branch_name, safe_line, default_service="build")
 
         async def sys_log(line: str) -> None:
-            await self.publish_log(session_id, branch_name, line, default_service="branchbox")
+            safe_line = mask_secrets(line, self._instance_secrets.get(instance_id, ()))
+            await self.publish_log(session_id, branch_name, safe_line, default_service="branchbox")
 
         try:
             # Clone & detect concurrently before acquiring the build slot semaphore
@@ -666,7 +680,23 @@ class SessionOrchestrator:
             )
             await self._mutate_instance(session_id, instance_id, commit_sha=commit_sha)
 
+            hydration = await asyncio.to_thread(hydrate_env_file, clone_dir)
+            if hydration.secret_values:
+                self._instance_secrets[instance_id] = hydration.secret_values
+            if hydration.created_env_file:
+                await sys_log(
+                    f"[env] Hydrated .env from {hydration.source_file}: "
+                    f"{', '.join(hydration.masked_summary)}"
+                )
+
             stack = await asyncio.to_thread(detect_stack, clone_dir)
+            if hydration.hydrated_vars:
+                stack = stack.model_copy(
+                    update={
+                        "has_env_example": True,
+                        "hydrated_env_keys": sorted(hydration.hydrated_vars.keys()),
+                    }
+                )
             secondary_urls, public_env = self.sandbox_manager.compute_secondary_routes(branch_slug, stack)
             ws_url = secondary_urls.get("ws") or secondary_urls.get("mqtt_ws")
             initial_services = [
@@ -691,10 +721,11 @@ class SessionOrchestrator:
 
             limits = self.settings.get_resource_limits(stack.resource_profile)
             svc_summary = ", ".join(f"{s.name}(p{s.priority})" for s in stack.services) or "default"
+            writable_note = " | rw_workspace=/workspace" if stack.use_workspace_copy else ""
             await sys_log(
-                f"[detector] mode={stack.mode} profile={limits.name} ({limits.mem_limit}, "
+                f"[detector] mode={stack.mode} source={stack.source} profile={limits.name} ({limits.mem_limit}, "
                 f"{limits.nano_cpus / 1e9:.1f} vCPU, {limits.pids_limit} PIDs) | "
-                f"stack={stack.languages or ['auto']} | services=[{svc_summary}]"
+                f"stack={stack.languages or ['auto']} | services=[{svc_summary}]{writable_note}"
             )
 
             if self._build_semaphore.locked():
@@ -712,6 +743,35 @@ class SessionOrchestrator:
                         image_name=img_name,
                         stack=stack,
                         build_args=public_env,
+                        docker_buildkit=self.settings.docker_buildkit,
+                        log_cb=build_log,
+                        timeout_seconds=self.settings.build_timeout_seconds,
+                        docker_client=self.docker,
+                    )
+                elif stack.mode == "static_html":
+                    await build_static_html_image(
+                        clone_dir=clone_dir,
+                        image_name=img_name,
+                        stack=stack,
+                        docker_buildkit=self.settings.docker_buildkit,
+                        log_cb=build_log,
+                        timeout_seconds=self.settings.build_timeout_seconds,
+                    )
+                elif stack.mode == "native_dockerfile":
+                    await build_native_dockerfile_image(
+                        clone_dir=clone_dir,
+                        image_name=img_name,
+                        stack=stack,
+                        build_args=public_env,
+                        docker_buildkit=self.settings.docker_buildkit,
+                        log_cb=build_log,
+                        timeout_seconds=self.settings.build_timeout_seconds,
+                    )
+                elif stack.mode == "recipe":
+                    await build_recipe_image(
+                        clone_dir=clone_dir,
+                        image_name=img_name,
+                        stack=stack,
                         docker_buildkit=self.settings.docker_buildkit,
                         log_cb=build_log,
                         timeout_seconds=self.settings.build_timeout_seconds,
@@ -803,6 +863,7 @@ class SessionOrchestrator:
                     stack=stack,
                     secondary_urls=secondary_urls,
                     public_env=public_env,
+                    hydrated_env=hydration.hydrated_vars,
                 )
             )
             started_container_id = container_id
@@ -833,6 +894,11 @@ class SessionOrchestrator:
                 stack=stack,
                 on_services_update=_on_svc_update,
                 log_cb=sys_log,
+                redis_client=self.redis,
+            )
+            detected_port = next(
+                (s.port for s in final_services if s.is_primary_web and s.port is not None),
+                stack.primary_web_port,
             )
             await self._mutate_instance(
                 session_id,
@@ -840,6 +906,7 @@ class SessionOrchestrator:
                 status="running",
                 container_id=container_id,
                 services=final_services,
+                detected_upstream_port=detected_port,
             )
             if stack.mode == "polyglot_supervisor":
                 self._start_health_watcher(session_id, instance_id, branch_name, branch_slug, container_id, stack)
@@ -866,6 +933,7 @@ class SessionOrchestrator:
                 tap_container_id="",
             )
             await sys_log(f"[branchbox] ERROR: {err_msg}")
+            self._instance_secrets.pop(instance_id, None)
         finally:
             self._branch_tasks.pop(instance_id, None)
 
@@ -916,7 +984,8 @@ class SessionOrchestrator:
                         break
                     line = chunk.decode("utf-8", errors="replace").rstrip("\r\n")
                     if line:
-                        await self.publish_log(session_id, branch_name, line, default_service="runtime")
+                        safe_line = mask_secrets(line, self._instance_secrets.get(instance_id, ()))
+                        await self.publish_log(session_id, branch_name, safe_line, default_service="runtime")
 
             await asyncio.gather(forward(proc.stdout), forward(proc.stderr))
             await proc.wait()
@@ -957,7 +1026,7 @@ class SessionOrchestrator:
                     while True:
                         await asyncio.sleep(5)
                         try:
-                            c_status, health, _router_ready = await inspect_polyglot_health(
+                            c_status, health, _router_ready, _found_port, _lp = await inspect_polyglot_health(
                                 docker_client=self.docker,
                                 container_id=container_id,
                                 stack=stack,
@@ -966,6 +1035,8 @@ class SessionOrchestrator:
                                 traefik_proxy_url=self.settings.traefik_proxy_url,
                                 router_name=cname,
                                 host_header=host_header,
+                                redis_client=self.redis,
+                                instance_id=instance_id,
                             )
                         except PolyglotStartupError:
                             break
@@ -1027,7 +1098,7 @@ class SessionOrchestrator:
             ):
                 try:
                     async with httpx.AsyncClient(timeout=2.0, follow_redirects=False, verify=False) as client:
-                        _, live_svcs, _ = await inspect_polyglot_health(
+                        _, live_svcs, _, _, _ = await inspect_polyglot_health(
                             docker_client=self.docker,
                             container_id=inst.container_id,
                             stack=inst.detected_stack,
@@ -1036,6 +1107,8 @@ class SessionOrchestrator:
                             traefik_proxy_url=self.settings.traefik_proxy_url,
                             router_name=self.sandbox_manager.container_name(inst.instance_id),
                             host_header=f"{inst.branch_slug}.{self.settings.branchbox_domain}",
+                            redis_client=self.redis,
+                            instance_id=inst.instance_id,
                         )
                     await self._mutate_instance(session_id, inst.instance_id, services=live_svcs)
                     inst = inst.model_copy(update={"services": live_svcs})
@@ -1082,6 +1155,7 @@ class SessionOrchestrator:
             stack=stack,
             on_services_update=_on_svc_update,
             log_cb=sys_log,
+            redis_client=self.redis,
         )
         await self._mutate_instance(
             session_id,
@@ -1423,6 +1497,9 @@ class SessionOrchestrator:
         if session:
             for inst in session.instances:
                 tap_keys.append(tap_stream_key(session_id, inst.branch_slug))
+        for iid in instance_ids:
+            tap_keys.append(upstream_port_redis_key(iid))
+            self._instance_secrets.pop(iid, None)
         async for key in self.redis.scan_iter(match=f"branchbox:tap:{session_id}:*"):
             tap_keys.append(key)
         if tap_keys:

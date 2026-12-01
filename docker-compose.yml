@@ -66,7 +66,7 @@ services:
       SANDBOX_NOFILE_HARD: ${SANDBOX_NOFILE_HARD:-2048}
       MAX_REPO_SIZE_MB: ${MAX_REPO_SIZE_MB:-250}
       CLONE_TIMEOUT_SECONDS: ${CLONE_TIMEOUT_SECONDS:-60}
-      BUILD_TIMEOUT_SECONDS: ${BUILD_TIMEOUT_SECONDS:-300}
+      BUILD_TIMEOUT_SECONDS: ${BUILD_TIMEOUT_SECONDS:-600}
       DISK_GC_THRESHOLD_PERCENT: ${DISK_GC_THRESHOLD_PERCENT:-75}
       DISK_MONITOR_PATH: ${DISK_MONITOR_PATH:-/}
       DISK_BUILDER_KEEP_STORAGE: ${DISK_BUILDER_KEEP_STORAGE:-15GB}
@@ -91,6 +91,9 @@ services:
       - /tmp/branchbox-sandboxes:/tmp/branchbox-sandboxes
     networks:
       - branchbox-net
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=branchbox-net"
@@ -123,6 +126,9 @@ services:
       - "${WEB_PORT:-3002}:3000"
     networks:
       - branchbox-net
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=branchbox-net"

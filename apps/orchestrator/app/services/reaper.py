@@ -216,6 +216,7 @@ class SandboxReaper:
 
         # 1. Activity-aware sweep of active Redis sessions
         active_session_ids: set[str] = set()
+        active_instance_ids: set[str] = set()
         async for key in redis_client.scan_iter(match="branchbox:session:*"):
             sid = key.removeprefix("branchbox:session:")
             session = await self.orchestrator.get_session(sid)
@@ -225,6 +226,8 @@ class SandboxReaper:
                 continue
 
             active_session_ids.add(sid)
+            for inst in session.instances:
+                active_instance_ids.add(inst.instance_id)
             created_epoch = self._parse_iso_epoch(session.created_at) or now_epoch
             max_exp_epoch = self._parse_iso_epoch(session.max_expires_at) or (
                 created_epoch + max_lifetime_seconds
@@ -350,6 +353,11 @@ class SandboxReaper:
                 sess = await self.orchestrator.get_session(sid)
                 if sess is None or sess.status == "stopped":
                     stale_keys.append(key)
+
+        async for key in redis_client.scan_iter(match="branchbox:upstream_port:*"):
+            iid = key.removeprefix("branchbox:upstream_port:")
+            if iid not in active_instance_ids:
+                stale_keys.append(key)
 
         if stale_keys:
             await redis_client.delete(*set(stale_keys))

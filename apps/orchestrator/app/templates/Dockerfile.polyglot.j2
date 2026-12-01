@@ -52,18 +52,43 @@ COPY {{ node_prefix }}package.json {{ node_prefix }}package-lock.json* {{ node_p
 {% endif %}
 {% if stack.node_package_manager == "pnpm" %}
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
-    cd {{ install_dir }} && (pnpm install --frozen-lockfile || pnpm install)
+    cd {{ install_dir }} && (pnpm install --frozen-lockfile --prefer-offline --trust-lockfile || pnpm install --frozen-lockfile --prefer-offline || pnpm install --prefer-offline --trust-lockfile || pnpm install --prefer-offline)
 {% elif stack.node_package_manager == "yarn" %}
 RUN --mount=type=cache,target=/usr/local/share/.cache/yarn \
     cd {{ install_dir }} && (yarn install --frozen-lockfile || yarn install)
 {% else %}
 RUN --mount=type=cache,target=/root/.npm \
-    cd {{ install_dir }} && if [ -f package-lock.json ]; then npm ci --prefer-offline --no-audit --no-fund; else npm install --prefer-offline --no-audit --no-fund; fi
+    cd {{ install_dir }} && if [ -f package-lock.json ]; then \
+        npm ci --prefer-offline --no-audit --no-fund || \
+        npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps || \
+        npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps; \
+    else \
+        npm install --prefer-offline --no-audit --no-fund || \
+        npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps; \
+    fi
 {% endif %}
 {% endif %}
 
 {% if not (stack.has_node and stack.node_is_monorepo) %}
 COPY . /app
+{% endif %}
+COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
+RUN chmod +x /usr/local/bin/branchbox-entry.sh \
+    && mkdir -p /app/data /opt/branchbox-seed \
+    && for d in data instance uploads storage media; do \
+         if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
+       done
+
+{% if polyglot_pyproject_dirs %}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=cache,target=/root/.cache/uv \
+    pip install --no-cache-dir uv \
+    && for ppdir in {{ polyglot_pyproject_dirs | join(" ") }}; do \
+         if [ -f "$ppdir/pyproject.toml" ]; then \
+           (cd "$ppdir" && uv pip install --system --no-cache .) || \
+           python3 -c "import tomllib,subprocess; d=tomllib.load(open('$ppdir/pyproject.toml','rb')); p=d.get('project',{}); deps=list(p.get('dependencies') or []); g=d.get('dependency-groups',{}); [deps.extend(v) for v in g.values() if isinstance(v,list)]; pd=(d.get('tool',{}).get('poetry',{}).get('dependencies') or {}); deps.extend([f'{k}' for k in pd.keys() if k!='python']); deps=[x for x in deps if isinstance(x,str) and x.strip()]; subprocess.check_call(['uv','pip','install','--system','--no-cache',*deps]) if deps else None"; \
+         fi; \
+       done
 {% endif %}
 
 {% for pkg in stack.python_editable_packages %}
@@ -112,4 +137,4 @@ COPY .branchbox/branchbox.conf /etc/supervisor/conf.d/branchbox.conf
 EXPOSE {{ exposed_ports | join(" ") }}
 {% endif %}
 
-CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/branchbox.conf"]
+CMD ["/usr/local/bin/branchbox-entry.sh", "/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/branchbox.conf"]

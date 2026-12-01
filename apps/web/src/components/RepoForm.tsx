@@ -7,6 +7,7 @@ import {
   BranchesResponse,
   SandboxSession,
   getApiHttpBase,
+  readApiJson,
 } from "./types";
 
 interface RepoFormProps {
@@ -61,12 +62,10 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ repo_url: candidate }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Failed to fetch branches from GitHub.");
-      }
-
-      const parsed = data as BranchesResponse;
+      const parsed = await readApiJson<BranchesResponse>(
+        res,
+        "Failed to fetch branches from GitHub."
+      );
       setBranches(parsed.branches);
       setLoadedRepoUrl(parsed.repo_url);
       setRepoUrl(parsed.repo_url);
@@ -157,11 +156,8 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
           branches: chosen,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Failed to launch sandbox session.");
-      }
-      onSessionCreated(data as SandboxSession);
+      const data = await readApiJson<SandboxSession>(res, "Failed to launch sandbox session.");
+      onSessionCreated(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create sandbox session.");
       setIsLaunching(false);

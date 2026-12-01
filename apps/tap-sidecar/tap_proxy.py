@@ -82,6 +82,7 @@ def _env_int(name: str, default: int) -> int:
 UPSTREAM_HOST = os.environ.get("UPSTREAM_HOST", "app").strip() or "app"
 UPSTREAM_PORT = _env_int("UPSTREAM_PORT", 3000)
 LISTEN_PORT = _env_int("LISTEN_PORT", 8081)
+INSTANCE_ID = os.environ.get("INSTANCE_ID", "").strip()
 SESSION_ID = os.environ.get("SESSION_ID", "unknown").strip()
 BRANCH_NAME = os.environ.get("BRANCH_NAME", "").strip()
 BRANCH_SLUG = os.environ.get("BRANCH_SLUG", "unknown").strip()
@@ -90,6 +91,7 @@ MAX_CAPTURE_BYTES = _env_int("MAX_CAPTURE_BYTES", 65536)
 STREAM_MAXLEN = _env_int("STREAM_MAXLEN", 500)
 WS_THROTTLE_SECONDS = float(os.environ.get("WS_THROTTLE_SECONDS", "0.1"))
 ACTIVITY_HEARTBEAT_SECONDS = float(os.environ.get("ACTIVITY_HEARTBEAT_SECONDS", "30"))
+AUTO_PROBE_PORTS = (3000, 8000, 5000, 5173, 8080, 4173, 8501, 7860, 80)
 
 
 def parse_port_mappings() -> list[tuple[int, int]]:
@@ -256,11 +258,80 @@ class TapState:
         )
         self.stream_key = f"branchbox:tap:{SESSION_ID}:{BRANCH_SLUG}"
         self.activity_key = f"branchbox:activity:{SESSION_ID}"
+        self.upstream_port_key = f"branchbox:upstream_port:{INSTANCE_ID}" if INSTANCE_ID else ""
+        self.primary_upstream_port: int = UPSTREAM_PORT
+        self._last_upstream_sync: float = 0.0
+        self._port_watch_task: asyncio.Task[None] | None = None
         self.pending_tasks: set[asyncio.Task[None]] = set()
         self.ws_last_emit: dict[str, float] = {}
         self.last_activity_report: float = 0.0
 
+    def start_port_watcher(self) -> None:
+        if self._port_watch_task is None or self._port_watch_task.done():
+            self._port_watch_task = asyncio.create_task(self._watch_upstream_port())
+
+    async def _watch_upstream_port(self) -> None:
+        deadline = time.monotonic() + 180.0
+        while True:
+            try:
+                await self.refresh_primary_upstream_port(force=True, probe_fallback=False)
+                await asyncio.sleep(1.0 if time.monotonic() < deadline else 5.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(2.0)
+
+    async def refresh_primary_upstream_port(
+        self,
+        *,
+        force: bool = False,
+        probe_fallback: bool = True,
+    ) -> int:
+        now = time.monotonic()
+        if not force and (now - self._last_upstream_sync) < 0.8:
+            return self.primary_upstream_port
+        self._last_upstream_sync = now
+
+        if self.upstream_port_key:
+            try:
+                raw = await self.redis.get(self.upstream_port_key)
+                if raw and str(raw).strip().isdigit():
+                    port_val = int(str(raw).strip())
+                    if 1 <= port_val <= 65535:
+                        self.primary_upstream_port = port_val
+                        return self.primary_upstream_port
+            except Exception:
+                pass
+
+        if probe_fallback:
+            candidates = [self.primary_upstream_port] + [
+                p for p in AUTO_PROBE_PORTS if p != self.primary_upstream_port
+            ]
+            for port in candidates:
+                try:
+                    conn = asyncio.open_connection(UPSTREAM_HOST, port)
+                    _reader, writer = await asyncio.wait_for(conn, timeout=0.35)
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+                    self.primary_upstream_port = port
+                    if self.upstream_port_key:
+                        try:
+                            await self.redis.set(self.upstream_port_key, str(port), ex=7200)
+                        except Exception:
+                            pass
+                    break
+                except Exception:
+                    continue
+
+        return self.primary_upstream_port
+
     async def close(self) -> None:
+        if self._port_watch_task and not self._port_watch_task.done():
+            self._port_watch_task.cancel()
+            await asyncio.gather(self._port_watch_task, return_exceptions=True)
         if self.pending_tasks:
             await asyncio.gather(*list(self.pending_tasks), return_exceptions=True)
         await self.http_client.close()
@@ -354,7 +425,10 @@ def build_event(
     }
 
 
-def make_proxy_handler(state: TapState, upstream_port: int):
+def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primary: bool = False):
+    def _current_port() -> int:
+        return state.primary_upstream_port if is_primary else default_upstream_port
+
     async def handle_ws(request: web.Request) -> web.StreamResponse:
         raw_proto = request.headers.get("Sec-WebSocket-Protocol", "")
         protocols = [p.strip() for p in raw_proto.split(",") if p.strip()]
@@ -366,16 +440,26 @@ def make_proxy_handler(state: TapState, upstream_port: int):
                 continue
             fwd_headers[k] = v
 
-        ws_url = f"ws://{UPSTREAM_HOST}:{upstream_port}{request.raw_path}"
-        try:
-            upstream_ws = await state.http_client.ws_connect(
-                ws_url,
-                protocols=protocols,
-                headers=fwd_headers,
-                heartbeat=20.0,
-            )
-        except Exception as exc:
-            return web.Response(status=502, text=f"Upstream WebSocket failed: {exc}")
+        upstream_ws = None
+        last_exc: Exception | None = None
+        for attempt in range(2 if is_primary else 1):
+            port = _current_port()
+            ws_url = f"ws://{UPSTREAM_HOST}:{port}{request.raw_path}"
+            try:
+                upstream_ws = await state.http_client.ws_connect(
+                    ws_url,
+                    protocols=protocols,
+                    headers=fwd_headers,
+                    heartbeat=20.0,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                if is_primary and attempt == 0:
+                    await state.refresh_primary_upstream_port(force=True, probe_fallback=True)
+                    continue
+        if upstream_ws is None:
+            return web.Response(status=502, text=f"Upstream WebSocket failed: {last_exc}")
 
         selected_protocols = [upstream_ws.protocol] if upstream_ws.protocol else ()
         client_ws = web.WebSocketResponse(protocols=selected_protocols, heartbeat=20.0)
@@ -479,48 +563,79 @@ def make_proxy_handler(state: TapState, upstream_port: int):
             fwd_headers[k] = v
 
         req_body = await request.read()
-        target_url = f"http://{UPSTREAM_HOST}:{upstream_port}{request.raw_path}"
 
         t0 = time.perf_counter()
-        try:
-            async with state.http_client.request(
-                method=request.method,
-                url=target_url,
-                headers=fwd_headers,
-                data=req_body if req_body else None,
-                allow_redirects=False,
-            ) as upstream_resp:
-                out_headers = CIMultiDict()
-                for k, v in upstream_resp.headers.items():
-                    kl = k.lower()
-                    if kl in HOP_BY_HOP_RESPONSE_HEADERS:
-                        continue
-                    if kl in ("content-security-policy", "content-security-policy-report-only"):
-                        out_headers.add(k, sanitize_csp(v))
-                        continue
-                    out_headers.add(k, v)
+        last_exc: Exception | None = None
+        for attempt in range(2 if is_primary else 1):
+            target_port = _current_port()
+            target_url = f"http://{UPSTREAM_HOST}:{target_port}{request.raw_path}"
+            try:
+                async with state.http_client.request(
+                    method=request.method,
+                    url=target_url,
+                    headers=fwd_headers,
+                    data=req_body if req_body else None,
+                    allow_redirects=False,
+                ) as upstream_resp:
+                    out_headers = CIMultiDict()
+                    for k, v in upstream_resp.headers.items():
+                        kl = k.lower()
+                        if kl in HOP_BY_HOP_RESPONSE_HEADERS:
+                            continue
+                        if kl in ("content-security-policy", "content-security-policy-report-only"):
+                            out_headers.add(k, sanitize_csp(v))
+                            continue
+                        out_headers.add(k, v)
 
-                if "content-security-policy" not in {k.lower() for k in out_headers.keys()}:
-                    out_headers.add("Content-Security-Policy", ALLOWED_FRAME_ANCESTORS)
+                    if "content-security-policy" not in {k.lower() for k in out_headers.keys()}:
+                        out_headers.add("Content-Security-Policy", ALLOWED_FRAME_ANCESTORS)
 
-                resp_ct = upstream_resp.headers.get("Content-Type", "")
-                if "text/event-stream" in resp_ct.lower():
-                    stream_resp = web.StreamResponse(
-                        status=upstream_resp.status,
-                        headers=out_headers,
-                    )
-                    await stream_resp.prepare(request)
-                    captured = bytearray()
-                    async for chunk in upstream_resp.content.iter_any():
-                        await stream_resp.write(chunk)
-                        if len(captured) < MAX_CAPTURE_BYTES:
-                            need = MAX_CAPTURE_BYTES - len(captured)
-                            captured.extend(chunk[:need])
-                    await stream_resp.write_eof()
+                    resp_ct = upstream_resp.headers.get("Content-Type", "")
+                    if "text/event-stream" in resp_ct.lower():
+                        stream_resp = web.StreamResponse(
+                            status=upstream_resp.status,
+                            headers=out_headers,
+                        )
+                        await stream_resp.prepare(request)
+                        captured = bytearray()
+                        async for chunk in upstream_resp.content.iter_any():
+                            await stream_resp.write(chunk)
+                            if len(captured) < MAX_CAPTURE_BYTES:
+                                need = MAX_CAPTURE_BYTES - len(captured)
+                                captured.extend(chunk[:need])
+                        await stream_resp.write_eof()
+                        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        if not is_probe:
+                            payload_json, payload_text, truncated = decode_payload(
+                                bytes(captured), resp_ct, MAX_CAPTURE_BYTES
+                            )
+                            state.emit_event_async(
+                                build_event(
+                                    channel="http",
+                                    method=request.method,
+                                    path=request.path_qs or "/",
+                                    status_code=upstream_resp.status,
+                                    latency_ms=latency_ms,
+                                    correlation_id=correlation_id,
+                                    content_type=resp_ct or None,
+                                    payload_json=payload_json,
+                                    payload_text=payload_text,
+                                    truncated=truncated,
+                                )
+                            )
+                        return stream_resp
+
+                    raw_resp_body = await upstream_resp.read()
                     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                    if not is_probe:
+
+                    if not is_probe and should_capture_http(
+                        request.path or "/",
+                        upstream_resp.status,
+                        resp_ct,
+                        correlation_id,
+                    ):
                         payload_json, payload_text, truncated = decode_payload(
-                            bytes(captured), resp_ct, MAX_CAPTURE_BYTES
+                            raw_resp_body, resp_ct, MAX_CAPTURE_BYTES
                         )
                         state.emit_event_async(
                             build_event(
@@ -536,68 +651,50 @@ def make_proxy_handler(state: TapState, upstream_port: int):
                                 truncated=truncated,
                             )
                         )
-                    return stream_resp
 
-                raw_resp_body = await upstream_resp.read()
-                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
-                if not is_probe and should_capture_http(
-                    request.path or "/",
-                    upstream_resp.status,
-                    resp_ct,
-                    correlation_id,
-                ):
-                    payload_json, payload_text, truncated = decode_payload(
-                        raw_resp_body, resp_ct, MAX_CAPTURE_BYTES
+                    return web.Response(
+                        status=upstream_resp.status,
+                        headers=out_headers,
+                        body=raw_resp_body,
                     )
-                    state.emit_event_async(
-                        build_event(
-                            channel="http",
-                            method=request.method,
-                            path=request.path_qs or "/",
-                            status_code=upstream_resp.status,
-                            latency_ms=latency_ms,
-                            correlation_id=correlation_id,
-                            content_type=resp_ct or None,
-                            payload_json=payload_json,
-                            payload_text=payload_text,
-                            truncated=truncated,
-                        )
-                    )
+            except Exception as exc:
+                last_exc = exc
+                if is_primary and attempt == 0:
+                    await state.refresh_primary_upstream_port(force=True, probe_fallback=True)
+                    continue
 
-                return web.Response(
-                    status=upstream_resp.status,
-                    headers=out_headers,
-                    body=raw_resp_body,
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if not is_probe:
+            state.emit_event_async(
+                build_event(
+                    channel="http",
+                    method=request.method,
+                    path=request.path_qs or "/",
+                    status_code=502,
+                    latency_ms=latency_ms,
+                    correlation_id=correlation_id,
+                    content_type="text/plain",
+                    payload_text=f"Upstream proxy error: {last_exc}",
                 )
-        except Exception as exc:
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            if not is_probe:
-                state.emit_event_async(
-                    build_event(
-                        channel="http",
-                        method=request.method,
-                        path=request.path_qs or "/",
-                        status_code=502,
-                        latency_ms=latency_ms,
-                        correlation_id=correlation_id,
-                        content_type="text/plain",
-                        payload_text=f"Upstream proxy error: {exc}",
-                    )
-                )
-            return web.Response(status=502, text=f"Upstream proxy error: {exc}")
+            )
+        return web.Response(status=502, text=f"Upstream proxy error: {last_exc}")
 
     return handle_request
 
 
 async def main() -> None:
     state = TapState()
+    state.start_port_watcher()
     mappings = parse_port_mappings()
     runners: list[web.AppRunner] = []
 
     for listen_port, upstream_port in mappings:
         app = web.Application(client_max_size=16 * 1024 * 1024)
-        app.router.add_route("*", "/{tail:.*}", make_proxy_handler(state, upstream_port))
+        app.router.add_route(
+            "*",
+            "/{tail:.*}",
+            make_proxy_handler(state, upstream_port, is_primary=(listen_port == LISTEN_PORT)),
+        )
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         site = web.TCPSite(runner, host="0.0.0.0", port=listen_port)

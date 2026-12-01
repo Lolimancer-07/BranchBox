@@ -1,0 +1,136 @@
+{% if stack.has_go %}
+# syntax=docker/dockerfile:1
+FROM golang:1.23-alpine AS builder
+WORKDIR /app
+RUN apk add --no-cache git ca-certificates build-base
+COPY go.mod ./
+{% if has_go_sum %}
+COPY go.sum ./
+{% endif %}
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    {{ go_build_cmd }}
+
+FROM alpine:3.20
+WORKDIR /app
+RUN apk add --no-cache ca-certificates tzdata tar
+COPY . /app
+COPY --from=builder /app/out /app/out
+COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
+RUN chmod +x /usr/local/bin/branchbox-entry.sh /app/out \
+    && mkdir -p /app/data /opt/branchbox-seed \
+    && for d in data instance uploads storage media; do \
+         if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
+       done
+ENV PORT={{ primary_port }} \
+    HOST=0.0.0.0 \
+    BIND=0.0.0.0:{{ primary_port }}
+EXPOSE {{ primary_port }}
+CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
+
+{% elif stack.has_rust %}
+# syntax=docker/dockerfile:1
+FROM rust:1.82-slim-bookworm AS builder
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release \
+    && {% if rust_bin_name %}if [ -x "/app/target/release/{{ rust_bin_name }}" ]; then bin_path="/app/target/release/{{ rust_bin_name }}"; else bin_path=""; fi; \
+       {% else %}bin_path=""; {% endif %}\
+       if [ -z "$bin_path" ]; then bin_path="$(find /app/target/release -maxdepth 1 -type f -executable ! -name '*.so' ! -name 'build-script-*' | head -n 1)"; fi \
+    && test -n "$bin_path" \
+    && cp "$bin_path" /tmp/target_bin
+
+FROM debian:bookworm-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY . /app
+COPY --from=builder /tmp/target_bin /app/target_bin
+COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
+RUN chmod +x /usr/local/bin/branchbox-entry.sh /app/target_bin \
+    && mkdir -p /app/data /opt/branchbox-seed \
+    && for d in data instance uploads storage media; do \
+         if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
+       done
+ENV PORT={{ primary_port }} \
+    HOST=0.0.0.0 \
+    BIND=0.0.0.0:{{ primary_port }} \
+    ROCKET_ADDRESS=0.0.0.0 \
+    ROCKET_PORT={{ primary_port }}
+EXPOSE {{ primary_port }}
+CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
+
+{% else %}
+# syntax=docker/dockerfile:1
+FROM {{ prewarmed_base or "python:3.12-slim" }}
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PORT={{ primary_port }} \
+    HOST=0.0.0.0 \
+    BIND=0.0.0.0:{{ primary_port }} \
+    FLASK_RUN_HOST=0.0.0.0 \
+    STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
+    GRADIO_SERVER_NAME=0.0.0.0 \
+    GRADIO_SERVER_PORT={{ primary_port }}
+
+{% if not prewarmed_base %}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential git curl ca-certificates sqlite3 libsqlite3-dev \
+    && rm -rf /var/lib/apt/lists/*
+{% endif %}
+
+{% if stack.python_requirements_files %}
+{% for req in stack.python_requirements_files %}
+COPY {{ req }} /tmp/reqs/{{ loop.index0 }}-requirements.txt
+{% endfor %}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    for r in /tmp/reqs/*.txt; do pip install --no-cache-dir -r "$r"; done
+{% endif %}
+
+COPY . /app
+COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
+RUN chmod +x /usr/local/bin/branchbox-entry.sh
+
+{% if has_pyproject %}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=cache,target=/root/.cache/uv \
+    {% if stack.python_tool == "poetry" %}
+    pip install --no-cache-dir poetry && poetry config virtualenvs.create false && (poetry install --no-interaction --no-ansi || poetry install --no-interaction --no-ansi --no-root)
+    {% else %}
+    pip install --no-cache-dir uv && for ppdir in {{ pyproject_dirs | join(" ") }}; do \
+      if [ -f "$ppdir/pyproject.toml" ]; then \
+        (cd "$ppdir" && uv pip install --system --no-cache .) || \
+        python3 -c "import tomllib,subprocess; d=tomllib.load(open('$ppdir/pyproject.toml','rb')); p=d.get('project',{}); deps=list(p.get('dependencies') or []); g=d.get('dependency-groups',{}); [deps.extend(v) for v in g.values() if isinstance(v,list)]; deps=[x for x in deps if isinstance(x,str) and x.strip()]; subprocess.check_call(['uv','pip','install','--system','--no-cache',*deps]) if deps else None"; \
+      fi; \
+    done
+    {% endif %}
+{% endif %}
+
+{% for pkg_dir in stack.python_editable_packages %}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    if [ -f "/app/{{ pkg_dir }}/pyproject.toml" ] || [ -f "/app/{{ pkg_dir }}/setup.py" ]; then \
+      pip install --no-cache-dir --no-deps -e "/app/{{ pkg_dir }}"; \
+    fi
+{% endfor %}
+
+RUN mkdir -p /app/data /opt/branchbox-seed \
+    && for d in data instance uploads storage media; do \
+         if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
+       done
+
+{% if svc_subdir %}
+ENV BRANCHBOX_SUBDIR={{ svc_subdir }}
+{% endif %}
+EXPOSE {{ primary_port }}
+CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
+{% endif %}

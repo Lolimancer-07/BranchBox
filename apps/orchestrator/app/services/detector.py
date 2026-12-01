@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tomllib
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -16,6 +17,7 @@ from app.schemas import (
     ServiceKind,
     ServiceSpec,
 )
+from app.services.env_hydrator import ENV_EXAMPLE_CANDIDATES, inspect_writable_needs
 
 SKIP_DIRS = {
     ".git",
@@ -114,10 +116,25 @@ class _RepoCapabilities:
     has_mosquitto: bool = False
     has_c: bool = False
     has_go: bool = False
+    has_rust: bool = False
     has_python: bool = False
     has_python_manifest: bool = False
+    has_pyproject: bool = False
+    has_django: bool = False
+    has_streamlit: bool = False
+    has_gradio: bool = False
+    has_flask: bool = False
+    has_fastapi: bool = False
     has_ml: bool = False
     has_node: bool = False
+    has_env_example: bool = False
+    python_tool: Literal["pip", "uv", "poetry"] = "pip"
+    python_deps: set[str] = field(default_factory=set)
+    pyproject_scripts: dict[str, str] = field(default_factory=dict)
+    pyproject_dirs: set[str] = field(default_factory=set)
+    rust_bin_name: str | None = None
+    rust_is_web: bool = False
+    rust_deps: set[str] = field(default_factory=set)
     req_files: list[str] = field(default_factory=list)
     editable_pkgs: list[str] = field(default_factory=list)
     node_workdir: str = "."
@@ -225,12 +242,120 @@ def _detect_node_setup(
     )
 
 
+def _parse_pep508_name(spec: str) -> str:
+    cleaned = spec.strip().split(";", 1)[0].strip()
+    m = re.match(r"^([A-Za-z0-9_.-]+)", cleaned)
+    return m.group(1).lower().replace("_", "-") if m else ""
+
+
+def _parse_pyproject_toml(path: Path) -> tuple[set[str], dict[str, str], Literal["pip", "uv", "poetry"], bool]:
+    """Return (normalized_dep_names, scripts_map, python_tool_hint, has_pyproject_build)."""
+    deps: set[str] = set()
+    scripts: dict[str, str] = {}
+    tool_hint: Literal["pip", "uv", "poetry"] = "pip"
+    has_build = False
+
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return deps, scripts, tool_hint, has_build
+
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+    poetry = tool.get("poetry") if isinstance(tool.get("poetry"), dict) else {}
+
+    for dep in project.get("dependencies") or []:
+        if isinstance(dep, str):
+            name = _parse_pep508_name(dep)
+            if name:
+                deps.add(name)
+
+    opt_deps = project.get("optional-dependencies")
+    if isinstance(opt_deps, dict):
+        for grp in opt_deps.values():
+            if isinstance(grp, list):
+                for dep in grp:
+                    if isinstance(dep, str):
+                        name = _parse_pep508_name(dep)
+                        if name:
+                            deps.add(name)
+
+    proj_scripts = project.get("scripts")
+    if isinstance(proj_scripts, dict):
+        for k, v in proj_scripts.items():
+            if isinstance(k, str) and isinstance(v, str):
+                scripts[k.strip()] = v.strip()
+
+    poetry_deps = poetry.get("dependencies")
+    if isinstance(poetry_deps, dict):
+        for k in poetry_deps.keys():
+            norm = str(k).strip().lower().replace("_", "-")
+            if norm and norm != "python":
+                deps.add(norm)
+        if poetry_deps:
+            tool_hint = "poetry"
+
+    poetry_scripts = poetry.get("scripts")
+    if isinstance(poetry_scripts, dict):
+        for k, v in poetry_scripts.items():
+            if isinstance(k, str) and isinstance(v, str):
+                scripts.setdefault(k.strip(), v.strip())
+
+    dep_groups = data.get("dependency-groups")
+    if isinstance(dep_groups, dict):
+        for grp in dep_groups.values():
+            if isinstance(grp, list):
+                for dep in grp:
+                    if isinstance(dep, str):
+                        name = _parse_pep508_name(dep)
+                        if name:
+                            deps.add(name)
+
+    if tool_hint != "poetry":
+        if "uv" in tool:
+            tool_hint = "uv"
+
+    has_build = bool(project or poetry or data.get("build-system"))
+    return deps, scripts, tool_hint, has_build
+
+
+def _parse_cargo_toml(path: Path) -> tuple[str | None, set[str]]:
+    deps: set[str] = set()
+    bin_name: str | None = None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return bin_name, deps
+
+    bins = data.get("bin")
+    if isinstance(bins, list) and bins:
+        first_bin = bins[0]
+        if isinstance(first_bin, dict) and isinstance(first_bin.get("name"), str):
+            bin_name = first_bin["name"].strip()
+
+    if not bin_name:
+        pkg = data.get("package")
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+            bin_name = pkg["name"].strip()
+
+    for section in ("dependencies", "dev-dependencies"):
+        sec = data.get(section)
+        if isinstance(sec, dict):
+            for k in sec.keys():
+                deps.add(str(k).strip().lower())
+
+    return bin_name, deps
+
+
 def _scan_repo_capabilities(
     repo_dir: Path,
     files: list[Path],
 ) -> _RepoCapabilities:
     caps = _RepoCapabilities()
     package_jsons: list[tuple[Path, dict]] = []
+    has_uv_lock = (repo_dir / "uv.lock").is_file()
+    has_poetry_lock = (repo_dir / "poetry.lock").is_file()
+    caps.has_env_example = any((repo_dir / c).is_file() for c in ENV_EXAMPLE_CANDIDATES)
 
     for f in files:
         rel = f.relative_to(repo_dir)
@@ -243,11 +368,33 @@ def _scan_repo_capabilities(
         if name == "go.mod":
             caps.has_go = True
 
+        if name == "Cargo.toml":
+            caps.has_rust = True
+            bin_name, cargo_deps = _parse_cargo_toml(f)
+            if rel.parent == Path(".") or caps.rust_bin_name is None:
+                caps.rust_bin_name = bin_name
+            caps.rust_deps.update(cargo_deps)
+            if cargo_deps & {"actix-web", "axum", "rocket", "warp", "tide", "poem", "hyper", "salvo"}:
+                caps.rust_is_web = True
+
+        if name == "manage.py":
+            txt_l = _read_text_safe(f).lower()
+            if "django" in txt_l:
+                caps.has_django = True
+                caps.has_python = True
+
         if name == "requirements.txt" or (name.startswith("requirements") and name.endswith(".txt")):
             caps.has_python = True
             caps.has_python_manifest = True
             caps.req_files.append(rel_posix)
+            caps.pyproject_dirs.add(rel.parent.as_posix())
             content_lower = _read_text_safe(f).lower()
+            for raw_line in content_lower.splitlines():
+                line = raw_line.strip()
+                if line and not line.startswith(("#", "-")):
+                    dep_name = _parse_pep508_name(line)
+                    if dep_name:
+                        caps.python_deps.add(dep_name)
             if any(pkg in content_lower for pkg in ML_PACKAGES):
                 caps.has_ml = True
             if "paho-mqtt" in content_lower or "paho_mqtt" in content_lower:
@@ -256,13 +403,24 @@ def _scan_repo_capabilities(
         elif name in {"pyproject.toml", "setup.py", "Pipfile", "environment.yml"}:
             caps.has_python = True
             caps.has_python_manifest = True
+            caps.pyproject_dirs.add(rel.parent.as_posix())
             if name == "pyproject.toml":
+                caps.has_pyproject = True
+                pp_deps, pp_scripts, pp_tool, pp_build = _parse_pyproject_toml(f)
+                caps.python_deps.update(pp_deps)
+                caps.pyproject_scripts.update(pp_scripts)
+                if pp_tool == "poetry" or has_poetry_lock:
+                    caps.python_tool = "poetry"
+                elif pp_tool == "uv" or has_uv_lock:
+                    caps.python_tool = "uv"
                 content_lower = _read_text_safe(f).lower()
-                if any(pkg in content_lower for pkg in ML_PACKAGES):
+                if any(pkg in content_lower for pkg in ML_PACKAGES) or bool(
+                    pp_deps & {"tensorflow", "keras", "torch", "pytorch", "transformers"}
+                ):
                     caps.has_ml = True
                 if "paho-mqtt" in content_lower or "paho_mqtt" in content_lower:
                     caps.has_mosquitto = True
-                if rel.parent != Path(".") and ("[project]" in content_lower or "[tool.poetry]" in content_lower or "setuptools" in content_lower):
+                if rel.parent != Path(".") and (pp_build or "setuptools" in content_lower):
                     caps.editable_pkgs.append(rel.parent.as_posix())
 
         elif name == "package.json":
@@ -287,11 +445,43 @@ def _scan_repo_capabilities(
                 caps.has_mosquitto = True
             if re.search(r"^\s*(import|from)\s+(tensorflow|keras|torch|transformers)\b", txt, re.M):
                 caps.has_ml = True
+            if re.search(r"^\s*(import|from)\s+streamlit\b", txt, re.M):
+                caps.has_streamlit = True
+            if re.search(r"^\s*(import|from)\s+gradio\b", txt, re.M):
+                caps.has_gradio = True
+            if "FastAPI(" in txt:
+                caps.has_fastapi = True
+            if "Flask(" in txt:
+                caps.has_flask = True
+            if "django." in txt:
+                caps.has_django = True
+
+        elif f.suffix == ".rs":
+            txt = _read_text_safe(f)
+            if any(tok in txt for tok in ("HttpServer::new", "axum::Router", "rocket::build", "warp::serve")):
+                caps.rust_is_web = True
 
         elif f.suffix in {".js", ".ts", ".jsx", ".tsx", ".mjs"}:
             txt = _read_text_safe(f)
             if re.search(r"""(require\(['"]mqtt['"]\)|from\s+['"]mqtt['"])""", txt):
                 caps.has_mosquitto = True
+
+    if caps.python_deps & {"tensorflow", "keras", "torch", "pytorch", "transformers"}:
+        caps.has_ml = True
+    if "django" in caps.python_deps:
+        caps.has_django = True
+    if "streamlit" in caps.python_deps:
+        caps.has_streamlit = True
+    if "gradio" in caps.python_deps:
+        caps.has_gradio = True
+    if "flask" in caps.python_deps:
+        caps.has_flask = True
+    if "fastapi" in caps.python_deps:
+        caps.has_fastapi = True
+    if caps.has_pyproject and has_poetry_lock:
+        caps.python_tool = "poetry"
+    elif caps.has_pyproject and has_uv_lock and caps.python_tool != "poetry":
+        caps.python_tool = "uv"
 
     selected_pkg = _select_primary_package_json(repo_dir, package_jsons)
     if selected_pkg is not None:
@@ -358,6 +548,7 @@ def _build_language_badges(
     *,
     has_c: bool,
     has_go: bool = False,
+    has_rust: bool = False,
     has_mosquitto: bool,
     has_python: bool,
     has_ml: bool,
@@ -370,6 +561,8 @@ def _build_language_badges(
         badges.append("C")
     if has_go:
         badges.append("Go")
+    if has_rust:
+        badges.append("Rust")
     if has_mosquitto:
         badges.append("MQTT")
     if has_python:
@@ -395,10 +588,23 @@ def _build_language_badges(
 def _finalize_stack(
     *,
     repo_dir: Path,
-    source: Literal["branchbox_yml", "procfile", "heuristic"],
+    source: Literal[
+        "branchbox_yml",
+        "dockerfile",
+        "static_html",
+        "procfile",
+        "pyproject",
+        "cargo",
+        "go_mod",
+        "heuristic",
+    ],
     services: list[ServiceSpec],
     caps: _RepoCapabilities,
     forced_profile: ResourceProfile | None = None,
+    forced_mode: BuildMode | None = None,
+    dockerfile_path: str | None = None,
+    dockerfile_exposed_ports: list[int] | None = None,
+    static_root: str = ".",
 ) -> DetectedStack:
     services_sorted = sorted(services, key=lambda s: (s.priority, s.name))
 
@@ -408,10 +614,13 @@ def _finalize_stack(
             primary_web_port = svc.port
             break
 
+    if primary_web_port is None and dockerfile_exposed_ports:
+        primary_web_port = dockerfile_exposed_ports[0]
+
     if primary_web_port is None:
         # Promote highest-priority HTTP-capable web service if none explicitly flagged
         for svc in reversed(services_sorted):
-            if svc.kind in {"node_web", "python_web"} and svc.port:
+            if svc.kind in {"node_web", "python_web", "go_web", "rust_web", "static_web"} and svc.port:
                 svc.is_primary_web = True
                 primary_web_port = svc.port
                 break
@@ -457,32 +666,64 @@ def _finalize_stack(
     else:
         resource_profile = "standard"
 
-    if source == "branchbox_yml":
-        mode: BuildMode = "polyglot_supervisor"
+    has_nixpacks_cfg = any(
+        (repo_dir / cfg).is_file()
+        for cfg in ("nixpacks.toml", "nixpacks.json", "railway.toml", "railway.json")
+    )
+
+    if forced_mode is not None:
+        mode: BuildMode = forced_mode
+    elif source == "branchbox_yml":
+        mode = "polyglot_supervisor"
+    elif source == "dockerfile":
+        mode = "native_dockerfile"
+    elif source == "static_html":
+        mode = "static_html"
     else:
         has_python_service = any(s.kind in {"python_web", "python_worker"} for s in services_sorted)
-        single_runtime = (
-            len(services_sorted) <= 1
-            and not caps.has_mosquitto
-            and not caps.has_c
-            and not (caps.has_python and caps.has_node)
-            and not (caps.has_go and caps.has_node)
-            and not (caps.has_go and has_python_service)
-            and not (has_python_service and not caps.has_go and not caps.has_python_manifest)
-            and not caps.node_is_monorepo
-            and caps.node_workdir == "."
+        multi_or_polyglot = (
+            len(services_sorted) > 1
+            or caps.has_mosquitto
+            or caps.has_c
+            or (caps.has_python and caps.has_node)
+            or (caps.has_go and caps.has_node)
+            or (caps.has_rust and caps.has_node)
+            or (caps.has_go and has_python_service)
+            or (caps.has_rust and has_python_service)
+            or caps.node_is_monorepo
+            or (caps.has_node and caps.node_workdir != ".")
         )
-        mode = "nixpacks" if single_runtime else "polyglot_supervisor"
+        if multi_or_polyglot:
+            mode = "polyglot_supervisor"
+        elif has_nixpacks_cfg:
+            mode = "nixpacks"
+        elif caps.has_rust or caps.has_go:
+            mode = "recipe"
+        elif has_python_service and not caps.has_node and (
+            caps.has_pyproject
+            or caps.has_django
+            or caps.has_streamlit
+            or caps.has_gradio
+            or caps.has_flask
+            or caps.has_fastapi
+            or not caps.has_python_manifest
+        ):
+            mode = "recipe"
+        else:
+            mode = "nixpacks"
 
-    if mode == "nixpacks":
+    if mode in {"nixpacks", "static_html"}:
         primary_web_port = 3000
         for svc in services_sorted:
             if svc.is_primary_web:
                 svc.port = 3000
+    elif primary_web_port is None:
+        primary_web_port = 3000
 
     languages = _build_language_badges(
         has_c=caps.has_c,
         has_go=caps.has_go,
+        has_rust=caps.has_rust,
         has_mosquitto=caps.has_mosquitto,
         has_python=caps.has_python,
         has_ml=caps.has_ml,
@@ -490,15 +731,31 @@ def _finalize_stack(
         repo_dir=repo_dir,
         node_workdir=caps.node_workdir,
     )
+    if mode == "static_html" and "Static HTML" not in languages:
+        languages.append("Static HTML")
+    elif mode == "native_dockerfile" and not languages:
+        languages.append("Dockerfile")
+
+    writable = inspect_writable_needs(repo_dir, has_env_example=caps.has_env_example)
+
+    effective_source = source
+    if source == "heuristic" and mode == "recipe":
+        if caps.has_rust:
+            effective_source = "cargo"
+        elif caps.has_go:
+            effective_source = "go_mod"
+        elif caps.has_pyproject:
+            effective_source = "pyproject"
 
     return DetectedStack(
         mode=mode,
         resource_profile=resource_profile,
-        source=source,
+        source=effective_source,
         languages=languages,
         has_mosquitto=caps.has_mosquitto,
         has_c=caps.has_c,
         has_go=caps.has_go,
+        has_rust=caps.has_rust,
         has_python=caps.has_python,
         has_ml=caps.has_ml,
         has_node=caps.has_node,
@@ -508,8 +765,16 @@ def _finalize_stack(
         node_is_monorepo=caps.node_is_monorepo,
         node_has_build_script=caps.node_has_build,
         node_root_has_build_script=caps.node_root_has_build,
+        python_tool=caps.python_tool,
         python_requirements_files=caps.req_files,
         python_editable_packages=caps.editable_pkgs,
+        static_root=static_root,
+        dockerfile_path=dockerfile_path,
+        dockerfile_exposed_ports=dockerfile_exposed_ports or [],
+        needs_writable_workspace=writable.needs_writable_workspace,
+        use_workspace_copy=writable.use_workspace_copy and mode != "native_dockerfile",
+        writable_paths=writable.writable_paths,
+        has_env_example=caps.has_env_example,
         primary_web_port=primary_web_port,
         secondary_http_port=secondary_http_port,
         secondary_ws_port=secondary_ws_port,
@@ -803,8 +1068,130 @@ def _detect_go_service(
         port=3000 if is_web else None,
         priority=35 if is_web else 30,
         is_primary_web=is_web,
-        kind="custom",
+        kind="go_web" if is_web else "custom",
         env={"PORT": "3000", "HOST": "0.0.0.0"},
+    )
+
+
+def _detect_rust_service(
+    repo_dir: Path,
+    files: list[Path],
+    caps: _RepoCapabilities,
+    seen_names: set[str],
+) -> ServiceSpec | None:
+    if not caps.has_rust:
+        return None
+    has_main_rs = any(
+        f.suffix == ".rs" and (f.name == "main.rs" or "bin" in f.relative_to(repo_dir).parts)
+        for f in files
+    )
+    if not has_main_rs and not caps.rust_bin_name:
+        return None
+    bin_name = _sanitize_service_name(caps.rust_bin_name or "app", seen_names)
+    is_web = caps.rust_is_web or True
+    return ServiceSpec(
+        name=bin_name,
+        cmd="./target_bin",
+        cwd="/app",
+        build_cmd="cargo build --release",
+        port=3000 if is_web else None,
+        priority=35,
+        is_primary_web=is_web,
+        kind="rust_web",
+        env={
+            "PORT": "3000",
+            "HOST": "0.0.0.0",
+            "BIND": "0.0.0.0:3000",
+            "ROCKET_ADDRESS": "0.0.0.0",
+            "ROCKET_PORT": "3000",
+            "RUST_LOG": "info",
+        },
+    )
+
+
+def _detect_from_dockerfile(
+    dockerfile_path: Path,
+    repo_dir: Path,
+    files: list[Path],
+) -> DetectedStack:
+    caps = _scan_repo_capabilities(repo_dir, files)
+    raw = _read_text_safe(dockerfile_path)
+    exposed_ports: list[int] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = re.match(r"^EXPOSE\s+(.+)$", stripped, re.IGNORECASE)
+        if not m:
+            continue
+        for token in m.group(1).split():
+            cleaned = token.split("/", 1)[0].strip()
+            if cleaned in {"$PORT", "${PORT}"}:
+                port_val = 3000
+            elif cleaned.isdigit():
+                port_val = int(cleaned)
+            else:
+                continue
+            if 1 <= port_val <= 65535 and port_val not in exposed_ports:
+                exposed_ports.append(port_val)
+
+    primary_port = exposed_ports[0] if exposed_ports else 3000
+    svc = ServiceSpec(
+        name="app",
+        cmd="native-dockerfile-entrypoint",
+        cwd="/app",
+        port=primary_port,
+        priority=40,
+        is_primary_web=True,
+        kind="custom",
+    )
+    return _finalize_stack(
+        repo_dir=repo_dir,
+        source="dockerfile",
+        services=[svc],
+        caps=caps,
+        forced_mode="native_dockerfile",
+        dockerfile_path=dockerfile_path.name,
+        dockerfile_exposed_ports=exposed_ports,
+    )
+
+
+def _detect_static_html(
+    repo_dir: Path,
+    files: list[Path],
+) -> DetectedStack | None:
+    caps = _scan_repo_capabilities(repo_dir, files)
+    if caps.has_node or caps.has_python or caps.has_python_manifest or caps.has_go or caps.has_rust or caps.has_c:
+        return None
+    if (repo_dir / "Procfile").is_file():
+        return None
+
+    static_root: str | None = None
+    for candidate in (".", "public", "dist"):
+        target = repo_dir / candidate / "index.html" if candidate != "." else repo_dir / "index.html"
+        if target.is_file():
+            static_root = candidate
+            break
+
+    if static_root is None:
+        return None
+
+    svc = ServiceSpec(
+        name="nginx",
+        cmd="nginx -g 'daemon off;'",
+        cwd="/app",
+        port=3000,
+        priority=40,
+        is_primary_web=True,
+        kind="static_web",
+    )
+    return _finalize_stack(
+        repo_dir=repo_dir,
+        source="static_html",
+        services=[svc],
+        caps=caps,
+        forced_mode="static_html",
+        static_root=static_root,
     )
 
 
@@ -891,6 +1278,13 @@ def _detect_heuristic(repo_dir: Path, files: list[Path]) -> DetectedStack:
         if go_svc is not None:
             services.append(go_svc)
 
+    # 2c. Rust Services (Cargo.toml)
+    rust_svc: ServiceSpec | None = None
+    if caps.has_rust:
+        rust_svc = _detect_rust_service(repo_dir, files, caps, seen_names)
+        if rust_svc is not None:
+            services.append(rust_svc)
+
     # 3. Python Workers & Services (priority 30 / 35)
     py_candidates: list[tuple[Path, str, set[str], bool]] = []
     for f in files:
@@ -904,7 +1298,20 @@ def _detect_heuristic(repo_dir: Path, files: list[Path]) -> DetectedStack:
 
         txt = _read_text_safe(f)
         has_main = "__main__" in txt
-        is_web_app = any(fw in txt for fw in ("FastAPI(", "Flask(", "uvicorn.run(", "app.run(", "ThreadingHTTPServer", "HTTPServer"))
+        is_streamlit = "streamlit" in txt and ("st." in txt or caps.has_streamlit)
+        is_gradio = "gradio" in txt and (".launch(" in txt or caps.has_gradio)
+        is_django = f.name == "manage.py" and ("django" in txt.lower() or caps.has_django)
+        is_web_app = is_streamlit or is_gradio or is_django or any(
+            fw in txt
+            for fw in (
+                "FastAPI(",
+                "Flask(",
+                "uvicorn.run(",
+                "app.run(",
+                "ThreadingHTTPServer",
+                "HTTPServer",
+            )
+        )
         is_long_running = any(
             sig in txt
             for sig in (
@@ -918,12 +1325,34 @@ def _detect_heuristic(repo_dir: Path, files: list[Path]) -> DetectedStack:
                 "signal.pause",
                 "HTTPServer",
                 "asyncio.run",
+                ".launch(",
+                "execute_from_command_line",
             )
         )
-        known_daemon_name = f.stem in {"physics_engine", "inference", "mission_sim", "app", "main", "server", "worker"}
+        known_daemon_name = f.stem in {
+            "physics_engine",
+            "inference",
+            "mission_sim",
+            "app",
+            "main",
+            "server",
+            "worker",
+            "api",
+            "wsgi",
+            "asgi",
+            "manage",
+            "streamlit_app",
+        }
 
         if (has_main and (is_long_running or is_web_app or known_daemon_name)) or (
-            is_web_app and f.stem in {"app", "main", "server", "api"}
+            is_web_app
+            and (
+                f.stem in {"app", "main", "server", "api", "wsgi", "asgi", "index", "streamlit_app", "manage"}
+                or "FastAPI(" in txt
+                or "Flask(" in txt
+                or is_streamlit
+                or is_gradio
+            )
         ):
             imports = _extract_python_imported_stems(txt)
             py_candidates.append((f, txt, imports, is_web_app))
@@ -945,23 +1374,59 @@ def _detect_heuristic(repo_dir: Path, files: list[Path]) -> DetectedStack:
         f, txt, _, is_web_app = py_candidates[0]
         filtered_py.append((f, txt, is_web_app))
 
-    if go_svc is not None and go_svc.is_primary_web and not caps.has_mosquitto and not caps.has_c and not caps.has_ml:
+    if (
+        (go_svc is not None and go_svc.is_primary_web)
+        or (rust_svc is not None and rust_svc.is_primary_web)
+    ) and not caps.has_mosquitto and not caps.has_c and not caps.has_ml:
         filtered_py = [item for item in filtered_py if not item[2]]
 
     for f, txt, is_web_app in filtered_py:
         caps.has_python = True
-        rel_posix = f.relative_to(repo_dir).as_posix()
+        rel = f.relative_to(repo_dir)
+        rel_posix = rel.as_posix()
+        rel_dir_posix = rel.parent.as_posix() if rel.parent != Path(".") else "."
+        subdir_manifest = rel_dir_posix != "." and rel_dir_posix in caps.pyproject_dirs
+        svc_cwd = f"/app/{rel_dir_posix}" if subdir_manifest else "/app"
+        exec_target = f.name if subdir_manifest else rel_posix
+
         svc_name = _sanitize_service_name(f.stem, seen_names)
         port, sec_ports = _extract_python_ports(txt)
 
-        if "__main__" in txt:
-            cmd = f"python3 -u {rel_posix}"
-        elif "FastAPI(" in txt:
-            mod = rel_posix[:-3].replace("/", ".")
+        is_streamlit = "streamlit" in txt and ("st." in txt or caps.has_streamlit)
+        is_gradio = "gradio" in txt and (".launch(" in txt or caps.has_gradio)
+        is_django = f.name == "manage.py" and ("django" in txt.lower() or caps.has_django)
+
+        if is_django:
             port = port or 3000
-            cmd = f"uvicorn {mod}:app --host 0.0.0.0 --port ${{PORT:-{port}}}"
+            cmd = (
+                f"python3 -u {exec_target} migrate --noinput && "
+                f"python3 -u {exec_target} runserver 0.0.0.0:${{PORT:-{port}}}"
+            )
+        elif is_streamlit:
+            port = port or 3000
+            cmd = (
+                f"streamlit run {exec_target} --server.address 0.0.0.0 "
+                f"--server.port ${{PORT:-{port}}} --server.headless true"
+            )
+        elif "__main__" in txt:
+            cmd = f"python3 -u {exec_target}"
+        elif "FastAPI(" in txt:
+            mod = exec_target[:-3].replace("/", ".")
+            app_m = re.search(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*FastAPI\(", txt, re.M)
+            var_name = app_m.group(1) if app_m else "app"
+            port = port or 3000
+            cmd = f"uvicorn {mod}:{var_name} --host 0.0.0.0 --port ${{PORT:-{port}}}"
+        elif "Flask(" in txt:
+            mod = exec_target[:-3].replace("/", ".")
+            app_m = re.search(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*Flask\(", txt, re.M)
+            var_name = app_m.group(1) if app_m else "app"
+            port = port or 3000
+            if "gunicorn" in caps.python_deps:
+                cmd = f"gunicorn -w 2 -b 0.0.0.0:${{PORT:-{port}}} {mod}:{var_name}"
+            else:
+                cmd = f"flask --app {mod}:{var_name} run --host 0.0.0.0 --port ${{PORT:-{port}}}"
         else:
-            cmd = f"python3 -u {rel_posix}"
+            cmd = f"python3 -u {exec_target}"
 
         priority = 35 if (is_web_app and "paho.mqtt" not in txt and "websockets.serve" not in txt) else 30
         kind: ServiceKind = "python_web" if priority == 35 else "python_worker"
@@ -970,19 +1435,44 @@ def _detect_heuristic(repo_dir: Path, files: list[Path]) -> DetectedStack:
             "MQTT_HOST": "127.0.0.1",
             "MQTT_PORT": "1883",
             "HOST": "0.0.0.0",
+            "FLASK_RUN_HOST": "0.0.0.0",
+            "STREAMLIT_SERVER_ADDRESS": "0.0.0.0",
+            "GRADIO_SERVER_NAME": "0.0.0.0",
+            "GRADIO_SERVER_PORT": str(port or 3000),
             "UAV_TWIN_WS_HOST": "0.0.0.0",
         }
         services.append(
             ServiceSpec(
                 name=svc_name,
                 cmd=cmd,
-                cwd="/app",
+                cwd=svc_cwd,
                 port=port,
                 secondary_ports=sec_ports,
                 priority=priority,
                 requires_broker=("paho.mqtt" in txt),
                 kind=kind,
                 env=env,
+            )
+        )
+
+    if not filtered_py and caps.has_pyproject and caps.pyproject_scripts and not caps.has_go and not caps.has_rust:
+        script_name = next(iter(caps.pyproject_scripts.keys()))
+        svc_name = _sanitize_service_name(script_name, seen_names)
+        services.append(
+            ServiceSpec(
+                name=svc_name,
+                cmd=script_name,
+                cwd="/app",
+                port=3000,
+                priority=35,
+                is_primary_web=True,
+                kind="python_web",
+                env={
+                    "PYTHONUNBUFFERED": "1",
+                    "HOST": "0.0.0.0",
+                    "PORT": "3000",
+                    "BIND": "0.0.0.0:3000",
+                },
             )
         )
 
@@ -1080,13 +1570,22 @@ def _detect_heuristic(repo_dir: Path, files: list[Path]) -> DetectedStack:
 
 
 def detect_stack(repo_dir: Path) -> DetectedStack:
-    """Scan cloned repository directory with precedence: .branchbox.yml -> Procfile -> heuristic."""
+    """Scan repo with priority: .branchbox.yml -> Dockerfile -> Static HTML -> Procfile -> Heuristic/Recipes."""
     files = _walk_repo_files(repo_dir, max_depth=3)
 
     for candidate_name in (".branchbox.yml", ".branchbox.yaml"):
         yml_path = repo_dir / candidate_name
         if yml_path.is_file():
             return _detect_from_branchbox_yml(yml_path, repo_dir, files)
+
+    for df_name in ("Dockerfile", "dockerfile"):
+        df_path = repo_dir / df_name
+        if df_path.is_file():
+            return _detect_from_dockerfile(df_path, repo_dir, files)
+
+    static_stack = _detect_static_html(repo_dir, files)
+    if static_stack is not None:
+        return static_stack
 
     procfile_path = repo_dir / "Procfile"
     if procfile_path.is_file():

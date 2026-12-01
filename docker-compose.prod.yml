@@ -57,6 +57,9 @@ services:
       - letsencrypt:/letsencrypt
     networks:
       - branchbox-net
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     healthcheck:
       test: ["CMD", "traefik", "healthcheck", "--ping", "--configFile=/tmp/traefik.resolved.yml"]
       interval: 10s
@@ -116,6 +119,9 @@ services:
       - snapshot-data:/data
     networks:
       - branchbox-net
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=branchbox-net"

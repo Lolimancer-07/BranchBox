@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 import json
 import re
 import shlex
@@ -8,6 +9,7 @@ import time
 import docker
 from docker.errors import NotFound
 import httpx
+from redis.asyncio import Redis
 
 from app.schemas import DetectedStack, ServiceHealth, ServiceSpec, SupervisorState
 
@@ -17,9 +19,146 @@ SUPERVISOR_LINE_RE = re.compile(
 PID_RE = re.compile(r"\bpid\s+(\d+)")
 UPTIME_RE = re.compile(r"\buptime\s+(\S+)")
 
+NON_HTTP_INFRA_PORTS = {1883, 9001, 5432, 6379, 27017}
+CANDIDATE_WEB_PORT_RANK = (3000, 8000, 5000, 5173, 8080, 4173, 8501, 7860, 80)
+
+LOOPBACK_ADDR_HEX_V4 = {"0100007F"}
+LOOPBACK_ADDR_HEX_V6 = {
+    "00000000000000000000000001000000",
+    "00000000000000000000000000000001",
+    "0000000000000000FFFF00000100007F",
+}
+
 
 class PolyglotStartupError(RuntimeError):
     """Raised when supervised services fail to start or pass health probes."""
+
+
+@dataclass
+class PortDiscoveryResult:
+    reachable_ports: list[int] = field(default_factory=list)
+    loopback_only_ports: list[int] = field(default_factory=list)
+    selected_port: int | None = None
+    exec_supported: bool = True
+
+
+def upstream_port_redis_key(instance_id: str) -> str:
+    return f"branchbox:upstream_port:{instance_id}"
+
+
+def rank_candidate_ports(
+    ports: set[int] | list[int],
+    *,
+    preferred_ports: list[int] | None = None,
+) -> list[int]:
+    """Order discovered listening ports with standard web framework ports prioritized."""
+    filtered = sorted({int(p) for p in ports if 1 <= int(p) <= 65535 and int(p) not in NON_HTTP_INFRA_PORTS})
+    ranked: list[int] = []
+    seen: set[int] = set()
+
+    for p in CANDIDATE_WEB_PORT_RANK:
+        if p in filtered and p not in seen:
+            ranked.append(p)
+            seen.add(p)
+
+    if preferred_ports:
+        for p in preferred_ports:
+            if p in filtered and p not in seen:
+                ranked.append(p)
+                seen.add(p)
+
+    for p in filtered:
+        if p not in seen:
+            ranked.append(p)
+            seen.add(p)
+
+    return ranked
+
+
+def parse_proc_net_tcp_output(
+    raw_output: str,
+    *,
+    preferred_ports: list[int] | None = None,
+) -> PortDiscoveryResult:
+    """Parse `/proc/net/tcp` and `/proc/net/tcp6` `LISTEN` (state 0A) sockets."""
+    all_listeners: dict[int, set[bool]] = {}  # port -> set of is_loopback flags
+
+    for raw_line in raw_output.splitlines():
+        cols = raw_line.strip().split()
+        if len(cols) < 4 or ":" not in cols[1]:
+            continue
+        state_hex = cols[3].upper()
+        if state_hex != "0A":
+            continue
+        addr_hex, _, port_hex = cols[1].rpartition(":")
+        try:
+            port = int(port_hex, 16)
+        except ValueError:
+            continue
+        if port <= 0 or port > 65535 or port in NON_HTTP_INFRA_PORTS:
+            continue
+
+        addr_upper = addr_hex.upper()
+        if len(addr_upper) == 8:
+            # IPv4 in little-endian hex: loopback 127.0.0.0/8 ends in '7F'
+            is_loopback = addr_upper in LOOPBACK_ADDR_HEX_V4 or addr_upper.endswith("7F")
+        else:
+            is_loopback = addr_upper in LOOPBACK_ADDR_HEX_V6
+        all_listeners.setdefault(port, set()).add(is_loopback)
+
+    reachable = [p for p, flags in all_listeners.items() if False in flags]
+    loopback_only = sorted(p for p, flags in all_listeners.items() if False not in flags and True in flags)
+    ranked_reachable = rank_candidate_ports(reachable, preferred_ports=preferred_ports)
+    return PortDiscoveryResult(
+        reachable_ports=ranked_reachable,
+        loopback_only_ports=loopback_only,
+        selected_port=ranked_reachable[0] if ranked_reachable else None,
+        exec_supported=True,
+    )
+
+
+async def publish_discovered_upstream_port(
+    redis_client: Redis | None,
+    instance_id: str | None,
+    port: int,
+) -> None:
+    if redis_client is None or not instance_id:
+        return
+    try:
+        await redis_client.set(upstream_port_redis_key(instance_id), str(port), ex=7200)
+    except Exception:
+        pass
+
+
+def discover_listening_ports_in_container(
+    docker_client: docker.DockerClient,
+    container_id: str,
+    *,
+    preferred_ports: list[int] | None = None,
+) -> PortDiscoveryResult:
+    """Read `/proc/net/tcp` and `/proc/net/tcp6` inside a running container without injecting tools."""
+    def _probe() -> PortDiscoveryResult:
+        try:
+            c = docker_client.containers.get(container_id)
+        except NotFound:
+            return PortDiscoveryResult(exec_supported=False)
+
+        for cmd in (
+            ["/bin/sh", "-c", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null"],
+            ["cat", "/proc/net/tcp", "/proc/net/tcp6"],
+        ):
+            try:
+                res = c.exec_run(cmd, demux=False)
+                out = (res.output or b"").decode("utf-8", errors="replace")
+                if "local_address" in out or ":0" in out:
+                    return parse_proc_net_tcp_output(out, preferred_ports=preferred_ports)
+                if res.exit_code == 0 and out.strip():
+                    return parse_proc_net_tcp_output(out, preferred_ports=preferred_ports)
+            except Exception:
+                continue
+        return PortDiscoveryResult(exec_supported=False)
+
+    return _probe()
 
 
 def parse_supervisorctl_status(
@@ -110,11 +249,13 @@ async def inspect_polyglot_health(
     traefik_proxy_url: str,
     router_name: str,
     host_header: str,
-) -> tuple[str, list[ServiceHealth], bool]:
+    redis_client: Redis | None = None,
+    instance_id: str | None = None,
+) -> tuple[str, list[ServiceHealth], bool, int | None, list[int]]:
     ports_to_check = sorted({svc.port for svc in stack.services if svc.port is not None})
     ports_json = json.dumps(ports_to_check)
 
-    def _exec_supervisor_and_ports() -> tuple[str, str, str, dict[int, bool]]:
+    def _exec_supervisor_and_ports() -> tuple[str, str, str, dict[int, bool], str]:
         try:
             c = docker_client.containers.get(container_id)
             c.reload()
@@ -123,7 +264,7 @@ async def inspect_polyglot_health(
 
         if c.status in ("exited", "dead", "removing"):
             tail = c.logs(tail=30).decode("utf-8", errors="replace").strip()
-            return str(c.status), tail, "", {}
+            return str(c.status), tail, "", {}, ""
 
         probe_py = (
             "import json,socket\n"
@@ -135,6 +276,12 @@ async def inspect_polyglot_health(
             " try:\n  res[p]=(s.connect_ex(('127.0.0.1',p))==0)\n except Exception:\n  res[p]=False\n"
             " finally:\n  s.close()\n"
             "print('__BB_PORTS__' + json.dumps(res))\n"
+            "try:\n"
+            " data=''\n"
+            " for f in ('/proc/net/tcp','/proc/net/tcp6'):\n"
+            "  try: data += open(f).read() + '\\n'\n  except Exception: pass\n"
+            " print('__BB_PROCNET__' + json.dumps(data))\n"
+            "except Exception: pass\n"
         )
         cmd = [
             "/bin/bash",
@@ -146,6 +293,7 @@ async def inspect_polyglot_health(
 
         sup_lines: list[str] = []
         port_map: dict[int, bool] = {}
+        proc_net_raw = ""
         for line in raw_out.splitlines():
             if line.startswith("__BB_PORTS__"):
                 try:
@@ -153,41 +301,77 @@ async def inspect_polyglot_health(
                     port_map = {int(k): bool(v) for k, v in decoded.items()}
                 except Exception:
                     port_map = {}
+            elif line.startswith("__BB_PROCNET__"):
+                try:
+                    proc_net_raw = json.loads(line.removeprefix("__BB_PROCNET__"))
+                except Exception:
+                    proc_net_raw = ""
             else:
                 sup_lines.append(line)
-        return str(c.status), "", "\n".join(sup_lines), port_map
+        return str(c.status), "", "\n".join(sup_lines), port_map, proc_net_raw
 
-    c_status, tail_logs, sup_out, port_map = await asyncio.to_thread(_exec_supervisor_and_ports)
+    c_status, tail_logs, sup_out, port_map, proc_net_raw = await asyncio.to_thread(
+        _exec_supervisor_and_ports
+    )
     if c_status in ("exited", "dead", "removing"):
         snippet = f" Last logs: {tail_logs[-400:]}" if tail_logs else ""
         raise PolyglotStartupError(f"Sandbox container exited prematurely ({c_status}).{snippet}")
 
+    preferred = [stack.primary_web_port] if stack.primary_web_port else []
+    discovery = (
+        parse_proc_net_tcp_output(proc_net_raw, preferred_ports=preferred)
+        if proc_net_raw
+        else PortDiscoveryResult()
+    )
+
     services_health = parse_supervisorctl_status(sup_out, stack.services)
     router_ready = False
     http_verified = False
+    verified_port: int | None = None
 
-    has_primary_web = any(s.is_primary_web and s.port is not None for s in services_health)
+    has_primary_web = any(s.is_primary_web for s in services_health)
     if has_primary_web:
-        primary_svc = next(s for s in services_health if s.is_primary_web and s.port is not None)
-        if port_map.get(primary_svc.port, False):
-            router_ready, http_verified, _code, _err = await probe_http_via_traefik(
-                http_client,
-                traefik_api_url,
-                traefik_proxy_url,
-                router_name,
-                host_header,
-            )
+        primary_svc = next(s for s in services_health if s.is_primary_web)
+        declared_port = primary_svc.port
+        candidate_ports: list[int] = list(discovery.reachable_ports)
+        if declared_port and port_map.get(declared_port, False) and declared_port not in candidate_ports:
+            candidate_ports.append(declared_port)
+
+        if candidate_ports:
+            # Prefer declared port first if it is listening & reachable, otherwise highest-ranked candidate
+            ordered_try: list[int] = []
+            if declared_port and declared_port in candidate_ports:
+                ordered_try.append(declared_port)
+            for p in candidate_ports:
+                if p not in ordered_try:
+                    ordered_try.append(p)
+
+            for cand_port in ordered_try:
+                await publish_discovered_upstream_port(redis_client, instance_id, cand_port)
+                router_ready, http_verified, _code, _err = await probe_http_via_traefik(
+                    http_client,
+                    traefik_api_url,
+                    traefik_proxy_url,
+                    router_name,
+                    host_header,
+                )
+                if router_ready and http_verified:
+                    verified_port = cand_port
+                    break
     else:
         router_ready = True
         http_verified = True
 
     updated: list[ServiceHealth] = []
     for item in services_health:
-        is_open = port_map.get(item.port) if item.port is not None else None
-        http_ok = http_verified if item.is_primary_web and item.port is not None else None
-        updated.append(item.model_copy(update={"port_open": is_open, "http_ok": http_ok}))
+        eff_port = verified_port if (item.is_primary_web and verified_port) else item.port
+        is_open = True if (item.is_primary_web and verified_port) else (
+            port_map.get(item.port) if item.port is not None else None
+        )
+        http_ok = http_verified if item.is_primary_web else None
+        updated.append(item.model_copy(update={"port": eff_port, "port_open": is_open, "http_ok": http_ok}))
 
-    return c_status, updated, router_ready
+    return c_status, updated, router_ready, verified_port or discovery.selected_port, discovery.loopback_only_ports
 
 
 async def wait_for_polyglot_ready(
@@ -202,17 +386,21 @@ async def wait_for_polyglot_ready(
     timeout_seconds: int,
     on_services_update: Callable[[list[ServiceHealth]], Awaitable[None]],
     log_cb: Callable[[str], Awaitable[None]],
+    redis_client: Redis | None = None,
+    instance_id: str | None = None,
 ) -> list[ServiceHealth]:
     deadline = time.monotonic() + timeout_seconds
     last_snapshot = ""
     latest_health: list[ServiceHealth] = []
     router_ready = False
+    warned_loopback_ports: set[int] = set()
+    discovered_port: int | None = None
 
     async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, verify=False) as client:
         attempt = 0
         while time.monotonic() < deadline:
             attempt += 1
-            _status, health_list, router_ready = await inspect_polyglot_health(
+            _status, health_list, router_ready, found_port, loopback_ports = await inspect_polyglot_health(
                 docker_client=docker_client,
                 container_id=container_id,
                 stack=stack,
@@ -221,10 +409,22 @@ async def wait_for_polyglot_ready(
                 traefik_proxy_url=traefik_proxy_url,
                 router_name=router_name,
                 host_header=host_header,
+                redis_client=redis_client,
+                instance_id=instance_id,
             )
             latest_health = health_list
+            if found_port:
+                discovered_port = found_port
 
-            snapshot = "|".join(f"{h.name}:{h.state}:{h.port_open}:{h.http_ok}" for h in health_list)
+            for lp in loopback_ports:
+                if lp not in warned_loopback_ports:
+                    warned_loopback_ports.add(lp)
+                    await log_cb(
+                        f"[branchbox] Detected loopback-only binding on 127.0.0.1:{lp} — "
+                        "service must listen on 0.0.0.0 for tap proxy reachability"
+                    )
+
+            snapshot = "|".join(f"{h.name}:{h.state}:{h.port}:{h.port_open}:{h.http_ok}" for h in health_list)
             if snapshot != last_snapshot:
                 last_snapshot = snapshot
                 await on_services_update(health_list)
@@ -262,5 +462,6 @@ async def wait_for_polyglot_ready(
             f"Timed out after {timeout_seconds}s waiting for service ports/routing ({', '.join(unready_ports) or 'traefik'})."
         )
 
-    await log_cb(f"[health] All {len(latest_health)} supervised services RUNNING and routed")
+    port_note = f" (primary port :{discovered_port})" if discovered_port else ""
+    await log_cb(f"[health] All {len(latest_health)} supervised services RUNNING and routed{port_note}")
     return latest_health

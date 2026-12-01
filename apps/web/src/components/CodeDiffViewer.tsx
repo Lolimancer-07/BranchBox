@@ -9,6 +9,7 @@ import {
   DiffResponse,
   DiffStatus,
   getApiHttpBase,
+  readApiJson,
 } from "./types";
 
 interface CodeDiffViewerProps {
@@ -142,13 +143,7 @@ export function CodeDiffViewer({
     fetch(fileDiffEndpoint, {
       cache: "no-store",
     })
-      .then(async (res) => {
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || "Failed to load file diff.");
-        }
-        return data as DiffFileContent;
-      })
+      .then((res) => readApiJson<DiffFileContent>(res, "Failed to load file diff."))
       .then((content) => {
         if (cancelled) return;
         cacheRef.current.set(cacheKey, content);
@@ -165,7 +160,7 @@ export function CodeDiffViewer({
     return () => {
       cancelled = true;
     };
-  }, [sessionId, baseBranch, compareBranch, selectedFile]);
+  }, [sessionId, snapshotId, baseBranch, compareBranch, selectedFile]);
 
   return (
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col bg-[#FFFFFF] md:flex-row">

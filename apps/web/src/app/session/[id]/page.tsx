@@ -35,6 +35,7 @@ import { RuntimeDiffPanel } from "../../../components/RuntimeDiffPanel";
 import { SecurityGovernanceBar } from "../../../components/SecurityGovernanceBar";
 import { ShareSnapshotButton } from "../../../components/ShareSnapshotButton";
 import { SplitPreviewWorkspace } from "../../../components/SplitPreviewWorkspace";
+import { TerminalPane } from "../../../components/TerminalPane";
 import {
   BranchInfo,
   BranchesResponse,
@@ -52,11 +53,12 @@ import {
   SessionAggregateStatus,
   StreamEnvelope,
   getApiHttpBase,
+  readApiJson,
   statusBadgeStyle,
 } from "../../../components/types";
 import { BranchBoxStreamClient, WsConnectionState } from "../../../lib/ws-client";
 
-type ViewMode = "split" | "diff" | "runtime" | "split_runtime" | "both";
+type ViewMode = "split" | "diff" | "runtime" | "split_runtime" | "both" | "terminal";
 
 export default function SessionWorkspacePage() {
   const params = useParams<{ id: string }>();
@@ -79,6 +81,7 @@ export default function SessionWorkspacePage() {
   const [isStopping, setIsStopping] = useState(false);
   const [isExiting, setIsExiting] = useState(false);
   const [isRelaunching, setIsRelaunching] = useState(false);
+  const [relaunchError, setRelaunchError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [newRepoOpen, setNewRepoOpen] = useState(false);
   const [stopCurrentOnNewRepo, setStopCurrentOnNewRepo] = useState(false);
@@ -108,6 +111,13 @@ export default function SessionWorkspacePage() {
     setDrawerTab("terminal");
   }, []);
 
+  const handleToggleTerminalView = useCallback(() => {
+    setDrawerTab("logs");
+    setViewMode((current) =>
+      current === "terminal" ? lastWorkspaceViewRef.current : "terminal"
+    );
+  }, []);
+
   // Optional Compare drawer state (for single-branch sessions)
   const [compareOpen, setCompareOpen] = useState(false);
   const [repoBranches, setRepoBranches] = useState<BranchInfo[]>([]);
@@ -122,6 +132,10 @@ export default function SessionWorkspacePage() {
   const seenDeltaIdsRef = useRef<Set<string>>(new Set());
   const viewModeRef = useRef<ViewMode>(viewMode);
   viewModeRef.current = viewMode;
+  const lastWorkspaceViewRef = useRef<ViewMode>("split");
+  if (viewMode !== "terminal") {
+    lastWorkspaceViewRef.current = viewMode;
+  }
 
   const appendDelta = useCallback((delta: RuntimeDeltaEvent, countUnread: boolean) => {
     if (seenDeltaIdsRef.current.has(delta.delta_id)) {
@@ -153,11 +167,7 @@ export default function SessionWorkspacePage() {
       const res = await fetch(`${getApiHttpBase()}/api/sessions/${sessionId}`, {
         cache: "no-store",
       });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.detail || "Session not found.");
-      }
-      const data = (await res.json()) as SandboxSession;
+      const data = await readApiJson<SandboxSession>(res, "Session not found.");
       setSession(data);
       setSessionError(null);
       pollFailuresRef.current = 0;
@@ -185,11 +195,8 @@ export default function SessionWorkspacePage() {
         const res = await fetch(`${getApiHttpBase()}/api/sessions/${sessionId}/diff${query}`, {
           cache: "no-store",
         });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || "Failed to fetch branch diff.");
-        }
-        setDiffSummary(data as DiffResponse);
+        const data = await readApiJson<DiffResponse>(res, "Failed to fetch branch diff.");
+        setDiffSummary(data);
       } catch (err) {
         setDiffError(err instanceof Error ? err.message : "Failed to load diff.");
       } finally {
@@ -438,11 +445,10 @@ export default function SessionWorkspacePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ repo_url: session.repo_url }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Failed to load repository branches.");
-      }
-      const parsed = data as BranchesResponse;
+      const parsed = await readApiJson<BranchesResponse>(
+        res,
+        "Failed to load repository branches."
+      );
       setRepoBranches(parsed.branches);
       const candidate = parsed.branches.find(
         (b) => !session.instances.some((inst) => inst.branch_name === b.name)
@@ -487,11 +493,10 @@ export default function SessionWorkspacePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ branch: target }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Failed to launch comparison branch.");
-      }
-      const updated = data as SandboxSession;
+      const updated = await readApiJson<SandboxSession>(
+        res,
+        "Failed to launch comparison branch."
+      );
       setSession(updated);
       setDiffTargetBranch(updated.compare_branch || target);
       setViewMode("split");
@@ -545,6 +550,7 @@ export default function SessionWorkspacePage() {
   const handleRelaunchRepo = async () => {
     if (!session) return;
     setIsRelaunching(true);
+    setRelaunchError(null);
     try {
       const branches = session.instances.map((i) => i.branch_name);
       const res = await fetch(`${getApiHttpBase()}/api/sessions`, {
@@ -555,10 +561,12 @@ export default function SessionWorkspacePage() {
           branches: branches.length > 0 ? branches : [session.base_branch],
         }),
       });
-      const data = await res.json();
-      if (res.ok && data?.session_id) {
+      const data = await readApiJson<SandboxSession>(res, "Failed to re-launch session.");
+      if (data?.session_id) {
         router.push(`/session/${data.session_id}`);
       }
+    } catch (err) {
+      setRelaunchError(err instanceof Error ? err.message : "Failed to re-launch session.");
     } finally {
       setIsRelaunching(false);
     }
@@ -605,6 +613,19 @@ export default function SessionWorkspacePage() {
     () => session?.instances.map((i) => i.branch_name) ?? [],
     [session?.instances]
   );
+
+  const primaryTerminalInstance = useMemo(() => {
+    const instances = session?.instances ?? [];
+    return instances.find((i) => i.status === "running") ?? instances[0] ?? null;
+  }, [session?.instances]);
+
+  const activeTerminalInstance = useMemo(() => {
+    if (!terminalBranch) return primaryTerminalInstance;
+    return (
+      session?.instances.find((i) => i.branch_name === terminalBranch) ??
+      primaryTerminalInstance
+    );
+  }, [session?.instances, terminalBranch, primaryTerminalInstance]);
 
   const serviceNames = useMemo(() => {
     const names = new Set<string>();
@@ -839,10 +860,14 @@ export default function SessionWorkspacePage() {
           {session && session.status !== "stopped" && (
             <button
               type="button"
-              onClick={() => setDrawerTab((prev) => (prev === "terminal" ? "logs" : "terminal"))}
-              title="Toggle interactive Linux terminal"
+              onClick={handleToggleTerminalView}
+              title={
+                viewMode === "terminal"
+                  ? "Return to workspace"
+                  : "Open full-screen interactive Linux terminal"
+              }
               className={`inline-flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors ${
-                drawerTab === "terminal"
+                viewMode === "terminal"
                   ? "border-[#0891B2] bg-[#0891B2]/10 text-[#0891B2]"
                   : "border-[#E4E4E7] bg-[#FFFFFF] text-[#18181B] hover:border-[#0891B2] hover:text-[#0891B2]"
               }`}
@@ -958,7 +983,9 @@ export default function SessionWorkspacePage() {
           }`}
         >
           <span className="font-medium">
-            {session.status === "stopped"
+            {relaunchError
+              ? relaunchError
+              : session.status === "stopped"
               ? "This repository sandbox is stopped and all containers are cleaned up."
               : "This repository sandbox failed to start. Check the logs below or relaunch."}
           </span>
@@ -1099,6 +1126,38 @@ export default function SessionWorkspacePage() {
             onRestartBranch={handleRestartBranch}
             onOpenTerminal={handleOpenTerminal}
           />
+        ) : viewMode === "terminal" ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#FFFFFF]">
+            {session.instances.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E4E4E7] bg-[#F4F4F5] px-3 py-1.5">
+                <span className="font-mono text-[10px] uppercase text-[#52525B]">
+                  Sandbox Branch:
+                </span>
+                {session.instances.map((inst) => (
+                  <button
+                    key={inst.instance_id}
+                    type="button"
+                    onClick={() => setTerminalBranch(inst.branch_name)}
+                    className={`rounded border px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
+                      (terminalBranch || activeTerminalInstance?.branch_name) === inst.branch_name
+                        ? "border-[#0891B2] bg-[#0891B2]/10 text-[#0891B2]"
+                        : "border-[#E4E4E7] bg-[#FFFFFF] text-[#52525B] hover:text-[#18181B]"
+                    }`}
+                  >
+                    {inst.branch_name}
+                  </button>
+                ))}
+              </div>
+            )}
+            <TerminalPane
+              sessionId={sessionId}
+              instanceId={activeTerminalInstance?.instance_id}
+              branchName={activeTerminalInstance?.branch_name ?? session.base_branch}
+              containerId={activeTerminalInstance?.container_id}
+              status={activeTerminalInstance?.status ?? session.status}
+              className="flex-1"
+            />
+          </div>
         ) : viewMode === "diff" ? (
           <CodeDiffViewer
             sessionId={sessionId}
@@ -1177,20 +1236,22 @@ export default function SessionWorkspacePage() {
           />
         )}
 
-        {/* Log & Shell Drawer */}
-        <MultiBranchLogDrawer
-          sessionId={sessionId}
-          instances={session?.instances ?? []}
-          branches={branchNames}
-          serviceNames={serviceNames}
-          logs={logs}
-          wsState={wsState}
-          activeTab={drawerTab}
-          onTabChange={setDrawerTab}
-          selectedTerminalBranch={terminalBranch}
-          onSelectTerminalBranch={setTerminalBranch}
-          onClear={() => setLogs([])}
-        />
+        {/* Log & Shell Drawer (hidden in full-screen terminal view) */}
+        {viewMode !== "terminal" && (
+          <MultiBranchLogDrawer
+            sessionId={sessionId}
+            instances={session?.instances ?? []}
+            branches={branchNames}
+            serviceNames={serviceNames}
+            logs={logs}
+            wsState={wsState}
+            activeTab={drawerTab}
+            onTabChange={setDrawerTab}
+            selectedTerminalBranch={terminalBranch}
+            onSelectTerminalBranch={setTerminalBranch}
+            onClear={() => setLogs([])}
+          />
+        )}
       </div>
 
       {/* New Repo Modal */}

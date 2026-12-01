@@ -10,12 +10,16 @@ from docker.errors import APIError, ImageNotFound, NotFound
 from docker.types import Ulimit
 from fastapi import WebSocket, WebSocketDisconnect
 import httpx
+from redis.asyncio import Redis
 
 from app.config import Settings
 from app.schemas import DetectedStack, SecurityPosture, ServiceHealth
 from app.services.builder import build_subroute_host
 from app.services.health_prober import (
+    discover_listening_ports_in_container,
     probe_http_via_traefik,
+    publish_discovered_upstream_port,
+    upstream_port_redis_key,
     wait_for_polyglot_ready,
 )
 from app.services.security_policy import parse_mem_limit_bytes
@@ -185,6 +189,7 @@ class SandboxManager:
         stack: DetectedStack,
         secondary_urls: dict[str, str],
         public_env: dict[str, str],
+        hydrated_env: dict[str, str] | None = None,
     ) -> tuple[str, str, str, dict[str, int], SecurityPosture]:
         effective_runtime = await asyncio.to_thread(self.ensure_runtime_policy)
         net_name = await self.create_isolated_network(session_id, instance_id)
@@ -197,9 +202,18 @@ class SandboxManager:
         primary_port = stack.primary_web_port or 3000
 
         container_env: dict[str, str] = {
+            **(hydrated_env or {}),
             "PORT": str(primary_port),
             "HOST": "0.0.0.0",
             "HOSTNAME": "0.0.0.0",
+            "BIND": f"0.0.0.0:{primary_port}",
+            "FLASK_RUN_HOST": "0.0.0.0",
+            "FLASK_RUN_PORT": str(primary_port),
+            "STREAMLIT_SERVER_ADDRESS": "0.0.0.0",
+            "STREAMLIT_SERVER_PORT": str(primary_port),
+            "GRADIO_SERVER_NAME": "0.0.0.0",
+            "GRADIO_SERVER_PORT": str(primary_port),
+            "VITE_HOST": "0.0.0.0",
             "MQTT_HOST": "127.0.0.1",
             "MQTT_PORT": "1883",
             "UAV_TWIN_WS_HOST": "0.0.0.0",
@@ -210,6 +224,8 @@ class SandboxManager:
             "NPM_CONFIG_UPDATE_NOTIFIER": "false",
             **public_env,
         }
+        if stack.use_workspace_copy:
+            container_env["BRANCHBOX_WORKSPACE_COPY"] = "1"
 
         tmpfs_mounts: dict[str, str] = {
             "/tmp": "rw,nosuid,nodev,size=128m",
@@ -219,6 +235,18 @@ class SandboxManager:
             "/var/lib/mosquitto": "rw,noexec,nosuid,nodev,size=16m",
             "/root/.cache": "rw,noexec,nosuid,nodev,size=64m",
         }
+        if stack.mode == "static_html":
+            tmpfs_mounts["/var/cache/nginx"] = "rw,noexec,nosuid,nodev,size=32m"
+        if stack.needs_writable_workspace:
+            tmpfs_mounts["/app/data"] = "rw,noexec,nosuid,nodev,size=64m"
+            tmpfs_mounts["/app/instance"] = "rw,noexec,nosuid,nodev,size=32m"
+            tmpfs_mounts["/app/uploads"] = "rw,noexec,nosuid,nodev,size=64m"
+            for wdir in stack.writable_paths:
+                clean_dir = wdir.strip("/")
+                if clean_dir and clean_dir.isalnum() and f"/app/{clean_dir}" not in tmpfs_mounts:
+                    tmpfs_mounts[f"/app/{clean_dir}"] = "rw,noexec,nosuid,nodev,size=32m"
+        if stack.use_workspace_copy:
+            tmpfs_mounts["/workspace"] = "rw,nosuid,nodev,size=128m"
         if "Next.js" in stack.languages:
             node_subdir = stack.node_workdir.strip("/")
             next_base = f"/app/{node_subdir}" if node_subdir and node_subdir != "." else "/app"
@@ -354,6 +382,7 @@ class SandboxManager:
                 tap_labels[f"traefik.http.routers.{mqtt_router}.tls.certresolver"] = "letsencrypt"
 
         tap_env: dict[str, str] = {
+            "INSTANCE_ID": instance_id,
             "UPSTREAM_HOST": "app",
             "UPSTREAM_PORT": str(primary_port),
             "LISTEN_PORT": "8081",
@@ -450,6 +479,7 @@ class SandboxManager:
         stack: DetectedStack,
         on_services_update: Callable[[list[ServiceHealth]], Awaitable[None]],
         log_cb: Callable[[str], Awaitable[None]],
+        redis_client: Redis | None = None,
     ) -> list[ServiceHealth]:
         cname = self.container_name(instance_id)
         tap_cname = self.tap_container_name(instance_id)
@@ -467,10 +497,22 @@ class SandboxManager:
                 timeout_seconds=self.settings.sandbox_polyglot_readiness_timeout_seconds,
                 on_services_update=on_services_update,
                 log_cb=log_cb,
+                redis_client=redis_client,
+                instance_id=instance_id,
             )
 
-        deadline = time.monotonic() + self.settings.sandbox_readiness_timeout_seconds
+        timeout_s = (
+            self.settings.sandbox_polyglot_readiness_timeout_seconds
+            if stack.mode in {"native_dockerfile", "recipe"}
+            else self.settings.sandbox_readiness_timeout_seconds
+        )
+        deadline = time.monotonic() + timeout_s
         last_err = "Traefik route or container HTTP listener did not become ready"
+        preferred_ports = list(stack.dockerfile_exposed_ports)
+        if stack.primary_web_port and stack.primary_web_port not in preferred_ports:
+            preferred_ports.append(stack.primary_web_port)
+        warned_loopback: set[int] = set()
+        last_announced_port: int | None = None
 
         def _check_container() -> tuple[str, str]:
             try:
@@ -505,34 +547,83 @@ class SandboxManager:
                     snippet = f" Last logs: {tail[-400:]}" if tail else ""
                     raise SandboxStartupError(f"Sandbox container exited prematurely ({c_status}).{snippet}")
 
-                router_ok, http_ok, code, err = await probe_http_via_traefik(
-                    client,
-                    self.settings.traefik_api_url,
-                    self.settings.traefik_proxy_url,
-                    cname,
-                    host_header,
+                discovery = await asyncio.to_thread(
+                    discover_listening_ports_in_container,
+                    self.docker,
+                    container_id,
+                    preferred_ports=preferred_ports,
                 )
-                if router_ok and http_ok:
-                    await log_cb(
-                        f"[branchbox] App listening via tap sidecar & Traefik (HTTP {code})"
-                    )
-                    return [
-                        ServiceHealth(
-                            name=svc.name,
-                            state="RUNNING",
-                            port=svc.port,
-                            port_open=True,
-                            http_ok=True if svc.is_primary_web else None,
-                            is_primary_web=svc.is_primary_web,
+                for lp in discovery.loopback_only_ports:
+                    if lp not in warned_loopback:
+                        warned_loopback.add(lp)
+                        await log_cb(
+                            f"[branchbox] Detected loopback-only binding on 127.0.0.1:{lp} — "
+                            "process must bind 0.0.0.0 to accept tap proxy traffic"
                         )
-                        for svc in stack.services
-                    ]
-                if err:
-                    last_err = err
-                await asyncio.sleep(0.2 if attempt <= 10 else 0.45)
+
+                candidate_ports: list[int] = list(discovery.reachable_ports)
+                if not discovery.exec_supported:
+                    # Distroless / no-shell image: let tap proxy fallback-probe candidates on container network
+                    candidate_ports = preferred_ports or [3000]
+
+                if candidate_ports:
+                    for cand_port in candidate_ports:
+                        if discovery.exec_supported and cand_port != last_announced_port:
+                            last_announced_port = cand_port
+                            await publish_discovered_upstream_port(redis_client, instance_id, cand_port)
+                            if stack.primary_web_port and cand_port != stack.primary_web_port:
+                                await log_cb(
+                                    f"[branchbox] Auto-discovered active upstream port :{cand_port} "
+                                    f"(retargeting tap proxy from :{stack.primary_web_port})"
+                                )
+                        elif not discovery.exec_supported and last_announced_port is None:
+                            last_announced_port = cand_port
+                            await publish_discovered_upstream_port(redis_client, instance_id, cand_port)
+
+                        router_ok, http_ok, code, err = await probe_http_via_traefik(
+                            client,
+                            self.settings.traefik_api_url,
+                            self.settings.traefik_proxy_url,
+                            cname,
+                            host_header,
+                        )
+                        if router_ok and http_ok:
+                            resolved_port = cand_port
+                            if not discovery.exec_supported and redis_client is not None:
+                                try:
+                                    raw_p = await redis_client.get(upstream_port_redis_key(instance_id))
+                                    if raw_p and str(raw_p).isdigit():
+                                        resolved_port = int(str(raw_p))
+                                except Exception:
+                                    pass
+                            await publish_discovered_upstream_port(redis_client, instance_id, resolved_port)
+                            await log_cb(
+                                f"[branchbox] App listening on :{resolved_port} via tap sidecar & Traefik (HTTP {code})"
+                            )
+                            return [
+                                ServiceHealth(
+                                    name=svc.name,
+                                    state="RUNNING",
+                                    port=resolved_port if (svc.is_primary_web or len(stack.services) == 1) else svc.port,
+                                    port_open=True,
+                                    http_ok=True if (svc.is_primary_web or len(stack.services) == 1) else None,
+                                    is_primary_web=(svc.is_primary_web or len(stack.services) == 1),
+                                )
+                                for svc in stack.services
+                            ]
+                        if err:
+                            last_err = err
+                else:
+                    last_err = (
+                        f"Loopback-only binding detected on 127.0.0.1:{discovery.loopback_only_ports[0]}"
+                        if discovery.loopback_only_ports
+                        else "Waiting for container web listener to bind a TCP port"
+                    )
+
+                await asyncio.sleep(0.25 if attempt <= 10 else 0.5)
 
         raise SandboxStartupError(
-            f"Sandbox timed out after {self.settings.sandbox_readiness_timeout_seconds}s: {last_err}"
+            f"Sandbox timed out after {timeout_s}s: {last_err}"
         )
 
     async def restart_branch_container(
@@ -544,6 +635,7 @@ class SandboxManager:
         stack: DetectedStack,
         on_services_update: Callable[[list[ServiceHealth]], Awaitable[None]],
         log_cb: Callable[[str], Awaitable[None]],
+        redis_client: Redis | None = None,
     ) -> list[ServiceHealth]:
         def _restart() -> None:
             c = self.docker.containers.get(container_id)
@@ -567,6 +659,7 @@ class SandboxManager:
             stack=stack,
             on_services_update=on_services_update,
             log_cb=log_cb,
+            redis_client=redis_client,
         )
 
     async def remove_container_if_exists(self, container_ref: str) -> bool:

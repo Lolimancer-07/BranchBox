@@ -1,0 +1,57 @@
+#!/bin/sh
+set -e
+
+# Copy read-only seed directories into writable tmpfs mountpoints on boot
+if [ -d "/opt/branchbox-seed" ]; then
+    for sub in data instance uploads storage media; do
+        if [ -d "/opt/branchbox-seed/$sub" ] && [ -d "/app/$sub" ] && [ -w "/app/$sub" ]; then
+            cp -an "/opt/branchbox-seed/$sub/." "/app/$sub/" 2>/dev/null || true
+        fi
+    done
+fi
+
+if [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] && [ -d "/workspace" ] && [ -w "/workspace" ]; then
+    if [ ! -f "/workspace/.branchbox_ready" ]; then
+        (
+            cd /app && tar \
+                --exclude='./.git' \
+                --exclude='./node_modules' \
+                --exclude='./*/node_modules' \
+                --exclude='./.venv' \
+                --exclude='./venv' \
+                --exclude='./target' \
+                -cf - .
+        ) | (cd /workspace && tar -xf -)
+
+        for d in /app/node_modules /app/*/node_modules /app/*/*/node_modules /app/.venv /app/*/venv; do
+            if [ -d "$d" ]; then
+                rel="${d#/app/}"
+                mkdir -p "/workspace/$(dirname "$rel")"
+                if [ ! -e "/workspace/$rel" ]; then
+                    ln -s "$d" "/workspace/$rel"
+                fi
+            fi
+        done
+
+        if [ -d "/opt/branchbox-seed" ]; then
+            for sub in data instance uploads storage media; do
+                if [ -d "/opt/branchbox-seed/$sub" ]; then
+                    mkdir -p "/workspace/$sub"
+                    cp -an "/opt/branchbox-seed/$sub/." "/workspace/$sub/" 2>/dev/null || true
+                fi
+            done
+        fi
+        touch /workspace/.branchbox_ready 2>/dev/null || true
+    fi
+    if [ -n "${BRANCHBOX_SUBDIR:-}" ] && [ -d "/workspace/${BRANCHBOX_SUBDIR}" ]; then
+        cd "/workspace/${BRANCHBOX_SUBDIR}"
+    else
+        cd /workspace
+    fi
+elif [ -n "${BRANCHBOX_SUBDIR:-}" ] && [ -d "/app/${BRANCHBOX_SUBDIR}" ]; then
+    cd "/app/${BRANCHBOX_SUBDIR}"
+fi
+
+if [ "$#" -gt 0 ]; then
+    exec "$@"
+fi

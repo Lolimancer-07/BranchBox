@@ -69,7 +69,7 @@ class Settings(BaseSettings):
     sandbox_nofile_hard: int = Field(default=2048, ge=128, alias="SANDBOX_NOFILE_HARD")
     max_repo_size_mb: int = Field(default=250, ge=10, alias="MAX_REPO_SIZE_MB")
     clone_timeout_seconds: int = Field(default=60, ge=10, alias="CLONE_TIMEOUT_SECONDS")
-    build_timeout_seconds: int = Field(default=300, ge=30, alias="BUILD_TIMEOUT_SECONDS")
+    build_timeout_seconds: int = Field(default=600, ge=30, alias="BUILD_TIMEOUT_SECONDS")
     disk_gc_threshold_percent: int = Field(default=75, ge=20, le=98, alias="DISK_GC_THRESHOLD_PERCENT")
     disk_monitor_path: str = Field(default="/", alias="DISK_MONITOR_PATH")
     disk_builder_keep_storage: str = Field(default="15GB", alias="DISK_BUILDER_KEEP_STORAGE")

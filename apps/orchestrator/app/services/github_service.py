@@ -121,6 +121,31 @@ def _raise_for_github_status(response: httpx.Response, owner: str, repo: str) ->
     )
 
 
+async def _github_get(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    owner: str,
+    repo: str,
+) -> httpx.Response:
+    """Perform a GitHub GET request and translate transport/DNS/timeout errors into GitHubAPIError."""
+    try:
+        resp = await client.get(url, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise GitHubAPIError(
+            f"Timed out connecting to GitHub API while inspecting '{owner}/{repo}'. Please try again.",
+            status_code=504,
+        ) from exc
+    except httpx.RequestError as exc:
+        raise GitHubAPIError(
+            f"Network/DNS error reaching GitHub API while inspecting '{owner}/{repo}' ({exc}). "
+            "Check connectivity and retry.",
+            status_code=502,
+        ) from exc
+    _raise_for_github_status(resp, owner, repo)
+    return resp
+
+
 async def _cache_repo_preflight(redis_client: Redis | None, owner: str, repo: str, repo_data: dict) -> None:
     if redis_client is None:
         return
@@ -179,11 +204,13 @@ async def check_repo_preflight(
         headers["Authorization"] = f"Bearer {clean_token}"
 
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-        repo_resp = await client.get(
+        repo_resp = await _github_get(
+            client,
             f"https://api.github.com/repos/{parsed.owner}/{parsed.repo}",
-            headers=headers,
+            headers,
+            parsed.owner,
+            parsed.repo,
         )
-        _raise_for_github_status(repo_resp, parsed.owner, parsed.repo)
         repo_data = repo_resp.json()
 
     await _cache_repo_preflight(redis_client, parsed.owner, parsed.repo, repo_data)
@@ -214,11 +241,13 @@ async def fetch_branches(
         headers["Authorization"] = f"Bearer {clean_token}"
 
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-        repo_resp = await client.get(
+        repo_resp = await _github_get(
+            client,
             f"https://api.github.com/repos/{parsed.owner}/{parsed.repo}",
-            headers=headers,
+            headers,
+            parsed.owner,
+            parsed.repo,
         )
-        _raise_for_github_status(repo_resp, parsed.owner, parsed.repo)
         repo_data = repo_resp.json()
 
         await _cache_repo_preflight(redis_client, parsed.owner, parsed.repo, repo_data)
@@ -239,8 +268,7 @@ async def fetch_branches(
         max_pages = 5
 
         while next_url and pages_fetched < max_pages:
-            resp = await client.get(next_url, headers=headers)
-            _raise_for_github_status(resp, parsed.owner, parsed.repo)
+            resp = await _github_get(client, next_url, headers, parsed.owner, parsed.repo)
             payload = resp.json()
             for item in payload:
                 commit = item.get("commit") or {}

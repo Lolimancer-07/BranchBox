@@ -23,6 +23,7 @@ import {
   RelaunchSnapshotResponse,
   SnapshotRecord,
   getApiHttpBase,
+  readApiJson,
 } from "../../../components/types";
 
 type SnapshotViewTab = "both" | "diff" | "runtime";
@@ -47,13 +48,7 @@ export default function SnapshotArchivePage() {
     fetch(`${getApiHttpBase()}/api/snapshots/${encodeURIComponent(snapshotId)}`, {
       cache: "no-store",
     })
-      .then(async (res) => {
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data.detail || `Snapshot '${snapshotId}' not found.`);
-        }
-        return data as SnapshotRecord;
-      })
+      .then((res) => readApiJson<SnapshotRecord>(res, `Snapshot '${snapshotId}' not found.`))
       .then((rec) => {
         if (!active) return;
         setSnapshot(rec);
@@ -85,11 +80,10 @@ export default function SnapshotArchivePage() {
         `${getApiHttpBase()}/api/snapshots/${encodeURIComponent(snapshot.snapshot_id)}/relaunch`,
         { method: "POST" }
       );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || `Failed to re-launch snapshot (HTTP ${res.status}).`);
-      }
-      const parsed = data as RelaunchSnapshotResponse;
+      const parsed = await readApiJson<RelaunchSnapshotResponse>(
+        res,
+        "Failed to re-launch live sandboxes."
+      );
       router.push(`/session/${parsed.session_id}`);
     } catch (err) {
       setRelaunchError(err instanceof Error ? err.message : "Failed to re-launch live sandboxes.");
