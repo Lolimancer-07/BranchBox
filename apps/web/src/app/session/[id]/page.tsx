@@ -627,6 +627,17 @@ export default function SessionWorkspacePage() {
     );
   }, [session?.instances, terminalBranch, primaryTerminalInstance]);
 
+  const latestLogsByBranch = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (let idx = logs.length - 1; idx >= 0; idx -= 1) {
+      const entry = logs[idx];
+      if (!map[entry.branch] && entry.line) {
+        map[entry.branch] = entry.line;
+      }
+    }
+    return map;
+  }, [logs]);
+
   const serviceNames = useMemo(() => {
     const names = new Set<string>();
     for (const inst of session?.instances ?? []) {
@@ -1123,6 +1134,7 @@ export default function SessionWorkspacePage() {
         ) : viewMode === "split" ? (
           <SplitPreviewWorkspace
             instances={session.instances}
+            latestLogsByBranch={latestLogsByBranch}
             onRestartBranch={handleRestartBranch}
             onOpenTerminal={handleOpenTerminal}
           />
@@ -1190,6 +1202,7 @@ export default function SessionWorkspacePage() {
             first={
               <SplitPreviewWorkspace
                 instances={session.instances}
+                latestLogsByBranch={latestLogsByBranch}
                 onRestartBranch={handleRestartBranch}
                 onOpenTerminal={handleOpenTerminal}
               />
@@ -1218,6 +1231,7 @@ export default function SessionWorkspacePage() {
             first={
               <SplitPreviewWorkspace
                 instances={session.instances}
+                latestLogsByBranch={latestLogsByBranch}
                 onRestartBranch={handleRestartBranch}
                 onOpenTerminal={handleOpenTerminal}
               />

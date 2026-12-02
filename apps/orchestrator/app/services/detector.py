@@ -1049,10 +1049,10 @@ def _detect_go_service(
     _, _, main_file, go_txt = candidates[0]
     rel_dir = main_file.relative_to(repo_dir).parent
     pkg_target = "." if rel_dir == Path(".") else f"./{rel_dir.as_posix()}"
-    build_cmd = f"go build -o ./out {pkg_target}"
+    build_cmd = f"go build -o /usr/local/bin/bb-go-app {pkg_target}"
 
     uses_port_flag = bool(re.search(r'flag\.\w+\(\s*"port"', go_txt))
-    cmd = "./out -port ${PORT:-3000}" if uses_port_flag else "./out"
+    cmd = "/usr/local/bin/bb-go-app -port ${PORT:-3000}" if uses_port_flag else "/usr/local/bin/bb-go-app"
 
     is_web = any(
         tok in go_txt
@@ -1091,7 +1091,7 @@ def _detect_rust_service(
     is_web = caps.rust_is_web or True
     return ServiceSpec(
         name=bin_name,
-        cmd="./target_bin",
+        cmd="/usr/local/bin/bb-rust-app",
         cwd="/app",
         build_cmd="cargo build --release",
         port=3000 if is_web else None,

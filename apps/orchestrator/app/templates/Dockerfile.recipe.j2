@@ -18,9 +18,9 @@ FROM alpine:3.20
 WORKDIR /app
 RUN apk add --no-cache ca-certificates tzdata tar
 COPY . /app
-COPY --from=builder /app/out /app/out
+COPY --from=builder /usr/local/bin/bb-go-app /usr/local/bin/bb-go-app
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
-RUN chmod +x /usr/local/bin/branchbox-entry.sh /app/out \
+RUN chmod +x /usr/local/bin/branchbox-entry.sh /usr/local/bin/bb-go-app \
     && mkdir -p /app/data /opt/branchbox-seed \
     && for d in data instance uploads storage media; do \
          if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
@@ -52,9 +52,9 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/*
 COPY . /app
-COPY --from=builder /tmp/target_bin /app/target_bin
+COPY --from=builder /tmp/target_bin /usr/local/bin/bb-rust-app
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
-RUN chmod +x /usr/local/bin/branchbox-entry.sh /app/target_bin \
+RUN chmod +x /usr/local/bin/branchbox-entry.sh /usr/local/bin/bb-rust-app \
     && mkdir -p /app/data /opt/branchbox-seed \
     && for d in data instance uploads storage media; do \
          if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
@@ -89,6 +89,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 {% endif %}
 
+{% if has_pyproject %}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    {% if stack.python_tool == "poetry" %}pip install --no-cache-dir poetry && poetry config virtualenvs.create false{% else %}pip install --no-cache-dir uv{% endif %}
+{% endif %}
+
 {% if stack.python_requirements_files %}
 {% for req in stack.python_requirements_files %}
 COPY {{ req }} /tmp/reqs/{{ loop.index0 }}-requirements.txt
@@ -105,9 +110,9 @@ RUN chmod +x /usr/local/bin/branchbox-entry.sh
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.cache/uv \
     {% if stack.python_tool == "poetry" %}
-    pip install --no-cache-dir poetry && poetry config virtualenvs.create false && (poetry install --no-interaction --no-ansi || poetry install --no-interaction --no-ansi --no-root)
+    (poetry install --no-interaction --no-ansi || poetry install --no-interaction --no-ansi --no-root)
     {% else %}
-    pip install --no-cache-dir uv && for ppdir in {{ pyproject_dirs | join(" ") }}; do \
+    for ppdir in {{ pyproject_dirs | join(" ") }}; do \
       if [ -f "$ppdir/pyproject.toml" ]; then \
         (cd "$ppdir" && uv pip install --system --no-cache .) || \
         python3 -c "import tomllib,subprocess; d=tomllib.load(open('$ppdir/pyproject.toml','rb')); p=d.get('project',{}); deps=list(p.get('dependencies') or []); g=d.get('dependency-groups',{}); [deps.extend(v) for v in g.values() if isinstance(v,list)]; deps=[x for x in deps if isinstance(x,str) and x.strip()]; subprocess.check_call(['uv','pip','install','--system','--no-cache',*deps]) if deps else None"; \

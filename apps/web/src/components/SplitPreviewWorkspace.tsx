@@ -7,12 +7,14 @@ import { BranchInstance } from "./types";
 
 interface SplitPreviewWorkspaceProps {
   instances: BranchInstance[];
+  latestLogsByBranch?: Record<string, string>;
   onRestartBranch: (branchSlug: string) => Promise<void>;
   onOpenTerminal?: (instanceId: string, branchName: string) => void;
 }
 
 export function SplitPreviewWorkspace({
   instances,
+  latestLogsByBranch,
   onRestartBranch,
   onOpenTerminal,
 }: SplitPreviewWorkspaceProps) {
@@ -121,6 +123,7 @@ export function SplitPreviewWorkspace({
             instance={instances[0]}
             roleLabel={roleForIndex(0)}
             isDraggingDivider={isDragging}
+            latestLog={latestLogsByBranch?.[instances[0].branch_name]}
             onRestartBranch={onRestartBranch}
             onOpenTerminal={onOpenTerminal}
           />
@@ -138,6 +141,7 @@ export function SplitPreviewWorkspace({
                 instance={instances[0]}
                 roleLabel={roleForIndex(0)}
                 isDraggingDivider={isDragging}
+                latestLog={latestLogsByBranch?.[instances[0].branch_name]}
                 onRestartBranch={onRestartBranch}
                 onOpenTerminal={onOpenTerminal}
               />
@@ -172,6 +176,7 @@ export function SplitPreviewWorkspace({
                 instance={instances[1]}
                 roleLabel={roleForIndex(1)}
                 isDraggingDivider={isDragging}
+                latestLog={latestLogsByBranch?.[instances[1].branch_name]}
                 onRestartBranch={onRestartBranch}
                 onOpenTerminal={onOpenTerminal}
               />
@@ -192,6 +197,7 @@ export function SplitPreviewWorkspace({
                 instance={instances[0]}
                 roleLabel={roleForIndex(0)}
                 isDraggingDivider={isDragging}
+                latestLog={latestLogsByBranch?.[instances[0].branch_name]}
                 onRestartBranch={onRestartBranch}
                 onOpenTerminal={onOpenTerminal}
               />
@@ -241,6 +247,7 @@ export function SplitPreviewWorkspace({
                     instance={inst}
                     roleLabel={roleForIndex(subIdx + 1)}
                     isDraggingDivider={isDragging}
+                    latestLog={latestLogsByBranch?.[inst.branch_name]}
                     onRestartBranch={onRestartBranch}
                     onOpenTerminal={onOpenTerminal}
                   />

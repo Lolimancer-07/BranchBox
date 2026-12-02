@@ -246,7 +246,7 @@ class SandboxManager:
                 if clean_dir and clean_dir.isalnum() and f"/app/{clean_dir}" not in tmpfs_mounts:
                     tmpfs_mounts[f"/app/{clean_dir}"] = "rw,noexec,nosuid,nodev,size=32m"
         if stack.use_workspace_copy:
-            tmpfs_mounts["/workspace"] = "rw,nosuid,nodev,size=128m"
+            tmpfs_mounts["/workspace"] = "rw,noexec,nosuid,nodev,size=128m"
         if "Next.js" in stack.languages:
             node_subdir = stack.node_workdir.strip("/")
             next_base = f"/app/{node_subdir}" if node_subdir and node_subdir != "." else "/app"

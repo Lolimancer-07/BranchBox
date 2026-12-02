@@ -82,6 +82,7 @@ async def lifespan(app: FastAPI):
         docker_client=docker_client,
         sandbox_manager=sandbox_manager,
     )
+    await orchestrator.reconcile_interrupted_sessions()
     reaper = SandboxReaper(
         settings=settings,
         docker_client=docker_client,

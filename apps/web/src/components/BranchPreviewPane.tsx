@@ -22,6 +22,7 @@ interface BranchPreviewPaneProps {
   instance: BranchInstance;
   roleLabel?: string;
   isDraggingDivider: boolean;
+  latestLog?: string;
   onRestartBranch: (branchSlug: string) => Promise<void>;
   onOpenTerminal?: (instanceId: string, branchName: string) => void;
 }
@@ -39,6 +40,7 @@ export function BranchPreviewPane({
   instance,
   roleLabel,
   isDraggingDivider,
+  latestLog,
   onRestartBranch,
   onOpenTerminal,
 }: BranchPreviewPaneProps) {
@@ -48,6 +50,7 @@ export function BranchPreviewPane({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [isRestarting, setIsRestarting] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [buildElapsedSec, setBuildElapsedSec] = useState(0);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
 
   const handleCopyUrl = () => {
@@ -91,6 +94,23 @@ export function BranchPreviewPane({
   const isStopped = instance.status === "stopped";
   const isBuilding = !isRunning && !isFailed && !isStopped;
   const activeStageIdx = PIPELINE_STAGES.findIndex((s) => s.key === instance.status);
+
+  useEffect(() => {
+    if (!isBuilding) {
+      setBuildElapsedSec(0);
+      return;
+    }
+    const startMs = Date.now();
+    setBuildElapsedSec(0);
+    const id = setInterval(() => {
+      setBuildElapsedSec(Math.floor((Date.now() - startMs) / 1000));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [isBuilding, instance.instance_id]);
+
+  const elapsedLabel = `${String(Math.floor(buildElapsedSec / 60)).padStart(2, "0")}:${String(
+    buildElapsedSec % 60
+  ).padStart(2, "0")}`;
 
   const handleRestartClick = async () => {
     setIsRestarting(true);
@@ -404,13 +424,16 @@ export function BranchPreviewPane({
         ) : isBuilding ? (
           <div className="flex flex-1 items-center justify-center p-4">
             <div className="w-full max-w-sm rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-5">
-              <div className="mb-3 flex items-center justify-between">
+              <div className="mb-3 flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-[#18181B]">
                   Building {instance.branch_name}
                 </h3>
-                <span className="font-mono text-[10.5px] text-[#0891B2]">
-                  {instance.instance_id}
-                </span>
+                <div className="flex items-center gap-2 font-mono text-[10.5px]">
+                  <span className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-1.5 py-0.5 text-[#52525B]">
+                    {elapsedLabel}
+                  </span>
+                  <span className="text-[#0891B2]">{instance.instance_id}</span>
+                </div>
               </div>
               <div className="space-y-2">
                 {PIPELINE_STAGES.map((stage, idx) => {
@@ -444,6 +467,14 @@ export function BranchPreviewPane({
                   );
                 })}
               </div>
+              {latestLog && (
+                <div
+                  title={latestLog}
+                  className="mt-2.5 truncate rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-1 font-mono text-[10px] text-[#52525B]"
+                >
+                  {latestLog}
+                </div>
+              )}
               <div className="mt-3 space-y-0.5 font-mono text-[10px] text-[#52525B]">
                 <div className="truncate">route: {instance.preview_url}</div>
                 <div className="truncate">net: {instance.network_name}</div>

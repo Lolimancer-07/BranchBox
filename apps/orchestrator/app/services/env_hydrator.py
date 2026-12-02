@@ -330,3 +330,4 @@ def mask_secrets(text: str, secret_values: list[str] | set[str]) -> str:
         if secret and len(secret) >= 6 and secret in masked:
             masked = masked.replace(secret, "***REDACTED***")
     return masked
+

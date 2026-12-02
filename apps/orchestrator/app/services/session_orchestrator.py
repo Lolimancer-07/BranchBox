@@ -177,6 +177,40 @@ class SessionOrchestrator:
             for iid, task in self._branch_tasks.items()
         )
 
+    async def reconcile_interrupted_sessions(self) -> int:
+        """Mark stale provisioning sessions left by a previous orchestrator shutdown as failed."""
+        transient = {"queued", "cloning", "building", "starting"}
+        reconciled = 0
+        async for key in self.redis.scan_iter(match="branchbox:session:*"):
+            sid = key.removeprefix("branchbox:session:")
+            session = await self.get_session(sid)
+            if session is None or session.status == "stopped":
+                continue
+            interrupted = [
+                inst
+                for inst in session.instances
+                if inst.status in transient and inst.instance_id not in self._branch_tasks
+            ]
+            if not interrupted:
+                continue
+            for inst in interrupted:
+                await self._mutate_instance(
+                    sid,
+                    inst.instance_id,
+                    status="failed",
+                    error="Provisioning was interrupted when the orchestrator restarted. Click Relaunch Repo to retry.",
+                    container_id="",
+                    tap_container_id="",
+                )
+                await self.publish_log(
+                    sid,
+                    inst.branch_name,
+                    "[branchbox] Provisioning was interrupted by an orchestrator restart; click Relaunch Repo to retry.",
+                    default_service="branchbox",
+                )
+                reconciled += 1
+        return reconciled
+
     async def shutdown(self) -> None:
         for comp in list(self._comparators.values()):
             await comp.stop()
@@ -914,7 +948,20 @@ class SessionOrchestrator:
             await sys_log(f"[branchbox] Branch '{branch_name}' running at {instance.preview_url}")
 
         except asyncio.CancelledError:
-            await sys_log(f"[branchbox] Branch '{branch_name}' provisioning cancelled.")
+            try:
+                current = await self.get_session(session_id)
+                if current is not None and current.status != "stopped":
+                    await self._mutate_instance(
+                        session_id,
+                        instance_id,
+                        status="failed",
+                        error="Branch provisioning cancelled while orchestrator shut down. Click Relaunch Repo to retry.",
+                        container_id="",
+                        tap_container_id="",
+                    )
+                await sys_log(f"[branchbox] Branch '{branch_name}' provisioning cancelled.")
+            except Exception:
+                pass
             raise
         except (BuildError, SandboxStartupError, PolyglotStartupError, APIError, Exception) as exc:
             err_msg = str(exc) or exc.__class__.__name__

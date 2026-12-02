@@ -20,6 +20,8 @@ if [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] && [ -d "/workspace" ] && [ -w "/w
                 --exclude='./.venv' \
                 --exclude='./venv' \
                 --exclude='./target' \
+                --exclude='./out' \
+                --exclude='./target_bin' \
                 -cf - .
         ) | (cd /workspace && tar -xf -)
 

@@ -33,7 +33,7 @@ cleanup() {
     [[ -n "${sid}" ]] && curl -fsS -X DELETE "${ORCHESTRATOR_URL}/api/sessions/${sid}" >/dev/null 2>&1 || true
   done
   for d in "${CREATED_DIRS[@]:-}"; do
-    [[ -n "${d}" && -d "${d}" ]] && rm -rf "${d}" >/dev/null 2>&1 || true
+    [[ -n "${d}" && -e "${d}" ]] && rm -rf "${d}" >/dev/null 2>&1 || true
   done
 }
 trap cleanup EXIT
@@ -50,6 +50,7 @@ create_git_repo() {
 wait_session_running() {
   local sid="$1"
   local label="$2"
+  local out_file="$3"
   local deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
   while true; do
     if (( $(date +%s) >= deadline )); then
@@ -57,11 +58,15 @@ wait_session_running() {
       return 1
     fi
     local sess_json status err
-    sess_json="$(curl -fsS "${ORCHESTRATOR_URL}/api/sessions/${sid}")"
+    sess_json="$(curl -fsS "${ORCHESTRATOR_URL}/api/sessions/${sid}" 2>/dev/null || true)"
+    if [[ -z "${sess_json}" ]]; then
+      sleep 2
+      continue
+    fi
     status="$(JSON_IN="${sess_json}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["status"])')"
     err="$(JSON_IN="${sess_json}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0].get("error") or "")')"
     if [[ "${status}" == "running" ]]; then
-      echo "${sess_json}"
+      printf '%s' "${sess_json}" > "${out_file}"
       return 0
     fi
     if [[ "${status}" == "failed" || "${status}" == "stopped" ]]; then
@@ -93,41 +98,46 @@ curl -fsS "${ORCHESTRATOR_URL}/api/system/health" >/dev/null || {
   exit 1
 }
 
-# Check whether local fixtures are permitted cleanly on the running orchestrator
-ALLOW_CHECK_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${ORCHESTRATOR_URL}/api/sessions" -H 'Content-Type: application/json' -d '{"repo_url":"file:///tmp/branchbox-sandboxes/fixture-nonexistent","branches":["main"]}')"
-if [[ "${ALLOW_CHECK_CODE}" == "422" ]]; then
-  PROBE_MSG="$(curl -s -X POST "${ORCHESTRATOR_URL}/api/sessions" -H 'Content-Type: application/json' -d '{"repo_url":"file:///tmp/branchbox-sandboxes/fixture-nonexistent","branches":["main"]}')"
-  if [[ "${PROBE_MSG}" == *"blocked by security policy"* ]]; then
-    echo "[compat-smoke] NOTE: Orchestrator has ALLOW_LOCAL_FIXTURES=false."
-    echo "[compat-smoke] To run local synthetic fixtures, restart orchestrator with ALLOW_LOCAL_FIXTURES=true."
-    FIXTURES_ENABLED=0
-  else
-    FIXTURES_ENABLED=1
-  fi
+# ------------------------------------------------------------------
+# Test 1: Pure Static HTML (nginx:alpine fast path + SPA fallback)
+# Also probes whether ALLOW_LOCAL_FIXTURES=true without consuming extra rate-limit credits
+# ------------------------------------------------------------------
+D1="/tmp/branchbox-sandboxes/fixture-compat-static-$$"
+CREATED_DIRS+=("${D1}")
+mkdir -p "${D1}"
+cat > "${D1}/index.html" <<'EOF'
+<!doctype html>
+<html><body><h1>Static HTML Compat OK</h1></body></html>
+EOF
+create_git_repo "${D1}"
+
+FIXTURE_PROBE_FILE="$(mktemp)"
+CREATED_DIRS+=("${FIXTURE_PROBE_FILE}")
+T1_CODE="$(curl -s -o "${FIXTURE_PROBE_FILE}" -w '%{http_code}' -X POST "${ORCHESTRATOR_URL}/api/sessions" \
+  -H 'Content-Type: application/json' -d "{\"repo_url\":\"file://${D1}\",\"branches\":[\"main\"]}")"
+T1_BODY="$(cat "${FIXTURE_PROBE_FILE}")"
+
+if [[ "${T1_CODE}" == "422" && "${T1_BODY}" == *"blocked by security policy"* ]]; then
+  echo "[compat-smoke] NOTE: Orchestrator has ALLOW_LOCAL_FIXTURES=false."
+  echo "[compat-smoke] To run local synthetic fixtures, restart orchestrator with ALLOW_LOCAL_FIXTURES=true."
+  FIXTURES_ENABLED=0
+elif [[ "${T1_CODE}" != "200" && "${T1_CODE}" != "201" ]]; then
+  echo "[compat-smoke] ERROR: Test1 session creation returned HTTP ${T1_CODE}: ${T1_BODY}" >&2
+  exit 1
 else
   FIXTURES_ENABLED=1
 fi
 
 if [[ "${FIXTURES_ENABLED}" -eq 1 ]]; then
-  # ------------------------------------------------------------------
-  # Test 1: Pure Static HTML (nginx:alpine fast path + SPA fallback)
-  # ------------------------------------------------------------------
-  D1="/tmp/branchbox-sandboxes/fixture-compat-static-$$"
-  CREATED_DIRS+=("${D1}")
-  mkdir -p "${D1}"
-  cat > "${D1}/index.html" <<'EOF'
-<!doctype html>
-<html><body><h1>Static HTML Compat OK</h1></body></html>
-EOF
-  create_git_repo "${D1}"
-
-  RESP1="$(curl -fsS -X POST "${ORCHESTRATOR_URL}/api/sessions" -H 'Content-Type: application/json' \
-    -d "{\"repo_url\":\"file://${D1}\",\"branches\":[\"main\"]}")"
+  RESP1="${T1_BODY}"
   SID1="$(JSON_IN="${RESP1}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["session_id"])')"
   CREATED_SESSIONS+=("${SID1}")
   echo "[compat-smoke] Static HTML session: ${SID1}"
 
-  if SESS1="$(wait_session_running "${SID1}" "Test1 Static HTML")"; then
+  OUT1="$(mktemp)"
+  CREATED_DIRS+=("${OUT1}")
+  if wait_session_running "${SID1}" "Test1 Static HTML" "${OUT1}"; then
+    SESS1="$(cat "${OUT1}")"
     MODE1="$(JSON_IN="${SESS1}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["mode"])')"
     URL1="$(JSON_IN="${SESS1}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["preview_url"])')"
     CID1="$(JSON_IN="${SESS1}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["container_id"])')"
@@ -141,6 +151,7 @@ EOF
       fail "1. Static HTML failed (mode=${MODE1})"
     fi
     verify_phase5_hardening "1. Static HTML" "${CID1}" "${NET1}"
+    curl -fsS -X DELETE "${ORCHESTRATOR_URL}/api/sessions/${SID1}" >/dev/null 2>&1 || true
   fi
 
   # ------------------------------------------------------------------
@@ -235,7 +246,10 @@ EOF
   CREATED_SESSIONS+=("${SID2}")
   echo "[compat-smoke] pyproject + SQLite + port 8000 session: ${SID2}"
 
-  if SESS2="$(wait_session_running "${SID2}" "Test2 pyproject SQLite")"; then
+  OUT2="$(mktemp)"
+  CREATED_DIRS+=("${OUT2}")
+  if wait_session_running "${SID2}" "Test2 pyproject SQLite" "${OUT2}"; then
+    SESS2="$(cat "${OUT2}")"
     MODE2="$(JSON_IN="${SESS2}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["mode"])')"
     UPORT2="$(JSON_IN="${SESS2}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0].get("detected_upstream_port"))')"
     IID2="$(JSON_IN="${SESS2}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["instance_id"])')"
@@ -258,6 +272,7 @@ EOF
       fail "2. pyproject/SQLite/port8000 mismatch (mode=${MODE2}, port=${UPORT2}, redis=${REDIS_PORT2}, root=${ROOT2}, items=${ITEMS2})"
     fi
     verify_phase5_hardening "2. pyproject+SQLite" "${CID2}" "${NET2}"
+    curl -fsS -X DELETE "${ORCHESTRATOR_URL}/api/sessions/${SID2}" >/dev/null 2>&1 || true
   fi
 
   # ------------------------------------------------------------------
@@ -285,7 +300,10 @@ EOF
   CREATED_SESSIONS+=("${SID3}")
   echo "[compat-smoke] Native Dockerfile EXPOSE 8080 session: ${SID3}"
 
-  if SESS3="$(wait_session_running "${SID3}" "Test3 Native Dockerfile")"; then
+  OUT3="$(mktemp)"
+  CREATED_DIRS+=("${OUT3}")
+  if wait_session_running "${SID3}" "Test3 Native Dockerfile" "${OUT3}"; then
+    SESS3="$(cat "${OUT3}")"
     MODE3="$(JSON_IN="${SESS3}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["mode"])')"
     URL3="$(JSON_IN="${SESS3}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["preview_url"])')"
     CID3="$(JSON_IN="${SESS3}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["container_id"])')"
@@ -300,6 +318,7 @@ EOF
       fail "3. Native Dockerfile failed (mode=${MODE3}, egress_exit=${EGRESS_EXIT})"
     fi
     verify_phase5_hardening "3. Native Dockerfile" "${CID3}" "${NET3}"
+    curl -fsS -X DELETE "${ORCHESTRATOR_URL}/api/sessions/${SID3}" >/dev/null 2>&1 || true
   fi
 fi
 
@@ -317,7 +336,10 @@ if [[ -n "${EXTRA_REPO_URL}" ]]; then
   CREATED_SESSIONS+=("${SID4}")
   echo "[compat-smoke] Public repo (${DEF_BR}) session: ${SID4}"
 
-  if SESS4="$(wait_session_running "${SID4}" "Test4 Public Repo")"; then
+  OUT4="$(mktemp)"
+  CREATED_DIRS+=("${OUT4}")
+  if wait_session_running "${SID4}" "Test4 Public Repo" "${OUT4}"; then
+    SESS4="$(cat "${OUT4}")"
     MODE4="$(JSON_IN="${SESS4}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["mode"])')"
     UPORT4="$(JSON_IN="${SESS4}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0].get("detected_upstream_port"))')"
     URL4="$(JSON_IN="${SESS4}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_IN"])["instances"][0]["preview_url"])')"

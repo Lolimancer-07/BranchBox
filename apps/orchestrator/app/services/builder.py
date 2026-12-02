@@ -385,6 +385,41 @@ def _write_entrypoint_script(meta_dir: Path) -> Path:
     return entry_path
 
 
+def _ensure_fast_dockerignore(clone_dir: Path) -> None:
+    """Exclude .git and transient caches from generated Docker build contexts while preserving .branchbox."""
+    dockerignore_path = clone_dir / ".dockerignore"
+    required_unignore = ["!.branchbox", "!.branchbox/**"]
+    default_ignores = [
+        ".git",
+        ".git/**",
+        "**/__pycache__",
+        "**/*.pyc",
+        ".pytest_cache",
+        "node_modules",
+        ".venv",
+        "venv",
+    ]
+    if not dockerignore_path.is_file():
+        lines = [*default_ignores, *required_unignore]
+        dockerignore_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return
+
+    existing_lines = dockerignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    stripped = {ln.strip() for ln in existing_lines}
+    additions: list[str] = []
+    if ".git" not in stripped and ".git/" not in stripped and "**/.git" not in stripped:
+        additions.extend([".git", ".git/**"])
+    for entry in required_unignore:
+        if entry not in stripped:
+            additions.append(entry)
+    if additions:
+        body = "\n".join(existing_lines).rstrip("\n")
+        dockerignore_path.write_text(
+            (body + "\n" if body else "") + "\n".join(additions) + "\n",
+            encoding="utf-8",
+        )
+
+
 async def _build_with_buildx(
     *,
     clone_dir: Path,
@@ -395,7 +430,11 @@ async def _build_with_buildx(
     timeout_seconds: int,
     step_label: str,
     build_args: dict[str, str] | None = None,
+    exclude_vcs_context: bool = True,
 ) -> None:
+    if exclude_vcs_context:
+        await asyncio.to_thread(_ensure_fast_dockerignore, clone_dir)
+
     env = os.environ.copy()
     env["DOCKER_BUILDKIT"] = "1" if docker_buildkit else "0"
     env["BUILDKIT_PROGRESS"] = "plain"
@@ -674,6 +713,7 @@ async def build_native_dockerfile_image(
         timeout_seconds=timeout_seconds,
         step_label=f"dockerfile build ({image_name})",
         build_args=build_args,
+        exclude_vcs_context=False,
     )
     await log_cb(f"[dockerfile] Native image '{image_name}' built successfully")
 
@@ -701,7 +741,7 @@ async def build_recipe_image(
         primary_port = stack.primary_web_port or (primary_svc.port if primary_svc and primary_svc.port else 3000)
         start_cmd = primary_svc.cmd if primary_svc else "python3 -m http.server 3000"
         go_build_cmd = (
-            primary_svc.build_cmd if (primary_svc and primary_svc.build_cmd) else "go build -o ./out ."
+            primary_svc.build_cmd if (primary_svc and primary_svc.build_cmd) else "go build -o /usr/local/bin/bb-go-app ."
         )
         svc_subdir = ""
         if primary_svc and primary_svc.cwd.startswith("/app/"):
