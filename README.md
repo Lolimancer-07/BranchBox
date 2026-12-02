@@ -218,8 +218,8 @@ ping -c 1 test.localtest.me
 
 ### 2. Install gVisor (`runsc`)
 ```bash
-git clone [https://github.com/Lolimancer-07/branchbox.git](https://github.com/Lolimancer-07/branchbox.git)
-cd branchbox
+git clone https://github.com/Lolimancer-07/BranchBox.git
+cd BranchBox
 chmod +x scripts/*.sh
 sudo ./scripts/setup-gvisor.sh
 ```
@@ -255,7 +255,7 @@ Build the tap sidecar, pre-warm base images, and pre-pull official database imag
 ```bash
 docker compose up -d --build
 ```
-* **Web Workspace:** `http://localhost:3000`
+* **Web Workspace:** `http://localhost:3002` (or `http://branchbox.localtest.me` via Traefik)
 * **API Health & gVisor Status:** `http://localhost:8000/api/system/health`
 * **Traefik Local Dashboard:** `http://localhost:8080`
 
@@ -288,7 +288,7 @@ Point two `A` records to your VPS public IPv4 address:
 
 ### 2. Provision the VPS
 ```bash
-git clone [https://github.com/Lolimancer-07/branchbox.git](https://github.com/Lolimancer-07/branchbox.git) /opt/branchbox
+git clone https://github.com/Lolimancer-07/BranchBox.git /opt/branchbox
 cd /opt/branchbox
 chmod +x scripts/*.sh
 sudo ./scripts/provision-vps.sh
