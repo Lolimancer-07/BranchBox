@@ -131,6 +131,8 @@ class SessionOrchestrator:
         self.build_scheduler = PriorityBuildScheduler(
             max_concurrent=settings.max_concurrent_builds,
             per_session_limit=settings.per_session_build_concurrency,
+            redis_client=redis_client,
+            lock_ttl_seconds=settings.build_lock_ttl_seconds,
         )
         self.build_coordinator = SingleFlightBuildCoordinator(
             redis_client,

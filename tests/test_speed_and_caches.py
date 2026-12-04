@@ -118,6 +118,89 @@ async def test_scheduler_prioritizes_interactive_over_background() -> None:
 
 
 @pytest.mark.asyncio
+async def test_scheduler_redis_admission_reserves_and_releases_slots(fake_redis: Any) -> None:
+    scheduler = PriorityBuildScheduler(
+        max_concurrent=1,
+        per_session_limit=2,
+        redis_client=fake_redis,
+        lock_ttl_seconds=60,
+    )
+
+    first_release = asyncio.Event()
+
+    async def hold(session_id: str) -> None:
+        async with scheduler.slot(session_id):
+            await first_release.wait()
+
+    first = asyncio.create_task(hold("s1"))
+    await asyncio.sleep(0.01)
+    assert scheduler.active_count == 1
+
+    second = asyncio.create_task(hold("s2"))
+    await asyncio.sleep(0.05)
+    assert scheduler.waiting_count == 1
+    first_release.set()
+    await asyncio.gather(first, second)
+    assert scheduler.active_count == 0
+
+    # Admission tokens are released on exit; a fresh session acquires immediately.
+    async with scheduler.slot("s3"):
+        assert scheduler.active_count == 1
+    assert scheduler.active_count == 0
+    assert await fake_redis.get("branchbox:buildsess:s3") is None
+
+
+@pytest.mark.asyncio
+async def test_scheduler_redis_admission_enforces_per_session_limit(fake_redis: Any) -> None:
+    scheduler = PriorityBuildScheduler(
+        max_concurrent=4,
+        per_session_limit=1,
+        redis_client=fake_redis,
+        lock_ttl_seconds=60,
+    )
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        async with scheduler.slot("same-session"):
+            await release.wait()
+
+    first = asyncio.create_task(hold())
+    await asyncio.sleep(0.01)
+    second = asyncio.create_task(hold())
+    await asyncio.sleep(0.05)
+    assert scheduler.waiting_count == 1
+
+    release.set()
+    await asyncio.gather(first, second)
+    assert scheduler.active_count == 0
+    assert await fake_redis.get("branchbox:buildsess:same-session") is None
+
+
+@pytest.mark.asyncio
+async def test_scheduler_redis_admission_falls_back_to_queue_when_slot_busy(fake_redis: Any) -> None:
+    scheduler = PriorityBuildScheduler(
+        max_concurrent=1,
+        per_session_limit=2,
+        redis_client=fake_redis,
+        lock_ttl_seconds=60,
+    )
+
+    first_release = asyncio.Event()
+
+    async def hold(session_id: str) -> None:
+        async with scheduler.slot(session_id):
+            await first_release.wait()
+
+    first = asyncio.create_task(hold("holder"))
+    await asyncio.sleep(0.01)
+    second = asyncio.create_task(hold("queued"))
+    await asyncio.sleep(0.05)
+    assert scheduler.waiting_count == 1
+    first_release.set()
+    await asyncio.gather(first, second)
+
+
+@pytest.mark.asyncio
 async def test_single_flight_coalesces_identical_builds_and_tracks_refs(fake_redis: Any) -> None:
     docker = FakeDocker()
     coordinator = SingleFlightBuildCoordinator(fake_redis, docker)  # type: ignore[arg-type]

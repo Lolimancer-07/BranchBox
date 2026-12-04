@@ -27,6 +27,8 @@ PRIORITY_BACKGROUND = 4
 
 IMG_REFS_KEY_PREFIX = "branchbox:img_refs:"
 BUILD_LOCK_KEY_PREFIX = "branchbox:buildlock:"
+BUILD_ADMISSION_KEY_PREFIX = "branchbox:buildslot:"
+BUILD_SESSION_SLOT_KEY_PREFIX = "branchbox:buildsess:"
 
 _RELEASE_LOCK_LUA = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -108,16 +110,34 @@ def compute_build_key(
 
 
 class PriorityBuildScheduler:
-    """Fair priority build slot scheduler with per-session concurrency bounds."""
+    """Fair priority build slot scheduler with per-session concurrency bounds.
 
-    def __init__(self, *, max_concurrent: int = 1, per_session_limit: int = 2) -> None:
+    When a Redis client is configured, admission is reserved through Redis
+    (`SET NX PX` + per-session counters) so build capacity is enforced across
+    orchestrator restarts; otherwise it falls back to the in-process queue.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_concurrent: int = 1,
+        per_session_limit: int = 2,
+        redis_client: Redis | None = None,
+        lock_ttl_seconds: int = 900,
+    ) -> None:
         self._max_concurrent = max(1, max_concurrent)
         self._per_session_limit = max(1, per_session_limit)
+        self._redis = redis_client
+        self._lock_ttl_seconds = max(30, lock_ttl_seconds)
         self._active_total = 0
         self._active_per_session: dict[str, int] = {}
         self._seq = 0
         # heap entries: (priority, seq, session_id, future)
         self._waiters: list[tuple[int, int, str, asyncio.Future[None]]] = []
+
+    @property
+    def redis(self) -> Redis | None:
+        return self._redis
 
     @property
     def active_count(self) -> int:
@@ -153,8 +173,64 @@ class PriorityBuildScheduler:
         for item in requeue:
             heapq.heappush(self._waiters, item)
 
+    async def _try_acquire_redis_slot(self, session_id: str) -> str | None:
+        """Reserve the single global build admission slot in Redis; returns token or None."""
+        redis = self.redis
+        if redis is None:
+            return None
+        token = secrets.token_hex(16)
+        key = f"{BUILD_ADMISSION_KEY_PREFIX}global"
+        acquired = await redis.set(key, token, ex=self._lock_ttl_seconds, nx=True)
+        if not acquired:
+            return None
+        count_key = f"{BUILD_SESSION_SLOT_KEY_PREFIX}{session_id}"
+        current = int(await redis.get(count_key) or 0)
+        new_count = current + 1
+        await redis.set(count_key, str(new_count))
+        if new_count > self._per_session_limit:
+            await self._release_admission_token(token, session_id)
+            return None
+        return token
+
+    async def _release_admission_token(self, token: str, session_id: str) -> None:
+        redis = self.redis
+        if redis is None:
+            return
+        key = f"{BUILD_ADMISSION_KEY_PREFIX}global"
+        released = False
+        try:
+            released = bool(await cast(Awaitable[object], redis.eval(_RELEASE_LOCK_LUA, 1, key, token)))
+        except Exception as exc:
+            logger.debug("Build admission release failed: %s", exc)
+        if released:
+            count_key = f"{BUILD_SESSION_SLOT_KEY_PREFIX}{session_id}"
+            current = int(await redis.get(count_key) or 0)
+            if current <= 1:
+                try:
+                    await redis.delete(count_key)
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.debug("Build session slot cleanup failed: %s", exc)
+            else:
+                try:
+                    await redis.set(count_key, str(current - 1))
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.debug("Build session slot decrement failed: %s", exc)
+
     @contextlib.asynccontextmanager
     async def slot(self, session_id: str, *, priority: int = PRIORITY_INTERACTIVE) -> AsyncIterator[None]:
+        token: str | None = None
+        if self.redis is not None:
+            token = await self._try_acquire_redis_slot(session_id)
+        if token is not None:
+            self._active_total += 1
+            self._active_per_session[session_id] = self._active_per_session.get(session_id, 0) + 1
+            try:
+                yield
+            finally:
+                self._release(session_id)
+                await self._release_admission_token(token, session_id)
+            return
+
         if self._can_run(session_id):
             self._active_total += 1
             self._active_per_session[session_id] = self._active_per_session.get(session_id, 0) + 1
