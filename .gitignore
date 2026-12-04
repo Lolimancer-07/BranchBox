@@ -4,16 +4,59 @@
 !.env.example
 !.env.prod.example
 
-# Python caches & virtualenvs
+# Python caches, virtualenvs & packaging artifacts
 **/__pycache__/
 **/*.py[cod]
-.pytest_cache/
-.venv/
-venv/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.venv/
+**/venv/
+**/*.egg-info/
+**/.eggs/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
 
-# Node / Next.js build outputs
+# Node / Next.js build, test & package-manager artifacts
 **/node_modules/
 **/.next/
 **/.turbo/
 **/*.tsbuildinfo
+apps/web/out/
+**/coverage/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-store/
+
+# Benchmark & compatibility ephemeral run outputs (keep perf/baseline/ tracked)
+perf/results/
+
+# Internal planning docs & scratch artifacts
+plan.md
+plan2.md
+*.bak
+*.orig
+*.tmp
+tmp/
+
+# Local runtime state & databases
+.branchbox/
+/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
 
