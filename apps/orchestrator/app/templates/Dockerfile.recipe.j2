@@ -67,6 +67,21 @@ ENV PORT={{ primary_port }} \
 EXPOSE {{ primary_port }}
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
 
+{% elif "Dart" in stack.languages %}
+# syntax=docker/dockerfile:1
+FROM dart:stable
+WORKDIR /app
+COPY pubspec.* ./
+RUN dart pub get
+COPY . .
+COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
+RUN chmod +x /usr/local/bin/branchbox-entry.sh \
+    && mkdir -p /app/data /opt/branchbox-seed
+ENV PORT={{ primary_port }} \
+    HOST=0.0.0.0
+EXPOSE {{ primary_port }}
+CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
+
 {% else %}
 # syntax=docker/dockerfile:1
 FROM {{ prewarmed_base or python_base_image or "python:3.12-slim" }}

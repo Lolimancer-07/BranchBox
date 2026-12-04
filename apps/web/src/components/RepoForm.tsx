@@ -1,9 +1,35 @@
 "use client";
 
-import { FormEvent, useState } from "react";
-import { GitBranch, GitCompare, Link2, Play, Plus, X } from "lucide-react";
+import { FormEvent, useMemo, useState } from "react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  GitBranch,
+  GitCompare,
+  KeyRound,
+  Link2,
+  Play,
+  Plus,
+  ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { apiFetch } from "../lib/auth-client";
-import { BranchInfo, BranchesResponse, SandboxSession, readApiJson } from "./types";
+import {
+  OverridesDraft,
+  OverridesEditor,
+  createEmptyOverridesDraft,
+  serializeOverridesDraft,
+} from "./OverridesEditor";
+import {
+  BranchInfo,
+  BranchesResponse,
+  CompatibilityReport,
+  SandboxSession,
+  readApiJson,
+} from "./types";
 
 interface RepoFormProps {
   onSessionCreated: (session: SandboxSession) => void;
@@ -34,6 +60,15 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
   const [showThirdBranch, setShowThirdBranch] = useState(false);
   const [thirdBranch, setThirdBranch] = useState("");
   const [isFetchingBranches, setIsFetchingBranches] = useState(false);
+  const [isInspecting, setIsInspecting] = useState(false);
+  const [inspectReport, setInspectReport] = useState<CompatibilityReport | null>(null);
+  const [confirmTierC, setConfirmTierC] = useState(false);
+  const [showTokenInput, setShowTokenInput] = useState(false);
+  const [gitToken, setGitToken] = useState("");
+  const [showOverrides, setShowOverrides] = useState(false);
+  const [overridesDraft, setOverridesDraft] = useState<OverridesDraft>(() =>
+    createEmptyOverridesDraft()
+  );
   const [isLaunching, setIsLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -42,24 +77,43 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
     repoUrl.trim().replace(/\/+$/, "").replace(/\.git$/, "") ===
       loadedRepoUrl.replace(/\/+$/, "").replace(/\.git$/, "");
 
+  const hasCustomOverrides = useMemo(
+    () => serializeOverridesDraft(overridesDraft).overrides !== null,
+    [overridesDraft]
+  );
+
+  function buildAuthHeaders(includeJson = true): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (includeJson) {
+      headers["Content-Type"] = "application/json";
+    }
+    const trimmed = gitToken.trim();
+    if (trimmed) {
+      headers["X-Git-Token"] = trimmed;
+    }
+    return headers;
+  }
+
   async function handleFetchBranches(targetUrl?: string) {
     const candidate = (targetUrl ?? repoUrl).trim();
     if (!candidate) {
-      setError("Paste a public GitHub repository URL first.");
+      setError("Paste a Git repository URL (GitHub, GitLab, Bitbucket, Codeberg) first.");
       return;
     }
 
     setError(null);
+    setInspectReport(null);
+    setConfirmTierC(false);
     setIsFetchingBranches(true);
     try {
       const res = await apiFetch("/api/repos/branches", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildAuthHeaders(true),
         body: JSON.stringify({ repo_url: candidate }),
       });
       const parsed = await readApiJson<BranchesResponse>(
         res,
-        "Failed to fetch branches from GitHub."
+        "Failed to fetch branches from repository."
       );
       setBranches(parsed.branches);
       setLoadedRepoUrl(parsed.repo_url);
@@ -116,10 +170,62 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
     setThirdBranch("");
   }
 
+  async function handleInspectRepo() {
+    const candidate = (loadedRepoUrl ?? repoUrl).trim();
+    if (!candidate) {
+      setError("Enter a repository URL first.");
+      return;
+    }
+    const serialized = serializeOverridesDraft(overridesDraft);
+    if (serialized.error) {
+      setError(serialized.error);
+      return;
+    }
+    setError(null);
+    setIsInspecting(true);
+    try {
+      const res = await apiFetch("/api/repos/inspect", {
+        method: "POST",
+        headers: buildAuthHeaders(true),
+        body: JSON.stringify({
+          repo_url: candidate,
+          branch: baseBranch || undefined,
+          overrides: serialized.overrides,
+        }),
+      });
+      const report = await readApiJson<CompatibilityReport>(
+        res,
+        "Failed to inspect repository compatibility."
+      );
+      setInspectReport(report);
+      setConfirmTierC(false);
+      if (report.monorepo_apps.length > 0 && !showOverrides) {
+        setShowOverrides(true);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to inspect repository.");
+    } finally {
+      setIsInspecting(false);
+    }
+  }
+
   async function handleLaunch(e: FormEvent) {
     e.preventDefault();
     if (!branchesMatchInput || !baseBranch) {
       await handleFetchBranches();
+      return;
+    }
+
+    const serialized = serializeOverridesDraft(overridesDraft);
+    if (serialized.error) {
+      setError(serialized.error);
+      return;
+    }
+
+    if (inspectReport?.tier === "C" && !confirmTierC) {
+      setError(
+        "Compatibility preflight flagged Tier C warnings/unsupported items. Confirm 'Launch anyway' below to proceed."
+      );
       return;
     }
 
@@ -145,10 +251,12 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
       }
       const res = await apiFetch("/api/sessions", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildAuthHeaders(true),
         body: JSON.stringify({
           repo_url: loadedRepoUrl ?? repoUrl.trim(),
           branches: chosen,
+          overrides: serialized.overrides,
+          allow_tier_c: inspectReport?.tier === "C" ? confirmTierC : true,
         }),
       });
       const data = await readApiJson<SandboxSession>(res, "Failed to launch sandbox session.");
@@ -173,6 +281,9 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
     setCompareEnabled(false);
     setShowThirdBranch(false);
     setLoadedRepoUrl(null);
+    setInspectReport(null);
+    setConfirmTierC(false);
+    setOverridesDraft(createEmptyOverridesDraft());
     setError(null);
   }
 
@@ -204,14 +315,18 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
             }}
             onPaste={(e) => {
               const pasted = e.clipboardData.getData("text").trim();
-              if (/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/i.test(pasted)) {
+              if (
+                /^https:\/\/(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|gitea\.com)\/[^/\s]+\/[^/\s]+/i.test(
+                  pasted
+                )
+              ) {
                 setTimeout(() => {
                   void handleFetchBranches(pasted);
                 }, 0);
               }
             }}
-            placeholder="https://github.com/owner/repo (single-service or polyglot)"
-            aria-label="Public GitHub repository URL"
+            placeholder="https://github.com/owner/repo (or GitLab / Bitbucket / Codeberg)"
+            aria-label="Git repository URL"
             className={`h-10 w-full rounded-md border border-[#E4E4E7] bg-[#FFFFFF] pl-9 font-mono text-xs text-[#18181B] placeholder:text-[#52525B]/60 focus:border-[#0891B2] focus:outline-none focus:ring-1 focus:ring-[#0891B2] ${
               repoUrl ? "pr-28" : "pr-20"
             }`}
@@ -255,20 +370,81 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
         </button>
       </div>
 
-      {!compact && (!branchesMatchInput || branches.length === 0) && (
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#52525B]">
-          <span>Quick try:</span>
-          {SAMPLE_REPOS.map((preset) => (
-            <button
-              key={preset.url}
-              type="button"
-              onClick={() => handleSampleFill(preset.url)}
-              disabled={isFetchingBranches || isLaunching}
-              className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-0.5 font-mono text-[10.5px] text-[#18181B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
-            >
-              {preset.label}
-            </button>
-          ))}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#52525B]">
+        {!compact && (!branchesMatchInput || branches.length === 0) ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span>Quick try:</span>
+            {SAMPLE_REPOS.map((preset) => (
+              <button
+                key={preset.url}
+                type="button"
+                onClick={() => handleSampleFill(preset.url)}
+                disabled={isFetchingBranches || isLaunching}
+                className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-0.5 font-mono text-[10.5px] text-[#18181B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div />
+        )}
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowTokenInput((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
+              gitToken.trim() || showTokenInput
+                ? "border-[#0891B2]/50 bg-[#0891B2]/10 text-[#0891B2]"
+                : "border-[#E4E4E7] bg-[#F4F4F5] text-[#52525B] hover:text-[#18181B]"
+            }`}
+          >
+            <KeyRound className="h-3 w-3" />
+            <span>{gitToken.trim() ? "Token set" : "Private Token"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowOverrides((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
+              hasCustomOverrides || showOverrides
+                ? "border-[#0891B2]/50 bg-[#0891B2]/10 text-[#0891B2]"
+                : "border-[#E4E4E7] bg-[#F4F4F5] text-[#52525B] hover:text-[#18181B]"
+            }`}
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            <span>{hasCustomOverrides ? "Overrides active" : "Advanced Overrides"}</span>
+            {showOverrides ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+          </button>
+        </div>
+      </div>
+
+      {showTokenInput && (
+        <div className="rounded-md border border-[#E4E4E7] bg-[#F4F4F5] p-2.5 text-xs">
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <label htmlFor="bb-git-token" className="text-[11px] font-medium text-[#18181B]">
+              In-Memory Git Token (GitHub / GitLab / Bitbucket / Gitea)
+            </label>
+            {gitToken && (
+              <button
+                type="button"
+                onClick={() => setGitToken("")}
+                className="font-mono text-[10px] text-[#52525B] hover:text-[#B91C1C]"
+              >
+                Clear token
+              </button>
+            )}
+          </div>
+          <input
+            id="bb-git-token"
+            type="password"
+            autoComplete="off"
+            value={gitToken}
+            onChange={(e) => setGitToken(e.target.value)}
+            placeholder="ghp_... or glpat-... (never persisted or written to images/logs)"
+            className="h-8 w-full rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2.5 font-mono text-[11px] text-[#18181B]"
+          />
         </div>
       )}
 
@@ -363,6 +539,16 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#E4E4E7] pt-3">
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleInspectRepo()}
+                disabled={isInspecting || isLaunching || !repoUrl.trim()}
+                className="inline-flex h-8 items-center gap-1.5 rounded border border-[#0891B2]/40 bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#0891B2] transition-colors hover:bg-[#0891B2]/10 disabled:opacity-50"
+              >
+                <Sparkles className={`h-3.5 w-3.5 ${isInspecting ? "animate-pulse" : ""}`} />
+                <span>{isInspecting ? "Inspecting..." : "Inspect Compatibility"}</span>
+              </button>
+
               {!compareEnabled && branches.length >= 2 && (
                 <button
                   type="button"
@@ -394,7 +580,7 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
 
             <button
               type="submit"
-              disabled={!baseBranch || isLaunching}
+              disabled={!baseBranch || isLaunching || (inspectReport?.tier === "C" && !confirmTierC)}
               className="inline-flex h-9 items-center justify-center gap-2 rounded-md bg-[#0891B2] px-4 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#0E7490] disabled:cursor-not-allowed disabled:bg-[#E4E4E7] disabled:text-[#52525B]"
             >
               {isLaunching ? (
@@ -416,6 +602,127 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
             </button>
           </div>
         </div>
+      )}
+
+      {inspectReport && (
+        <div
+          className={`rounded-md border p-3 text-xs ${
+            inspectReport.tier === "A"
+              ? "border-[#10B981]/40 bg-[#ECFDF5]/60"
+              : inspectReport.tier === "B"
+              ? "border-[#F59E0B]/40 bg-[#FFFBEB]"
+              : "border-[#DC2626]/40 bg-[#FEF2F2]"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {inspectReport.tier === "A" ? (
+                <CheckCircle2 className="h-3.5 w-3.5 text-[#059669]" />
+              ) : (
+                <ShieldAlert
+                  className={`h-3.5 w-3.5 ${
+                    inspectReport.tier === "B" ? "text-[#D97706]" : "text-[#DC2626]"
+                  }`}
+                />
+              )}
+              <span className="font-semibold text-[#18181B]">
+                Tier {inspectReport.tier} ·{" "}
+                {inspectReport.tier === "A"
+                  ? "Ready"
+                  : inspectReport.tier === "B"
+                  ? "Assisted"
+                  : "Needs Overrides"}
+              </span>
+              <span className="rounded border border-[#E4E4E7] bg-[#FFFFFF] px-1.5 py-0.5 font-mono text-[10px] text-[#52525B]">
+                {inspectReport.provider} · {inspectReport.detected_mode}
+              </span>
+              {inspectReport.cached && (
+                <span className="rounded border border-[#0891B2]/30 bg-[#0891B2]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#0891B2]">
+                  cached
+                </span>
+              )}
+            </div>
+            <span className="font-mono text-[10.5px] text-[#52525B]">
+              est {inspectReport.estimated_cold_build_seconds[0]}-
+              {inspectReport.estimated_cold_build_seconds[1]}s cold ·{" "}
+              {inspectReport.estimated_warm_build_seconds[0]}-
+              {inspectReport.estimated_warm_build_seconds[1]}s warm
+            </span>
+          </div>
+
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+            {inspectReport.languages.map((lang) => (
+              <span
+                key={lang}
+                className="rounded border border-[#E4E4E7] bg-[#FFFFFF] px-1.5 py-0.5 text-[#18181B]"
+              >
+                {lang}
+                {inspectReport.runtime_versions[lang]
+                  ? ` ${inspectReport.runtime_versions[lang]}`
+                  : ""}
+              </span>
+            ))}
+            {inspectReport.backing_services.map((svc) => (
+              <span
+                key={svc}
+                className="rounded border border-[#0891B2]/30 bg-[#0891B2]/10 px-1.5 py-0.5 text-[#0891B2]"
+              >
+                +{svc}
+              </span>
+            ))}
+            {inspectReport.suggested_ports.length > 0 && (
+              <span className="text-[#52525B]">
+                ports: {inspectReport.suggested_ports.join(", ")}
+              </span>
+            )}
+          </div>
+
+          {inspectReport.missing_env_keys.length > 0 && (
+            <div className="mt-2 text-[11px] text-[#92400E]">
+              <span className="font-medium">Missing env keys (consider Env Overrides): </span>
+              <code className="font-mono text-[10.5px]">
+                {inspectReport.missing_env_keys.join(", ")}
+              </code>
+            </div>
+          )}
+
+          {inspectReport.warnings.length > 0 && (
+            <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-[#92400E]">
+              {inspectReport.warnings.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          )}
+
+          {inspectReport.unsupported_reasons.length > 0 && (
+            <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-[#B91C1C]">
+              {inspectReport.unsupported_reasons.map((r, i) => (
+                <li key={i}>{r}</li>
+              ))}
+            </ul>
+          )}
+
+          {inspectReport.tier === "C" && (
+            <label className="mt-2.5 flex cursor-pointer items-center gap-2 rounded border border-[#DC2626]/30 bg-[#FFFFFF] px-2.5 py-1.5 text-[11px] font-medium text-[#B91C1C]">
+              <input
+                type="checkbox"
+                checked={confirmTierC}
+                onChange={(e) => setConfirmTierC(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-[#DC2626] text-[#B91C1C]"
+              />
+              <span>Launch anyway with current configuration</span>
+            </label>
+          )}
+        </div>
+      )}
+
+      {showOverrides && (
+        <OverridesEditor
+          draft={overridesDraft}
+          onChange={setOverridesDraft}
+          monorepoApps={inspectReport?.monorepo_apps}
+          compact={compact}
+        />
       )}
 
       {error && (

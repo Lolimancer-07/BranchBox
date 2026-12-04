@@ -16,13 +16,15 @@ export type SessionAggregateStatus =
   | "failed"
   | "stopped";
 
-export type ResourceProfile = "standard" | "polyglot_ml";
+export type ResourceProfile = "small" | "standard" | "large" | "ml" | "polyglot_ml";
 export type BuildMode =
   | "nixpacks"
   | "polyglot_supervisor"
   | "native_dockerfile"
   | "static_html"
   | "recipe";
+export type BackingServiceKind = "postgres" | "mysql" | "redis" | "mongo";
+export type CompatTier = "A" | "B" | "C";
 export type SupervisorState =
   | "STARTING"
   | "RUNNING"
@@ -50,11 +52,151 @@ export interface ServiceSpec {
   kind: string;
 }
 
+export interface BackingServiceConfig {
+  kind: BackingServiceKind;
+  version?: string | null;
+  database?: string | null;
+  env_var?: string | null;
+}
+
+export interface BackingServiceHealth {
+  kind: BackingServiceKind;
+  container_id?: string | null;
+  running: boolean;
+  ready: boolean;
+  detail: string;
+}
+
+export interface HealthcheckConfig {
+  path: string;
+  port?: number | null;
+  expected_status: number[];
+  timeout_seconds: number;
+  tcp_only: boolean;
+}
+
+export interface StageTimings {
+  started_at?: string | null;
+  completed_at?: string | null;
+  preflight_ms?: number | null;
+  clone_ms?: number | null;
+  detect_ms?: number | null;
+  backing_ms?: number | null;
+  build_queue_ms?: number | null;
+  build_ms?: number | null;
+  image_load_ms?: number | null;
+  migrate_ms?: number | null;
+  container_start_ms?: number | null;
+  health_probe_ms?: number | null;
+  time_to_first_log_ms?: number | null;
+  time_to_running_ms?: number | null;
+  total_ms?: number | null;
+  build_cache_hit?: boolean;
+  build_deduped?: boolean;
+  clone_cache_hit?: boolean;
+  registry_cache_hit?: boolean;
+  build_key?: string | null;
+  stages_ms?: Record<string, number>;
+}
+
+export interface DiagnosticDetail {
+  error_code: string;
+  failing_stage: string;
+  category: "user_actionable" | "repo_config" | "platform" | "capacity" | "cancelled";
+  summary: string;
+  suggested_action: string;
+  retryable_with_overrides: boolean;
+  log_tail: string[];
+}
+
+export interface ServiceOverride {
+  name: string;
+  cmd: string;
+  cwd?: string;
+  build_cmd?: string | null;
+  port?: number | null;
+  is_primary_web?: boolean;
+}
+
+export interface SessionOverrides {
+  root_subdir?: string | null;
+  selected_apps?: string[];
+  dockerfile_path?: string | null;
+  build_cmd?: string | null;
+  start_cmd?: string | null;
+  migrate_cmd?: string | null;
+  seed_cmd?: string | null;
+  setup_cmd?: string | null;
+  port?: number | null;
+  resource_profile?: ResourceProfile | null;
+  startup_timeout_seconds?: number | null;
+  loopback_forwarder?: boolean;
+  backing_services?: Array<BackingServiceKind | BackingServiceConfig>;
+  healthcheck?: Partial<HealthcheckConfig> | null;
+  apt_pkgs?: string[];
+  env_overrides?: Record<string, string>;
+  services?: ServiceOverride[];
+  allow_submodules?: boolean;
+  allow_lfs?: boolean;
+}
+
+export interface MonorepoAppCandidate {
+  path: string;
+  name: string;
+  language: string;
+  port?: number | null;
+  framework?: string | null;
+  start_cmd?: string | null;
+}
+
+export interface CompatibilityReport {
+  repo_url: string;
+  provider: string;
+  owner: string;
+  repo_name: string;
+  branch: string;
+  commit_sha?: string | null;
+  tier: CompatTier;
+  confidence: number;
+  detected_mode: BuildMode;
+  languages: string[];
+  runtime_versions: Record<string, string>;
+  services: ServiceSpec[];
+  monorepo_apps: MonorepoAppCandidate[];
+  suggested_ports: number[];
+  backing_services: string[];
+  hydrated_env_keys: string[];
+  missing_env_keys: string[];
+  has_branchbox_yml: boolean;
+  has_dockerfile: boolean;
+  has_compose_file: boolean;
+  unsupported_reasons: string[];
+  warnings: string[];
+  suggested_overrides: Record<string, unknown>;
+  estimated_cold_build_seconds: [number, number];
+  estimated_warm_build_seconds: [number, number];
+  cached: boolean;
+  error_code?: string | null;
+}
+
+export interface RetrySessionRequest {
+  overrides?: SessionOverrides | null;
+  branches?: string[] | null;
+}
+
+export interface PrewarmResponse {
+  status: string;
+  prewarmed_images: string[];
+  warm_pool_ready: Record<string, number>;
+  details: string[];
+}
+
 export interface DetectedStack {
   mode: BuildMode;
   resource_profile: ResourceProfile;
   source:
     | "branchbox_yml"
+    | "compose"
     | "dockerfile"
     | "static_html"
     | "procfile"
@@ -70,6 +212,17 @@ export interface DetectedStack {
   has_python: boolean;
   has_ml: boolean;
   has_node: boolean;
+  runtime_versions?: Record<string, string>;
+  has_compose_file?: boolean;
+  compose_services_count?: number;
+  static_root?: string;
+  root_subdir?: string;
+  dockerfile_path?: string | null;
+  migrate_cmd?: string | null;
+  seed_cmd?: string | null;
+  declared_backing_services?: BackingServiceConfig[];
+  startup_timeout_seconds?: number | null;
+  loopback_forwarder?: boolean;
   primary_web_port?: number | null;
   secondary_http_port?: number | null;
   secondary_ws_port?: number | null;
@@ -137,6 +290,12 @@ export interface BranchInstance {
   resource_metrics?: ResourceMetrics | null;
   error?: string | null;
   error_code?: string | null;
+  detected_upstream_port?: number | null;
+  diagnostic?: DiagnosticDetail | null;
+  timings?: StageTimings | null;
+  backing_services?: string[];
+  backing_service_status?: BackingServiceHealth[];
+  effective_config_source?: string | null;
 }
 
 export interface SandboxSession {
@@ -156,6 +315,9 @@ export interface SandboxSession {
   last_activity_at?: string | null;
   extended_count?: number;
   updated_at: string;
+  timings?: StageTimings | null;
+  overrides_configured?: boolean;
+  override_root_subdir?: string | null;
 }
 
 export interface ExtendSessionResponse {
@@ -240,7 +402,14 @@ export interface ReplayRequestPayload {
 }
 
 export interface StreamEnvelope<T = unknown> {
-  type: "log" | "status" | "service_health" | "runtime_delta" | "resource_metrics";
+  type:
+    | "log"
+    | "status"
+    | "service_health"
+    | "runtime_delta"
+    | "resource_metrics"
+    | "timing"
+    | "diagnostics";
   branch: string;
   service: string | null;
   timestamp: string;

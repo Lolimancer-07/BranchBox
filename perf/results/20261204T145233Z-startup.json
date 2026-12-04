@@ -1,0 +1,134 @@
+{
+  "scenario": "startup",
+  "run_id": "20261204T145233Z",
+  "generated_at": "2026-12-04T14:53:08Z",
+  "host": {
+    "hostname": "archlinux",
+    "kernel": "Linux 7.3.6-arch1-2",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+    "cpu_count": 12,
+    "mem_bytes": 16128057344,
+    "disk_bytes": 511035047936,
+    "docker": "29.10.1",
+    "buildkit": "unknown",
+    "sandbox_runtime": "runc"
+  },
+  "environment": {
+    "base_url": "http://127.0.0.1:8000",
+    "build_worker_warm": "unknown",
+    "registry_warm": "unknown",
+    "tap_warm": "unknown",
+    "overrides_enabled": "unknown"
+  },
+  "cache_state": "warm",
+  "repo": {
+    "url": "https://github.com/render-examples/express-hello-world",
+    "branch": "main"
+  },
+  "samples": {
+    "wall_ms": 26467,
+    "session_id": "mgwayvqszsrtkugsmu5oqk3yjm",
+    "status": "running",
+    "timings": {
+      "started_at": "2026-12-04T14:52:35.456318+00:00",
+      "completed_at": "2026-12-04T14:52:58.558317+00:00",
+      "preflight_ms": null,
+      "clone_ms": 4764.73,
+      "detect_ms": 19.65,
+      "backing_ms": null,
+      "build_queue_ms": 0.42,
+      "build_ms": 8539.64,
+      "image_load_ms": 3306.74,
+      "migrate_ms": null,
+      "container_start_ms": 2639.44,
+      "health_probe_ms": 7111.19,
+      "time_to_first_log_ms": 5.71,
+      "time_to_running_ms": 23102.0,
+      "total_ms": 23102.0,
+      "build_cache_hit": false,
+      "build_deduped": false,
+      "clone_cache_hit": false,
+      "registry_cache_hit": false,
+      "build_key": "9c40544e566c6421f3872c92",
+      "stages_ms": {
+        "time_to_first_log_ms": 5.71,
+        "clone_ms": 4764.73,
+        "detect_ms": 19.65,
+        "build_queue_ms": 0.42,
+        "build_ms": 8539.64,
+        "image_load_ms": 3306.74,
+        "container_start_ms": 2639.44,
+        "health_probe_ms": 7111.19,
+        "total_ms": 23102.0,
+        "time_to_running_ms": 23102.0
+      }
+    }
+  },
+  "summary": {
+    "wall_ms": {
+      "count": 2,
+      "min": 6374,
+      "max": 26467,
+      "p50": 6374,
+      "p95": 6374
+    },
+    "time_to_running_ms": {
+      "count": 1,
+      "min": 23102.0,
+      "max": 23102.0,
+      "p50": 23102.0,
+      "p95": 23102.0
+    },
+    "clone_ms": {
+      "count": 2,
+      "min": 3858.46,
+      "max": 4764.73,
+      "p50": 3858.46,
+      "p95": 3858.46
+    },
+    "detect_ms": {
+      "count": 2,
+      "min": 9.7,
+      "max": 19.65,
+      "p50": 9.7,
+      "p95": 9.7
+    },
+    "build_queue_ms": {
+      "count": 2,
+      "min": 0.42,
+      "max": 0.52,
+      "p50": 0.42,
+      "p95": 0.42
+    },
+    "build_ms": {
+      "count": 2,
+      "min": 2235.69,
+      "max": 8539.64,
+      "p50": 2235.69,
+      "p95": 2235.69
+    },
+    "image_load_ms": {
+      "count": 1,
+      "min": 3306.74,
+      "max": 3306.74,
+      "p50": 3306.74,
+      "p95": 3306.74
+    },
+    "container_start_ms": {
+      "count": 1,
+      "min": 2639.44,
+      "max": 2639.44,
+      "p50": 2639.44,
+      "p95": 2639.44
+    },
+    "health_probe_ms": {
+      "count": 1,
+      "min": 7111.19,
+      "max": 7111.19,
+      "p50": 7111.19,
+      "p95": 7111.19
+    }
+  },
+  "extra": {}
+}

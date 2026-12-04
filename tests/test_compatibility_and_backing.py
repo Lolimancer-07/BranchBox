@@ -326,3 +326,61 @@ def test_all_jinja_templates_compile_and_render_cleanly(tmp_path: Path) -> None:
     assert "pnpm_config_manage_package_manager_versions=false" in rendered_poly
     web_svc = next(s for s in stack.services if s.is_primary_web)
     assert "--webpack" in web_svc.cmd
+
+
+def test_compose_with_skipped_app_services_and_mosquitto_falls_back_to_heuristic(tmp_path: Path) -> None:
+    """When compose rejects all app services (e.g. depends_on/host volumes), broker-only must not mask heuristic web/backend."""
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\nCMD [\"python\", \"backend/inference.py\"]\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text(
+        (
+            "services:\n"
+            "  mosquitto:\n"
+            "    image: eclipse-mosquitto:2.0\n"
+            "  backend:\n"
+            "    build: .\n"
+            "    volumes:\n"
+            "      - ./data:/app/data\n"
+            "    depends_on:\n"
+            "      - mosquitto\n"
+            "  frontend:\n"
+            "    build: ./frontend\n"
+            "    depends_on:\n"
+            "      - backend\n"
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "requirements.txt").write_text("paho-mqtt\nwebsockets\n", encoding="utf-8")
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "inference.py").write_text(
+        "import asyncio, websockets\nasync def main(): pass\nif __name__ == '__main__':\n    asyncio.run(main())\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "package.json").write_text(
+        '{"name": "ui", "packageManager": "pnpm@10.33.0", "dependencies": {"next": "15.0.0"}, "scripts": {"dev": "next dev", "build": "next build", "start": "next start"}}',
+        encoding="utf-8",
+    )
+
+    stack = detect_stack(tmp_path)
+    assert stack.source == "heuristic"
+    assert stack.mode == "polyglot_supervisor"
+    kinds = {s.kind for s in stack.services}
+    assert "broker" in kinds
+    assert "node_web" in kinds
+    assert any(s.is_primary_web and s.port == 3000 for s in stack.services)
+
+
+async def test_priority_build_scheduler_redis_slot_acquire_and_release() -> None:
+    from app.services.build_scheduler import PriorityBuildScheduler
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakeRedis:
+        async def eval(self, script: str, numkeys: int, *args: object) -> int:
+            calls.append(("acquire" if "ZADD" in script else "release", args))
+            return 1
+
+    sched = PriorityBuildScheduler(max_concurrent=2, per_session_limit=1, redis_client=_FakeRedis())  # type: ignore[arg-type]
+    async with sched.slot("sess-redis-test"):
+        assert sched.active_count == 1
+    assert [c[0] for c in calls] == ["acquire", "release"]

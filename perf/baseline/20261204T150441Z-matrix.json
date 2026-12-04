@@ -1,0 +1,335 @@
+{
+  "run_id": "20261204T150441Z",
+  "generated_at": "2026-12-04T15:05:21Z",
+  "host": {
+    "hostname": "archlinux",
+    "kernel": "Linux 7.3.6-arch1-2",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+    "cpu_count": 12,
+    "mem_bytes": 16128057344,
+    "disk_bytes": 511035047936,
+    "docker": "29.10.1",
+    "buildkit": "unknown",
+    "sandbox_runtime": "runc"
+  },
+  "environment": {
+    "base_url": "http://127.0.0.1:8000",
+    "build_worker_warm": "unknown",
+    "registry_warm": "unknown",
+    "tap_warm": "unknown",
+    "overrides_enabled": "unknown"
+  },
+  "cache_state": "warm",
+  "repo": {
+    "url": "https://github.com/render-examples/express-hello-world",
+    "branch": "main"
+  },
+  "scenarios": {
+    "startup": {
+      "scenario": "startup",
+      "run_id": "20261204T150441Z",
+      "generated_at": "2026-12-04T15:05:21Z",
+      "host": {
+        "hostname": "archlinux",
+        "kernel": "Linux 7.3.6-arch1-2",
+        "arch": "x86_64",
+        "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+        "cpu_count": 12,
+        "mem_bytes": 16128057344,
+        "disk_bytes": 511035047936,
+        "docker": "29.10.1",
+        "buildkit": "unknown",
+        "sandbox_runtime": "runc"
+      },
+      "environment": {
+        "base_url": "http://127.0.0.1:8000",
+        "build_worker_warm": "unknown",
+        "registry_warm": "unknown",
+        "tap_warm": "unknown",
+        "overrides_enabled": "unknown"
+      },
+      "cache_state": "warm",
+      "repo": {
+        "url": "https://github.com/render-examples/express-hello-world",
+        "branch": "main"
+      },
+      "samples": {
+        "wall_ms": 20301,
+        "session_id": "aayykyqtgr2fdm5oask5k7shra",
+        "status": "running",
+        "timings": {
+          "started_at": "2026-12-04T15:04:43.021821+00:00",
+          "completed_at": "2026-12-04T15:05:00.734577+00:00",
+          "preflight_ms": null,
+          "clone_ms": 4604.76,
+          "detect_ms": 7.25,
+          "backing_ms": null,
+          "build_queue_ms": 0.3,
+          "build_ms": 5539.73,
+          "image_load_ms": 1329.82,
+          "migrate_ms": null,
+          "container_start_ms": 1526.01,
+          "health_probe_ms": 6015.38,
+          "time_to_first_log_ms": 4.09,
+          "time_to_running_ms": 17712.75,
+          "total_ms": 17712.75,
+          "build_cache_hit": false,
+          "build_deduped": false,
+          "clone_cache_hit": false,
+          "registry_cache_hit": false,
+          "build_key": "9c40544e566c6421f3872c92",
+          "stages_ms": {
+            "time_to_first_log_ms": 4.09,
+            "clone_ms": 4604.76,
+            "detect_ms": 7.25,
+            "build_queue_ms": 0.3,
+            "build_ms": 5539.73,
+            "image_load_ms": 1329.82,
+            "container_start_ms": 1526.01,
+            "health_probe_ms": 6015.38,
+            "total_ms": 17712.75,
+            "time_to_running_ms": 17712.75
+          }
+        }
+      },
+      "summary": {
+        "wall_ms": {
+          "count": 2,
+          "min": 18301,
+          "max": 20301,
+          "p50": 18301,
+          "p95": 18301
+        },
+        "time_to_running_ms": {
+          "count": 2,
+          "min": 16663.64,
+          "max": 17712.75,
+          "p50": 16663.64,
+          "p95": 16663.64
+        },
+        "clone_ms": {
+          "count": 2,
+          "min": 4604.76,
+          "max": 5508.75,
+          "p50": 4604.76,
+          "p95": 4604.76
+        },
+        "detect_ms": {
+          "count": 2,
+          "min": 7.25,
+          "max": 7.44,
+          "p50": 7.25,
+          "p95": 7.25
+        },
+        "build_queue_ms": {
+          "count": 2,
+          "min": 0.3,
+          "max": 0.36,
+          "p50": 0.3,
+          "p95": 0.3
+        },
+        "build_ms": {
+          "count": 2,
+          "min": 3579.55,
+          "max": 5539.73,
+          "p50": 3579.55,
+          "p95": 3579.55
+        },
+        "image_load_ms": {
+          "count": 2,
+          "min": 1253.86,
+          "max": 1329.82,
+          "p50": 1253.86,
+          "p95": 1253.86
+        },
+        "container_start_ms": {
+          "count": 2,
+          "min": 1526.01,
+          "max": 1576.79,
+          "p50": 1526.01,
+          "p95": 1526.01
+        },
+        "health_probe_ms": {
+          "count": 2,
+          "min": 5969.04,
+          "max": 6015.38,
+          "p50": 5969.04,
+          "p95": 5969.04
+        }
+      },
+      "extra": {}
+    },
+    "restart": {
+      "scenario": "restart",
+      "run_id": "20261204T150522Z",
+      "generated_at": "2026-12-04T15:05:47Z",
+      "host": {
+        "hostname": "archlinux",
+        "kernel": "Linux 7.3.6-arch1-2",
+        "arch": "x86_64",
+        "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+        "cpu_count": 12,
+        "mem_bytes": 16128057344,
+        "disk_bytes": 511035047936,
+        "docker": "29.10.1",
+        "buildkit": "unknown",
+        "sandbox_runtime": "runc"
+      },
+      "environment": {
+        "base_url": "http://127.0.0.1:8000",
+        "build_worker_warm": "unknown",
+        "registry_warm": "unknown",
+        "tap_warm": "unknown",
+        "overrides_enabled": "unknown"
+      },
+      "cache_state": "warm",
+      "repo": {
+        "url": "https://github.com/render-examples/express-hello-world",
+        "branch": "main"
+      },
+      "samples": {
+        "wall_ms": 4694,
+        "status": "running"
+      },
+      "summary": {
+        "restart_ms": {
+          "count": 2,
+          "min": 4550,
+          "max": 4694,
+          "p50": 4550,
+          "p95": 4550
+        }
+      },
+      "extra": {
+        "branch_slug": "main--express-hello-world-oxl4nzc2uxbybiuqufueadibfu"
+      }
+    },
+    "api": {
+      "scenario": "api",
+      "run_id": "20261204T150549Z",
+      "generated_at": "2026-12-04T15:06:17Z",
+      "host": {
+        "hostname": "archlinux",
+        "kernel": "Linux 7.3.6-arch1-2",
+        "arch": "x86_64",
+        "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+        "cpu_count": 12,
+        "mem_bytes": 16128057344,
+        "disk_bytes": 511035047936,
+        "docker": "29.10.1",
+        "buildkit": "unknown",
+        "sandbox_runtime": "runc"
+      },
+      "environment": {
+        "base_url": "http://127.0.0.1:8000",
+        "build_worker_warm": "unknown",
+        "registry_warm": "unknown",
+        "tap_warm": "unknown",
+        "overrides_enabled": "unknown"
+      },
+      "cache_state": "warm",
+      "repo": {
+        "url": "https://github.com/render-examples/express-hello-world",
+        "branch": "main"
+      },
+      "samples": {
+        "metric": "health",
+        "value_ms": 49.934
+      },
+      "summary": {
+        "system_health_ms": {
+          "count": 10,
+          "min": 5.653,
+          "max": 49.934,
+          "p50": 6.318,
+          "p95": 7.440
+        },
+        "session_list_ms": {
+          "count": 10,
+          "min": 7.635,
+          "max": 10.411,
+          "p50": 8.642,
+          "p95": 9.636
+        },
+        "logs_ms": {
+          "count": 10,
+          "min": 5.789,
+          "max": 9.297,
+          "p50": 6.492,
+          "p95": 7.784
+        },
+        "diff_cached_ms": {
+          "count": 10,
+          "min": 3.395,
+          "max": 12.755,
+          "p50": 4.061,
+          "p95": 4.859
+        },
+        "diff_uncached_ms": {
+          "count": 1,
+          "min": 5.354,
+          "max": 5.354,
+          "p50": 5.354,
+          "p95": 5.354
+        },
+        "ws_reconnect_first_event_ms": {
+          "count": 10,
+          "min": 5.975,
+          "max": 20.791,
+          "p50": 6.645,
+          "p95": 7.51
+        }
+      },
+      "extra": {
+        "session_id": "ntzrf7dzrrdahhn7ylkr3uknou",
+        "requests_per_metric": 10
+      }
+    },
+    "frontend": {
+      "scenario": "frontend",
+      "run_id": "20261204T150618Z",
+      "generated_at": "2026-12-04T15:06:18Z",
+      "host": {
+        "hostname": "archlinux",
+        "kernel": "Linux 7.3.6-arch1-2",
+        "arch": "x86_64",
+        "cpu_model": "AMD Ryzen 5 7430U with Radeon Graphics",
+        "cpu_count": 12,
+        "mem_bytes": 16128057344,
+        "disk_bytes": 511035047936,
+        "docker": "29.10.1",
+        "buildkit": "unknown",
+        "sandbox_runtime": "runc"
+      },
+      "environment": {
+        "base_url": "http://127.0.0.1:8000",
+        "build_worker_warm": "unknown",
+        "registry_warm": "unknown",
+        "tap_warm": "unknown",
+        "overrides_enabled": "unknown"
+      },
+      "cache_state": "warm",
+      "repo": {
+        "url": "https://github.com/render-examples/express-hello-world",
+        "branch": "main"
+      },
+      "samples": {
+        "metric": "initial_js_gzip_kb",
+        "value": 137.6
+      },
+      "summary": {
+        "initial_js_gzip_kb": {
+          "value": 137.6,
+          "budget_kb": 300,
+          "within_budget": true
+        },
+        "browser": {
+          "status": "skipped",
+          "reason": "playwright not installed"
+        }
+      },
+      "extra": {}
+    }
+  }
+}

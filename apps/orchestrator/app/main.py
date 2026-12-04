@@ -7,7 +7,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import docker
 from fastapi import (
@@ -51,6 +51,7 @@ from app.schemas import (
     InspectRepoRequest,
     PaginatedLogsResponse,
     PaginatedSnapshotsResponse,
+    PrewarmResponse,
     RateLimitStatus,
     RelaunchSnapshotResponse,
     ReplayRequest,
@@ -88,6 +89,7 @@ from app.services.session_orchestrator import (
 from app.services.snapshot_service import SnapshotService
 from app.services.stream_service import serve_multiplexed_stream
 from app.services.terminal_service import handle_terminal_connection
+from app.services.warm_pool import WarmPoolManager
 
 configure_structured_logging(settings.log_level)
 logger = logging.getLogger("branchbox.orchestrator")
@@ -140,6 +142,7 @@ async def lifespan(app: FastAPI):
     await snapshot_service.purge_expired()
     rate_limiter = RateLimiter(settings=settings, redis_client=redis_client)
     auth_service = AuthService(settings=settings, redis_client=redis_client)
+    warm_pool = WarmPoolManager(settings=settings, docker_client=docker_client)
 
     reaper.start()
     resource_monitor.start()
@@ -154,6 +157,7 @@ async def lifespan(app: FastAPI):
     app.state.snapshot_service = snapshot_service
     app.state.rate_limiter = rate_limiter
     app.state.auth_service = auth_service
+    app.state.warm_pool = warm_pool
 
     try:
         yield
@@ -233,6 +237,10 @@ def get_rate_limiter(request: Request) -> RateLimiter:
 
 def get_auth_service(request: Request) -> AuthService:
     return request.app.state.auth_service
+
+
+def get_active_settings() -> Any:
+    return getattr(app.state, "settings", None) or settings
 
 
 async def require_auth(
@@ -444,8 +452,8 @@ async def system_health(
                 timeout=2.5,
             )
         )
-        if active_sessions == 0:
-            # Upgrade path for sessions written before the active-session set existed.
+        if active_sessions == 0 and not await request.app.state.redis.exists("branchbox:session_index_migrated"):
+            # One-time upgrade path for sessions written before the active-session set existed.
             async for key in request.app.state.redis.scan_iter(match="branchbox:session:*"):
                 raw = await request.app.state.redis.get(key)
                 if not raw:
@@ -458,6 +466,7 @@ async def system_health(
                         await request.app.state.redis.sadd(ACTIVE_SESSIONS_SET_KEY, sid)
                 except ValueError as exc:
                     logger.debug("Skipping malformed session during health scan (%s): %s", key, exc)
+            await request.app.state.redis.set("branchbox:session_index_migrated", "1")
     except Exception:
         redis_status = "error"
 
@@ -560,6 +569,21 @@ async def system_metrics(
     }
 
 
+@app.post("/api/system/prewarm", response_model=PrewarmResponse)
+async def prewarm_system_cache(
+    request: Request,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    orchestrator: SessionOrchestrator = Depends(get_orchestrator),
+) -> PrewarmResponse:
+    if not principal.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="System prewarm is restricted to admins.",
+        )
+    warm_pool: WarmPoolManager = request.app.state.warm_pool
+    return await warm_pool.run_prewarm(orchestrator=orchestrator)
+
+
 @app.post("/api/repos/branches", response_model=BranchesResponse)
 async def list_repo_branches(
     request: Request,
@@ -568,15 +592,23 @@ async def list_repo_branches(
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
+    x_git_token: Annotated[str | None, Header(alias="X-Git-Token")] = None,
 ) -> BranchesResponse:
     del principal
     await rate_limiter.check_action_rate(request, bucket="repo_branches", limit=60, window_seconds=3600)
-    token = x_github_token or github_token_header or settings.github_token
+    provided_token = x_git_token or x_github_token or github_token_header
+    active_settings = get_active_settings()
+    if provided_token and not active_settings.private_repos_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
+        )
+    token = provided_token or active_settings.github_token
     try:
         return await fetch_branches(
             payload.repo_url,
             token=token,
-            max_repo_size_mb=settings.max_repo_size_mb,
+            max_repo_size_mb=active_settings.max_repo_size_mb,
             redis_client=request.app.state.redis,
         )
     except (GitHubValidationError, SecurityPolicyError) as exc:
@@ -593,24 +625,27 @@ async def inspect_repo_compatibility(
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
+    x_git_token: Annotated[str | None, Header(alias="X-Git-Token")] = None,
 ) -> CompatibilityReport:
     del principal
     await rate_limiter.check_action_rate(request, bucket="repo_inspect", limit=60, window_seconds=3600)
-    if payload.overrides is not None and not settings.session_overrides_enabled:
+    active_settings = get_active_settings()
+    if payload.overrides is not None and not active_settings.session_overrides_enabled:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
         )
-    token = x_github_token or github_token_header or settings.github_token
-    if (x_github_token or github_token_header) and not settings.private_repos_enabled:
+    provided_token = x_git_token or x_github_token or github_token_header
+    if provided_token and not active_settings.private_repos_enabled:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
         )
+    token = provided_token or active_settings.github_token
     try:
         return await inspect_repository(
             payload.repo_url,
-            settings=settings,
+            settings=active_settings,
             branch=payload.branch,
             overrides=payload.overrides,
             token=token,
@@ -650,6 +685,7 @@ async def create_session(
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
+    x_git_token: Annotated[str | None, Header(alias="X-Git-Token")] = None,
 ) -> SandboxSession:
     rl_status = await rate_limiter.check_and_consume(
         request,
@@ -659,17 +695,19 @@ async def create_session(
     for k, v in rate_limit_headers(rl_status).items():
         response.headers[k] = v
 
-    if payload.overrides is not None and not settings.session_overrides_enabled:
+    active_settings = get_active_settings()
+    if payload.overrides is not None and not active_settings.session_overrides_enabled:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
         )
-    if (x_github_token or github_token_header) and not settings.private_repos_enabled:
+    provided_token = x_git_token or x_github_token or github_token_header
+    if provided_token and not active_settings.private_repos_enabled:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
         )
-    token = x_github_token or github_token_header or settings.github_token
+    token = provided_token or active_settings.github_token
     try:
         session = await orchestrator.create_session(
             payload.repo_url,
@@ -802,7 +840,7 @@ async def retry_session(
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
     enforce_resource_owner(session.owner_id, principal, resource_name="Session")
-    if payload.overrides is not None and not settings.session_overrides_enabled:
+    if payload.overrides is not None and not get_active_settings().session_overrides_enabled:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
@@ -838,6 +876,7 @@ async def add_compare_branch(
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
+    x_git_token: Annotated[str | None, Header(alias="X-Git-Token")] = None,
 ) -> SandboxSession:
     existing = await orchestrator.get_session(session_id)
     if existing is None:
@@ -852,7 +891,14 @@ async def add_compare_branch(
     for k, v in rate_limit_headers(rl_status).items():
         response.headers[k] = v
 
-    token = x_github_token or github_token_header or settings.github_token
+    provided_token = x_git_token or x_github_token or github_token_header
+    active_settings = get_active_settings()
+    if provided_token and not active_settings.private_repos_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
+        )
+    token = provided_token or active_settings.github_token
     try:
         session = await orchestrator.add_branch_to_session(
             session_id,
@@ -905,12 +951,20 @@ async def get_session_diff(
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
+    x_git_token: Annotated[str | None, Header(alias="X-Git-Token")] = None,
 ) -> DiffResponse:
     session = await orchestrator.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
     enforce_resource_owner(session.owner_id, principal, resource_name="Session")
-    token = x_github_token or github_token_header or settings.github_token
+    provided_token = x_git_token or x_github_token or github_token_header
+    active_settings = get_active_settings()
+    if provided_token and not active_settings.private_repos_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
+        )
+    token = provided_token or active_settings.github_token
     try:
         diff = await orchestrator.get_diff_summary(
             session_id,
@@ -938,12 +992,20 @@ async def get_session_diff_file(
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
+    x_git_token: Annotated[str | None, Header(alias="X-Git-Token")] = None,
 ) -> DiffFileContent:
     session = await orchestrator.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
     enforce_resource_owner(session.owner_id, principal, resource_name="Session")
-    token = x_github_token or github_token_header or settings.github_token
+    provided_token = x_git_token or x_github_token or github_token_header
+    active_settings = get_active_settings()
+    if provided_token and not active_settings.private_repos_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
+        )
+    token = provided_token or active_settings.github_token
     try:
         content = await orchestrator.get_diff_file_content(
             session_id,

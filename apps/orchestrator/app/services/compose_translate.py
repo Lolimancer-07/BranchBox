@@ -193,8 +193,53 @@ def _default_node_cmd(context_dir: Path) -> str:
     return "npm start"
 
 
-def _default_python_cmd(context_dir: Path) -> str:
-    return "sh -c 'sleep infinity'"
+def _default_python_cmd(context_dir: Path, port: int = 8000) -> str:
+    import re
+
+    if (context_dir / "manage.py").is_file():
+        return f"python3 -u manage.py migrate --noinput && python3 -u manage.py runserver 0.0.0.0:${{PORT:-{port}}}"
+    for cand in ("main.py", "app.py", "server.py", "api.py", "wsgi.py", "asgi.py"):
+        fpath = context_dir / cand
+        if not fpath.is_file():
+            continue
+        try:
+            txt = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        mod = cand[:-3]
+        if any(tok in txt for tok in ("FastAPI(", "Starlette(", "Litestar(")):
+            m = re.search(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:FastAPI|Starlette|Litestar)\(", txt, re.M)
+            var_name = m.group(1) if m else "app"
+            return f"uvicorn {mod}:{var_name} --host 0.0.0.0 --port ${{PORT:-{port}}}"
+        if "Flask(" in txt or "Quart(" in txt:
+            m = re.search(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:Flask|Quart)\(", txt, re.M)
+            var_name = m.group(1) if m else "app"
+            return f"flask --app {mod}:{var_name} run --host 0.0.0.0 --port ${{PORT:-{port}}}"
+        if "streamlit" in txt:
+            return f"streamlit run {cand} --server.address 0.0.0.0 --server.port ${{PORT:-{port}}} --server.headless true"
+        return f"python3 -u {cand}"
+    return f"uvicorn main:app --host 0.0.0.0 --port ${{PORT:-{port}}}"
+
+
+def _default_service_cmd_for_kind(kind: ServiceKind, context_dir: Path | None, *, image: str = "", port: int = 3000) -> tuple[str, str | None]:
+    if context_dir is not None:
+        if kind == "node_web" or (context_dir / "package.json").is_file():
+            return _default_node_cmd(context_dir), None
+        if kind == "python_web" or (context_dir / "requirements.txt").is_file() or (context_dir / "pyproject.toml").is_file():
+            return _default_python_cmd(context_dir, port=port), None
+        if kind == "go_web" or (context_dir / "go.mod").is_file():
+            return "/usr/local/bin/bb-go-app", "go build -o /usr/local/bin/bb-go-app ."
+        if kind == "rust_web" or (context_dir / "Cargo.toml").is_file():
+            return "/usr/local/bin/bb-rust-app", "cargo build --release"
+        if (context_dir / "Gemfile").is_file():
+            return f"bundle exec rails server -b 0.0.0.0 -p ${{PORT:-{port}}} || bundle exec rackup -o 0.0.0.0 -p ${{PORT:-{port}}}", None
+        if (context_dir / "composer.json").is_file():
+            if (context_dir / "artisan").is_file():
+                return f"php artisan serve --host=0.0.0.0 --port=${{PORT:-{port}}}", None
+            return f"php -S 0.0.0.0:${{PORT:-{port}}} -t public || php -S 0.0.0.0:${{PORT:-{port}}}", None
+    if _image_has(image.lower(), "nginx", "caddy", "httpd"):
+        return "nginx -g 'daemon off;'", None
+    return "sh -c 'sleep infinity'", None
 
 
 def _image_has(img: str, *tokens: str) -> bool:
@@ -375,16 +420,18 @@ def compose_to_services(
         if str(svc_name).lower() in _COMPOSE_INFRA_SERVICE_NAMES and not has_build:
             continue
 
+        port, extra_ports = _compose_ports(svc_cfg)
+        build_cmd: str | None = None
         cmd = _normalize_cmd(svc_cfg.get("command"))
         if cmd is None:
-            if kind == "node_web" and context_dir is not None:
-                cmd = _default_node_cmd(context_dir)
-            elif kind == "python_web" and context_dir is not None:
-                cmd = _default_python_cmd(context_dir)
-            else:
-                cmd = "sh -c 'sleep infinity'"
+            eff_port = port or (3000 if kind == "node_web" else 8000)
+            cmd, build_cmd = _default_service_cmd_for_kind(
+                kind,
+                context_dir,
+                image=image,
+                port=eff_port,
+            )
 
-        port, extra_ports = _compose_ports(svc_cfg)
         env = _compose_env(svc_cfg)
         web_kind = kind in _WEB_KINDS
         is_primary_web = web_kind and port is not None and not any(s.is_primary_web for s in services)
@@ -403,6 +450,7 @@ def compose_to_services(
                 name=final_name,
                 cmd=cmd,
                 cwd=cwd,
+                build_cmd=build_cmd,
                 port=port,
                 secondary_ports=extra_ports,
                 priority=40 if is_primary_web else (35 if web_kind else 30),
@@ -413,7 +461,12 @@ def compose_to_services(
             )
         )
 
-    if getattr(caps, "has_mosquitto", False) and not any(s.kind == "broker" for s in services):
+    if (
+        services
+        and any(s.kind != "broker" for s in services)
+        and getattr(caps, "has_mosquitto", False)
+        and not any(s.kind == "broker" for s in services)
+    ):
         broker_name = _compose_service_name("mosquitto", seen_service_names)
         services.append(
             ServiceSpec(

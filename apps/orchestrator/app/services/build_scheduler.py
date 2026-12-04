@@ -7,12 +7,14 @@ import heapq
 import json
 import logging
 import secrets
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import cast
+from typing import Any, cast
 
 import docker
 from docker.errors import DockerException, ImageNotFound
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from app.schemas import DetectedStack
 from app.services.env_hydrator import SECRET_KEY_PATTERN
@@ -35,6 +37,37 @@ if redis.call('get', KEYS[1]) == ARGV[1] then
     return redis.call('del', KEYS[1])
 end
 return 0
+"""
+
+_ACQUIRE_SLOTS_LUA = """
+local gk = KEYS[1]
+local sk = KEYS[2]
+local exp_before = tonumber(ARGV[1])
+local now_ts = tonumber(ARGV[2])
+local max_c = tonumber(ARGV[3])
+local max_s = tonumber(ARGV[4])
+local ttl = tonumber(ARGV[5])
+local tok = ARGV[6]
+
+redis.call('ZREMRANGEBYSCORE', gk, '-inf', exp_before)
+redis.call('ZREMRANGEBYSCORE', sk, '-inf', exp_before)
+if tonumber(redis.call('ZCARD', gk)) >= max_c then
+    return 0
+end
+if tonumber(redis.call('ZCARD', sk)) >= max_s then
+    return 0
+end
+redis.call('ZADD', gk, now_ts, tok)
+redis.call('ZADD', sk, now_ts, tok)
+redis.call('EXPIRE', gk, ttl)
+redis.call('EXPIRE', sk, ttl)
+return 1
+"""
+
+_RELEASE_SLOTS_LUA = """
+local r1 = redis.call('ZREM', KEYS[1], ARGV[1])
+local r2 = redis.call('ZREM', KEYS[2], ARGV[1])
+return r1 + r2
 """
 
 
@@ -173,64 +206,59 @@ class PriorityBuildScheduler:
         for item in requeue:
             heapq.heappush(self._waiters, item)
 
-    async def _try_acquire_redis_slot(self, session_id: str) -> str | None:
-        """Reserve the single global build admission slot in Redis; returns token or None."""
+    async def _try_acquire_redis_slot(self, session_id: str) -> tuple[str | None, bool]:
+        """Atomically reserve one global + per-session build lease in Redis with TTL.
+
+        Returns `(token, redis_ok)`:
+        - `(token, True)` when reserved
+        - `(None, True)` when capacity is legitimately busy
+        - `(None, False)` when Redis failed (falls back to local semaphore instead of spinning)
+        """
         redis = self.redis
         if redis is None:
-            return None
+            return None, False
         token = secrets.token_hex(16)
-        key = f"{BUILD_ADMISSION_KEY_PREFIX}global"
-        acquired = await redis.set(key, token, ex=self._lock_ttl_seconds, nx=True)
-        if not acquired:
-            return None
-        count_key = f"{BUILD_SESSION_SLOT_KEY_PREFIX}{session_id}"
-        current = int(await redis.get(count_key) or 0)
-        new_count = current + 1
-        await redis.set(count_key, str(new_count))
-        if new_count > self._per_session_limit:
-            await self._release_admission_token(token, session_id)
-            return None
-        return token
+        now_epoch = time.time()
+        expired_before = now_epoch - float(self._lock_ttl_seconds)
+        gk = f"{BUILD_ADMISSION_KEY_PREFIX}zset"
+        sk = f"{BUILD_SESSION_SLOT_KEY_PREFIX}{session_id}"
+        try:
+            ok = int(
+                await cast(
+                    Awaitable[Any],
+                    redis.eval(
+                        _ACQUIRE_SLOTS_LUA,
+                        2,
+                        gk,
+                        sk,
+                        str(expired_before),
+                        str(now_epoch),
+                        str(self._max_concurrent),
+                        str(self._per_session_limit),
+                        str(self._lock_ttl_seconds),
+                        token,
+                    ),
+                )
+            )
+            return (token if ok == 1 else None), True
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Redis build slot acquire skipped: %s", exc)
+            return None, False
 
     async def _release_admission_token(self, token: str, session_id: str) -> None:
         redis = self.redis
         if redis is None:
             return
-        key = f"{BUILD_ADMISSION_KEY_PREFIX}global"
-        released = False
+        gk = f"{BUILD_ADMISSION_KEY_PREFIX}zset"
+        sk = f"{BUILD_SESSION_SLOT_KEY_PREFIX}{session_id}"
         try:
-            released = bool(await cast(Awaitable[object], redis.eval(_RELEASE_LOCK_LUA, 1, key, token)))
-        except Exception as exc:
-            logger.debug("Build admission release failed: %s", exc)
-        if released:
-            count_key = f"{BUILD_SESSION_SLOT_KEY_PREFIX}{session_id}"
-            current = int(await redis.get(count_key) or 0)
-            if current <= 1:
-                try:
-                    await redis.delete(count_key)
-                except Exception as exc:  # pragma: no cover - defensive
-                    logger.debug("Build session slot cleanup failed: %s", exc)
-            else:
-                try:
-                    await redis.set(count_key, str(current - 1))
-                except Exception as exc:  # pragma: no cover - defensive
-                    logger.debug("Build session slot decrement failed: %s", exc)
+            await cast(Awaitable[Any], redis.eval(_RELEASE_SLOTS_LUA, 2, gk, sk, token))
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Build admission release failed: %s", exc)
 
     @contextlib.asynccontextmanager
     async def slot(self, session_id: str, *, priority: int = PRIORITY_INTERACTIVE) -> AsyncIterator[None]:
-        token: str | None = None
-        if self.redis is not None:
-            token = await self._try_acquire_redis_slot(session_id)
-        if token is not None:
-            self._active_total += 1
-            self._active_per_session[session_id] = self._active_per_session.get(session_id, 0) + 1
-            try:
-                yield
-            finally:
-                self._release(session_id)
-                await self._release_admission_token(token, session_id)
-            return
-
+        # 1. Local priority queue gate enforces interactive > compare > retry ordering
         if self._can_run(session_id):
             self._active_total += 1
             self._active_per_session[session_id] = self._active_per_session.get(session_id, 0) + 1
@@ -249,9 +277,26 @@ class PriorityBuildScheduler:
                     self._release(session_id)
                 raise
 
+        token: str | None = None
+        redis_acquired = False
         try:
+            # 2. If Redis distributed coordination is active, acquire atomic Redis lease
+            #    (never bypasses a full Redis semaphore into an untracked local build).
+            if self.redis is not None:
+                backoff = 0.02
+                while True:
+                    token, redis_ok = await self._try_acquire_redis_slot(session_id)
+                    if token is not None:
+                        redis_acquired = True
+                        break
+                    if not redis_ok:
+                        break
+                    await asyncio.sleep(backoff)
+                    backoff = min(0.25, backoff * 1.5)
             yield
         finally:
+            if redis_acquired and token is not None:
+                await self._release_admission_token(token, session_id)
             self._release(session_id)
 
     def _release(self, session_id: str) -> None:

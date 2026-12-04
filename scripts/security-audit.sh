@@ -113,7 +113,7 @@ SSRF_URLS=(
   "ssh://git@github.com/octocat/Hello-World"
   "https://127.0.0.1/octocat/Hello-World"
   "https://localhost/octocat/Hello-World"
-  "https://gitlab.com/gitlab-org/gitlab"
+  "https://evil.example.com/org/repo"
 )
 SSRF_ALL_BLOCKED=1
 for bad_url in "${SSRF_URLS[@]}"; do
@@ -185,7 +185,7 @@ while true; do
   fi
   SESS_JSON="$(curl -fsS "${AUTH_ARGS[@]}" "${ORCHESTRATOR_URL}/api/sessions/${SESSION_ID}")"
   B_STATUS="$(JSON_INPUT="${SESS_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_INPUT"])["instances"][0]["status"])')"
-  APP_CONTAINER_ID="branchbox-app-${SESSION_ID}-0"
+  APP_CONTAINER_ID="branchbox-${SESSION_ID}-0"
   TAP_CONTAINER_ID="branchbox-tap-${SESSION_ID}-0"
   NETWORK_NAME="branchbox-iso-${SESSION_ID}-0"
   PREVIEW_URL="$(JSON_INPUT="${SESS_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_INPUT"])["instances"][0].get("preview_url") or "")')"

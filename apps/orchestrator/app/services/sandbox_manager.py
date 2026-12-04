@@ -26,6 +26,7 @@ from app.services.health_prober import (
     discover_listening_ports_in_container,
     probe_http_via_traefik,
     publish_discovered_upstream_port,
+    start_loopback_forwarder,
     upstream_port_redis_key,
     wait_for_polyglot_ready,
 )
@@ -263,7 +264,8 @@ class SandboxManager:
         if stack.mode in {"static_html", "native_dockerfile"}:
             tmpfs_mounts["/var/cache/nginx"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
         if stack.needs_writable_workspace or stack.mode == "native_dockerfile":
-            tmpfs_mounts["/app/data"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+            data_size = "256m" if stack.resource_profile == "polyglot_ml" else "128m"
+            tmpfs_mounts["/app/data"] = f"rw,noexec,nosuid,nodev,mode=1777,size={data_size}"
             tmpfs_mounts["/app/instance"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
             tmpfs_mounts["/app/uploads"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
             for wdir in stack.writable_paths:
@@ -652,10 +654,17 @@ class SandboxManager:
                 for lp in discovery.loopback_only_ports:
                     if lp not in warned_loopback:
                         warned_loopback.add(lp)
-                        await log_cb(
-                            f"[branchbox] Detected loopback-only binding on 127.0.0.1:{lp} — "
-                            "process must bind 0.0.0.0 to accept tap proxy traffic"
-                        )
+                        if stack.loopback_forwarder and await asyncio.to_thread(
+                            start_loopback_forwarder, self.docker, container_id, lp
+                        ):
+                            await log_cb(
+                                f"[branchbox] Started safe loopback forwarder (eth0:{lp} -> 127.0.0.1:{lp})"
+                            )
+                        else:
+                            await log_cb(
+                                f"[branchbox] Detected loopback-only binding on 127.0.0.1:{lp} — "
+                                "process must bind 0.0.0.0 to accept tap proxy traffic"
+                            )
 
                 candidate_ports: list[int] = list(discovery.reachable_ports)
                 if not discovery.exec_supported:
@@ -749,9 +758,9 @@ class SandboxManager:
                     demux=False,
                 )
                 if res.exit_code != 0:
-                    c.restart(timeout=10)
+                    c.restart(timeout=2)
             else:
-                c.restart(timeout=10)
+                c.restart(timeout=2)
 
         await asyncio.to_thread(_restart)
         await log_cb("[branchbox] Restart initiated; re-verifying readiness...")

@@ -40,7 +40,10 @@ reviewed like code (owner, pinned branch policy, reason).
 
 ## Known Limitations
 
-- Loopback-only binds require an explicit override or environment fix.
+- Loopback-only binds (`127.0.0.1`) inside user containers are handled
+  automatically by the in-container loopback relay when
+  `loopback_forwarder` is enabled (disable per session via overrides or
+  `.branchbox.yml` if undesired).
 - GPU / hardware passthrough is not supported.
 - Windows hosts are not supported (Linux + gVisor required).
 - Host-path volume binds, `network_mode: host`, privileged mode, and

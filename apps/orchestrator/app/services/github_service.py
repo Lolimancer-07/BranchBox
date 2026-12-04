@@ -12,6 +12,11 @@ import httpx
 from redis.asyncio import Redis
 
 from app.schemas import BranchesResponse, BranchInfo
+from app.services.git_provider import (
+    ProviderKind,
+    git_auth_header_args,
+    parse_git_repo_url,
+)
 from app.services.security_policy import (
     SecurityPolicyError,
     validate_clone_source,
@@ -45,6 +50,7 @@ class ParsedGitHubRepo:
     owner: str
     repo: str
     canonical_url: str
+    provider: ProviderKind = "github"
 
 
 def parse_github_url(repo_url: str) -> ParsedGitHubRepo:
@@ -53,6 +59,7 @@ def parse_github_url(repo_url: str) -> ParsedGitHubRepo:
         owner=validated.owner,
         repo=validated.repo,
         canonical_url=validated.canonical_url,
+        provider="github",
     )
 
 
@@ -62,16 +69,30 @@ def resolve_clone_source(
     *,
     allow_local_fixtures: bool = False,
 ) -> ParsedGitHubRepo:
-    """Validate GitHub repo URL or scoped local fixture under sandbox_base_dir."""
-    validated = validate_clone_source(
-        repo_url,
-        sandbox_base_dir,
+    """Validate supported Git repo URL (GitHub/GitLab/Bitbucket/Gitea) or local fixture."""
+    raw = (repo_url or "").strip()
+    if raw.startswith("file://") or "github.com" in raw.lower():
+        validated = validate_clone_source(
+            raw,
+            sandbox_base_dir,
+            allow_local_fixtures=allow_local_fixtures,
+        )
+        return ParsedGitHubRepo(
+            owner=validated.owner,
+            repo=validated.repo,
+            canonical_url=validated.canonical_url,
+            provider="local_fixture" if raw.startswith("file://") else "github",
+        )
+    parsed = parse_git_repo_url(
+        raw,
+        sandbox_base_dir=sandbox_base_dir,
         allow_local_fixtures=allow_local_fixtures,
     )
     return ParsedGitHubRepo(
-        owner=validated.owner,
-        repo=validated.repo,
-        canonical_url=validated.canonical_url,
+        owner=parsed.owner,
+        repo=parsed.repo,
+        canonical_url=parsed.canonical_url,
+        provider=parsed.provider,
     )
 
 
@@ -226,13 +247,20 @@ async def _cache_repo_preflight(redis_client: Redis | None, owner: str, repo: st
         logger.debug("GitHub preflight cache write skipped: %s", exc)
 
 
-async def _list_remote_refs_git(clone_url: str) -> set[str] | None:
-    """List branch and tag short names using `git ls-remote` without consuming GitHub REST API quota."""
+async def _list_remote_refs_git(
+    clone_url: str,
+    *,
+    token: str = "",
+    provider: ProviderKind | None = None,
+) -> set[str] | None:
+    """List branch and tag short names using `git ls-remote` without consuming REST API quota."""
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    auth_args = git_auth_header_args(clone_url, token, provider=provider)
     try:
         proc = await asyncio.create_subprocess_exec(
             "git",
+            *auth_args,
             "ls-remote",
             "--heads",
             "--tags",
@@ -296,8 +324,12 @@ async def verify_branches_exist(
         except Exception as exc:
             logger.debug("Branch cache read skipped: %s", exc)
 
-    # Prefer `git ls-remote` (fast, zero GitHub API rate-limit consumption, sees all branches + tags)
-    refs = await _list_remote_refs_git(parsed.canonical_url)
+    # Prefer `git ls-remote` (fast, zero REST API quota consumption, works for GitHub/GitLab/Bitbucket/Gitea)
+    refs = await _list_remote_refs_git(
+        parsed.canonical_url,
+        token=token or "",
+        provider=parsed.provider,
+    )
     if refs is not None:
         if redis_client is not None and refs:
             try:
@@ -356,7 +388,7 @@ async def check_repo_preflight(
         sandbox_base_dir,
         allow_local_fixtures=allow_local_fixtures,
     )
-    if parsed.canonical_url.startswith("file://"):
+    if parsed.canonical_url.startswith("file://") or parsed.provider != "github":
         return parsed
 
     if redis_client is not None:
@@ -420,7 +452,36 @@ async def fetch_branches(
     redis_client: Redis | None = None,
     cache_ttl_seconds: int = 120,
 ) -> BranchesResponse:
-    parsed = parse_github_url(repo_url)
+    parsed_provider = parse_git_repo_url(repo_url)
+    parsed = ParsedGitHubRepo(
+        owner=parsed_provider.owner,
+        repo=parsed_provider.repo,
+        canonical_url=parsed_provider.canonical_url,
+        provider=parsed_provider.provider,
+    )
+    if parsed.provider != "github":
+        refs = await _list_remote_refs_git(
+            parsed.canonical_url,
+            token=token or "",
+            provider=parsed.provider,
+        )
+        if refs is None:
+            raise GitHubAPIError(
+                f"Repository '{parsed.owner}/{parsed.repo}' on {parsed.provider} could not be accessed or is private.",
+                status_code=404,
+            )
+        default_br = "main" if "main" in refs else ("master" if "master" in refs else (sorted(refs)[0] if refs else "main"))
+        branch_objs = [
+            BranchInfo(name=b, commit_sha="", protected=False)
+            for b in sorted(refs, key=lambda name: (0 if name == default_br else 1, name.lower()))
+        ]
+        return BranchesResponse(
+            owner=parsed.owner,
+            repo=parsed.repo,
+            repo_url=parsed.canonical_url,
+            default_branch=default_br,
+            branches=branch_objs,
+        )
     response_cache_key = f"branchbox:branches_resp:{parsed.owner.lower()}:{parsed.repo.lower()}"
     etag_cache_key = f"branchbox:branches_etag:{parsed.owner.lower()}:{parsed.repo.lower()}"
     cached_resp: BranchesResponse | None = None

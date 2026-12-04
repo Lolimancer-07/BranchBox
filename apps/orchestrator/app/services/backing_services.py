@@ -203,6 +203,29 @@ _LOCAL_HOST_SET = {
 }
 
 
+_SAFE_TAG_VERSION_RE = re.compile(r"^[0-9][0-9a-zA-Z.-]{0,23}$")
+
+
+def resolve_backing_image(kind: str, version: str | None) -> str:
+    defaults = {
+        "postgres": POSTGRES_IMAGE,
+        "mysql": MYSQL_IMAGE,
+        "mongo": MONGO_IMAGE,
+        "redis": REDIS_IMAGE,
+    }
+    bases = {
+        "postgres": "postgres",
+        "mysql": "mysql",
+        "mongo": "mongo",
+        "redis": "redis",
+    }
+    clean = (version or "").strip()
+    if clean and _SAFE_TAG_VERSION_RE.match(clean):
+        base = bases.get(kind, kind)
+        return f"{base}:{clean}"
+    return defaults[kind]
+
+
 @dataclass
 class BackingRequirements:
     needs_postgres: bool = False
@@ -211,6 +234,9 @@ class BackingRequirements:
     needs_mongo: bool = False
     explicit_sqlite: bool = False
     reasons: list[str] = field(default_factory=list)
+    versions: dict[str, str] = field(default_factory=dict)
+    databases: dict[str, str] = field(default_factory=dict)
+    env_vars: dict[str, str] = field(default_factory=dict)
 
     @property
     def requested_kinds(self) -> list[str]:
@@ -236,6 +262,16 @@ class BackingRequirements:
                 self.needs_redis = True
             elif kind == "mongo":
                 self.needs_mongo = True
+            ver = getattr(item, "version", None)
+            db = getattr(item, "database", None)
+            evar = getattr(item, "env_var", None)
+            if isinstance(kind, str):
+                if isinstance(ver, str) and ver.strip():
+                    self.versions[kind] = ver.strip()
+                if isinstance(db, str) and db.strip():
+                    self.databases[kind] = db.strip()
+                if isinstance(evar, str) and evar.strip():
+                    self.env_vars[kind] = evar.strip()
 
 
 @dataclass
@@ -1019,9 +1055,12 @@ def start_backing_services(
 
         if kind == "postgres":
             pg_user, pg_pass, pg_db = _extract_postgres_creds(hydrated_env)
+            if requirements.databases.get("postgres"):
+                pg_db = requirements.databases["postgres"]
+            pg_image = resolve_backing_image("postgres", requirements.versions.get("postgres"))
             container, ready, note = _start_sidecar(
                 docker_client,
-                image=POSTGRES_IMAGE,
+                image=pg_image,
                 name=pg_container_name(instance_id),
                 aliases=["postgres", "db", "postgresql"],
                 user=POSTGRES_UID_GID,
@@ -1055,9 +1094,12 @@ def start_backing_services(
 
         elif kind == "mysql":
             my_user, my_pass, my_db = _extract_mysql_creds(hydrated_env)
+            if requirements.databases.get("mysql"):
+                my_db = requirements.databases["mysql"]
+            my_image = resolve_backing_image("mysql", requirements.versions.get("mysql"))
             container, ready, note = _start_sidecar(
                 docker_client,
-                image=MYSQL_IMAGE,
+                image=my_image,
                 name=mysql_container_name(instance_id),
                 aliases=["mysql", "mariadb", "db"],
                 user=MYSQL_UID_GID,
@@ -1104,10 +1146,11 @@ def start_backing_services(
                 note = f"Started ephemeral {MYSQL_IMAGE} (host=mysql:3306, db={my_db}, {suffix})"
 
         elif kind == "mongo":
-            mongo_db = _extract_mongo_db(hydrated_env)
+            mongo_db = requirements.databases.get("mongo") or _extract_mongo_db(hydrated_env)
+            mongo_image = resolve_backing_image("mongo", requirements.versions.get("mongo"))
             container, ready, note = _start_sidecar(
                 docker_client,
-                image=MONGO_IMAGE,
+                image=mongo_image,
                 name=mongo_container_name(instance_id),
                 aliases=["mongo", "mongodb"],
                 user=MONGO_UID_GID,
@@ -1138,9 +1181,10 @@ def start_backing_services(
                 note = f"Started ephemeral {MONGO_IMAGE} (host=mongo:27017, db={mongo_db}, {suffix})"
 
         elif kind == "redis":
+            redis_image = resolve_backing_image("redis", requirements.versions.get("redis"))
             container, ready, note = _start_sidecar(
                 docker_client,
-                image=REDIS_IMAGE,
+                image=redis_image,
                 name=redis_container_name(instance_id),
                 aliases=["redis", "cache"],
                 user=REDIS_UID_GID,
@@ -1193,5 +1237,15 @@ def start_backing_services(
         mongo_db=mongo_db,
         explicit_sqlite=requirements.explicit_sqlite,
     )
+    if pg_creds is not None and requirements.env_vars.get("postgres"):
+        u, p, d = pg_creds
+        result.env_overrides[requirements.env_vars["postgres"]] = f"postgresql://{u}:{p}@postgres:5432/{d}"
+    if mysql_creds is not None and requirements.env_vars.get("mysql"):
+        u, p, d = mysql_creds
+        result.env_overrides[requirements.env_vars["mysql"]] = f"mysql://{u}:{p}@mysql:3306/{d}"
+    if result.redis_running and requirements.env_vars.get("redis"):
+        result.env_overrides[requirements.env_vars["redis"]] = "redis://redis:6379/0"
+    if result.mongo_running and requirements.env_vars.get("mongo"):
+        result.env_overrides[requirements.env_vars["mongo"]] = f"mongodb://mongo:27017/{mongo_db or 'branchbox'}"
     return result
 

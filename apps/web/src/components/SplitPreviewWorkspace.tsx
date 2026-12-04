@@ -10,6 +10,7 @@ interface SplitPreviewWorkspaceProps {
   latestLogsByBranch?: Record<string, string>;
   onRestartBranch: (branchSlug: string) => Promise<void>;
   onOpenTerminal?: (instanceId: string, branchName: string) => void;
+  onRetryWithOverrides?: (instance: BranchInstance) => void;
 }
 
 export function SplitPreviewWorkspace({
@@ -17,6 +18,7 @@ export function SplitPreviewWorkspace({
   latestLogsByBranch,
   onRestartBranch,
   onOpenTerminal,
+  onRetryWithOverrides,
 }: SplitPreviewWorkspaceProps) {
   const [orientation, setOrientation] = useState<"horizontal" | "vertical">("horizontal");
   const [splitPercent, setSplitPercent] = useState(50);
@@ -126,6 +128,7 @@ export function SplitPreviewWorkspace({
             latestLog={latestLogsByBranch?.[instances[0].branch_name]}
             onRestartBranch={onRestartBranch}
             onOpenTerminal={onOpenTerminal}
+            onRetryWithOverrides={onRetryWithOverrides}
           />
         ) : instances.length === 2 ? (
           <>
@@ -144,6 +147,7 @@ export function SplitPreviewWorkspace({
                 latestLog={latestLogsByBranch?.[instances[0].branch_name]}
                 onRestartBranch={onRestartBranch}
                 onOpenTerminal={onOpenTerminal}
+                onRetryWithOverrides={onRetryWithOverrides}
               />
             </div>
 
@@ -179,6 +183,7 @@ export function SplitPreviewWorkspace({
                 latestLog={latestLogsByBranch?.[instances[1].branch_name]}
                 onRestartBranch={onRestartBranch}
                 onOpenTerminal={onOpenTerminal}
+                onRetryWithOverrides={onRetryWithOverrides}
               />
             </div>
           </>
@@ -200,6 +205,7 @@ export function SplitPreviewWorkspace({
                 latestLog={latestLogsByBranch?.[instances[0].branch_name]}
                 onRestartBranch={onRestartBranch}
                 onOpenTerminal={onOpenTerminal}
+                onRetryWithOverrides={onRetryWithOverrides}
               />
             </div>
 
@@ -250,6 +256,7 @@ export function SplitPreviewWorkspace({
                     latestLog={latestLogsByBranch?.[inst.branch_name]}
                     onRestartBranch={onRestartBranch}
                     onOpenTerminal={onOpenTerminal}
+                    onRetryWithOverrides={onRetryWithOverrides}
                   />
                 </div>
               ))}

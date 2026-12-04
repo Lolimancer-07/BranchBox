@@ -7,6 +7,8 @@ import pytest
 from app.schemas import DetectedStack, ServiceSpec, SessionOverrides
 from app.services import repo_cache
 from app.services.build_scheduler import (
+    BUILD_ADMISSION_KEY_PREFIX,
+    BUILD_SESSION_SLOT_KEY_PREFIX,
     PRIORITY_BACKGROUND,
     PRIORITY_INTERACTIVE,
     PriorityBuildScheduler,
@@ -15,6 +17,13 @@ from app.services.build_scheduler import (
     compute_build_key,
     img_refs_key,
 )
+from app.services.builder import (
+    PREWARMED_BASE_NODE20,
+    PREWARMED_BASE_POLYGLOT,
+    PREWARMED_BASE_PYTHON_ML,
+    select_prewarmed_base_image,
+)
+from app.services.warm_pool import WarmPoolManager
 from docker.errors import ImageNotFound
 from pydantic import ValidationError
 
@@ -399,3 +408,85 @@ async def test_mirror_clone_disabled_uses_direct_clone(monkeypatch: Any, tmp_pat
 def test_session_overrides_cannot_escape_clone_root(kwargs: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         SessionOverrides(**kwargs)
+
+
+def test_select_prewarmed_base_image_prefers_matching_cached_variant() -> None:
+    docker = FakeDocker()
+    docker.images.add(PREWARMED_BASE_NODE20)
+    docker.images.add(PREWARMED_BASE_PYTHON_ML)
+    docker.images.add(PREWARMED_BASE_POLYGLOT)
+
+    node_stack = DetectedStack(has_node=True)
+    py_ml_stack = DetectedStack(has_python=True, has_ml=True)
+    polyglot_stack = DetectedStack(has_node=True, has_python=True, has_c=True)
+
+    assert select_prewarmed_base_image(node_stack, docker) == PREWARMED_BASE_NODE20  # type: ignore[arg-type]
+    assert select_prewarmed_base_image(py_ml_stack, docker) == PREWARMED_BASE_PYTHON_ML  # type: ignore[arg-type]
+    assert select_prewarmed_base_image(polyglot_stack, docker) == PREWARMED_BASE_POLYGLOT  # type: ignore[arg-type]
+    assert select_prewarmed_base_image(node_stack, docker, force_cold=True) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_redis_admission_blocks_until_external_lease_released(fake_redis: Any) -> None:
+    import time
+
+    scheduler = PriorityBuildScheduler(
+        max_concurrent=1,
+        per_session_limit=2,
+        redis_client=fake_redis,
+        lock_ttl_seconds=60,
+    )
+    global_key = f"{BUILD_ADMISSION_KEY_PREFIX}zset"
+    other_sess_key = f"{BUILD_SESSION_SLOT_KEY_PREFIX}external"
+    await fake_redis.zadd(global_key, {"external-token": time.time()})
+    await fake_redis.zadd(other_sess_key, {"external-token": time.time()})
+
+    entered = asyncio.Event()
+
+    async def worker() -> None:
+        async with scheduler.slot("s-wait"):
+            entered.set()
+
+    task = asyncio.create_task(worker())
+    await asyncio.sleep(0.08)
+    assert not entered.is_set()
+
+    await fake_redis.zrem(global_key, "external-token")
+    await fake_redis.zrem(other_sess_key, "external-token")
+    await asyncio.wait_for(task, timeout=2.0)
+    assert entered.is_set()
+
+
+@pytest.mark.asyncio
+async def test_warm_pool_manager_and_prewarm_endpoint(isolated_app: Any) -> None:
+    from fastapi.testclient import TestClient
+
+    app, settings, _orch, _snaps, _redis = isolated_app
+    docker = app.state.docker
+    docker.images.add(PREWARMED_BASE_NODE20)
+    settings.warm_pool_enabled = True
+    settings.warm_pool_target_count = 1
+    manager = WarmPoolManager(settings=settings, docker_client=docker)
+    res = await manager.run_prewarm()
+    assert res.status == "ok"
+    assert PREWARMED_BASE_NODE20 in res.prewarmed_images
+    assert res.warm_pool_ready == 1
+
+    tc = TestClient(app)
+    unauth = tc.post("/api/system/prewarm")
+    assert unauth.status_code == 401
+
+    user_login = tc.post("/api/auth/login", json={"access_key": "user-passcode-123", "mode": "passcode"})
+    assert user_login.status_code == 200
+    tok = tc.post(
+        "/api/auth/token",
+        headers={"X-CSRF-Token": user_login.json()["csrf_token"], "Origin": "http://localhost:3002"},
+    ).json()["token"]
+    forbidden = tc.post("/api/system/prewarm", headers={"Authorization": f"Bearer {tok}"})
+    assert forbidden.status_code == 403
+
+    admin_res = tc.post("/api/system/prewarm", headers={"X-BranchBox-Admin-Key": "admin-bypass-456"})
+    assert admin_res.status_code == 200
+    body = admin_res.json()
+    assert body["status"] == "ok"
+    assert body["warm_pool_ready"] == 1

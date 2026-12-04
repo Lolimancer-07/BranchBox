@@ -264,7 +264,7 @@ class Settings(BaseSettings):
 
     # Tap sidecar & Live Runtime Diffing Engine
     tap_image: str = Field(default="branchbox-tap:latest", alias="TAP_IMAGE")
-    tap_mem_limit: str = Field(default="64m", alias="TAP_MEM_LIMIT")
+    tap_mem_limit: str = Field(default="192m", alias="TAP_MEM_LIMIT")
     tap_nano_cpus: int = Field(default=200_000_000, ge=50_000_000, alias="TAP_NANO_CPUS")
     tap_pids_limit: int = Field(default=64, ge=16, alias="TAP_PIDS_LIMIT")
     tap_max_capture_bytes: int = Field(default=65536, ge=1024, alias="TAP_MAX_CAPTURE_BYTES")

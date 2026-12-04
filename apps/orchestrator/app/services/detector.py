@@ -202,7 +202,7 @@ def _finalize_stack(
             mode = "polyglot_supervisor"
         elif has_nixpacks_cfg:
             mode = "nixpacks"
-        elif caps.has_rust or caps.has_go:
+        elif caps.has_rust or caps.has_go or caps.has_dart:
             mode = "recipe"
         elif has_python_service and not caps.has_node and (
             caps.has_pyproject
@@ -839,7 +839,23 @@ def _detect_static_html(
     caps: _RepoCapabilities | None = None,
 ) -> DetectedStack | None:
     caps = caps or _scan_repo_capabilities(repo_dir, files)
-    if caps.has_node or caps.has_python or caps.has_python_manifest or caps.has_go or caps.has_rust or caps.has_c:
+    if (
+        caps.has_node
+        or caps.has_python
+        or caps.has_python_manifest
+        or caps.has_go
+        or caps.has_rust
+        or caps.has_c
+        or caps.has_ruby
+        or caps.has_php
+        or caps.has_java
+        or caps.has_dotnet
+        or caps.has_elixir
+        or caps.has_deno
+        or caps.has_bun
+        or caps.has_scala
+        or caps.has_dart
+    ):
         return None
     if (repo_dir / "Procfile").is_file():
         return None
@@ -1302,6 +1318,160 @@ def _detect_heuristic(
             )
         )
 
+    # 4b. Polyglot C3 Ecosystems (Ruby/Rails, PHP/Laravel, Java/Spring, .NET, Elixir, Deno, Bun, Scala, Dart)
+    if not services:
+        if caps.has_deno:
+            deno_cmd = "deno task start"
+            for dj in ("deno.json", "deno.jsonc"):
+                p = repo_dir / dj
+                if p.is_file() and '"start"' not in _read_text_safe(p):
+                    for entry in ("main.ts", "server.ts", "app.ts", "mod.ts", "index.ts"):
+                        if (repo_dir / entry).is_file():
+                            deno_cmd = f"deno run --allow-net --allow-env --allow-read {entry}"
+                            break
+            services.append(
+                ServiceSpec(
+                    name=_sanitize_service_name("deno", seen_names),
+                    cmd=deno_cmd,
+                    cwd="/app",
+                    port=3000,
+                    priority=40,
+                    is_primary_web=True,
+                    kind="custom",
+                    env={"PORT": "3000", "HOST": "0.0.0.0"},
+                )
+            )
+        elif caps.has_bun:
+            bun_cmd = "bun run start"
+            pkg_p = repo_dir / "package.json"
+            if pkg_p.is_file() and '"start"' not in _read_text_safe(pkg_p):
+                for entry in ("index.ts", "src/index.ts", "server.ts", "app.ts"):
+                    if (repo_dir / entry).is_file():
+                        bun_cmd = f"bun run {entry}"
+                        break
+            services.append(
+                ServiceSpec(
+                    name=_sanitize_service_name("bun", seen_names),
+                    cmd=bun_cmd,
+                    cwd="/app",
+                    port=3000,
+                    priority=40,
+                    is_primary_web=True,
+                    kind="custom",
+                    env={"PORT": "3000", "HOST": "0.0.0.0"},
+                )
+            )
+        elif caps.has_ruby:
+            if (repo_dir / "bin" / "rails").is_file() or "rails" in _read_text_safe(repo_dir / "Gemfile").lower():
+                rb_cmd = "bundle exec rails server -b 0.0.0.0 -p ${PORT:-3000}"
+            elif (repo_dir / "config.ru").is_file():
+                rb_cmd = "bundle exec rackup -o 0.0.0.0 -p ${PORT:-3000}"
+            else:
+                rb_cmd = "bundle exec ruby app.rb"
+            services.append(
+                ServiceSpec(
+                    name=_sanitize_service_name("ruby", seen_names),
+                    cmd=rb_cmd,
+                    cwd="/app",
+                    port=3000,
+                    priority=40,
+                    is_primary_web=True,
+                    kind="custom",
+                    env={"PORT": "3000", "HOST": "0.0.0.0", "RAILS_ENV": "development"},
+                )
+            )
+        elif caps.has_php:
+            if (repo_dir / "artisan").is_file():
+                php_cmd = "php artisan serve --host=0.0.0.0 --port=${PORT:-3000}"
+            elif (repo_dir / "public" / "index.php").is_file():
+                php_cmd = "php -S 0.0.0.0:${PORT:-3000} -t public"
+            else:
+                php_cmd = "php -S 0.0.0.0:${PORT:-3000}"
+            services.append(
+                ServiceSpec(
+                    name=_sanitize_service_name("php", seen_names),
+                    cmd=php_cmd,
+                    cwd="/app",
+                    port=3000,
+                    priority=40,
+                    is_primary_web=True,
+                    kind="custom",
+                    env={"PORT": "3000"},
+                )
+            )
+        elif caps.has_java:
+            java_cmd = (
+                "if [ -x ./mvnw ]; then ./mvnw spring-boot:run -Dspring-boot.run.arguments=--server.port=${PORT:-3000}; "
+                "elif [ -x ./gradlew ]; then ./gradlew bootRun --args=--server.port=${PORT:-3000}; "
+                "else java -Dserver.port=${PORT:-3000} -jar target/*.jar; fi"
+            )
+            services.append(
+                ServiceSpec(
+                    name=_sanitize_service_name("java", seen_names),
+                    cmd=java_cmd,
+                    cwd="/app",
+                    port=3000,
+                    priority=40,
+                    is_primary_web=True,
+                    kind="custom",
+                    env={"PORT": "3000", "SERVER_PORT": "3000"},
+                )
+            )
+        elif caps.has_dotnet:
+            services.append(
+                ServiceSpec(
+                    name=_sanitize_service_name("dotnet", seen_names),
+                    cmd="dotnet run --urls http://0.0.0.0:${PORT:-3000}",
+                    cwd="/app",
+                    port=3000,
+                    priority=40,
+                    is_primary_web=True,
+                    kind="custom",
+                    env={"PORT": "3000", "ASPNETCORE_URLS": "http://0.0.0.0:3000"},
+                )
+            )
+        elif caps.has_elixir:
+            ex_cmd = "mix phx.server" if "phoenix" in _read_text_safe(repo_dir / "mix.exs").lower() else "mix run --no-halt"
+            services.append(
+                ServiceSpec(
+                    name=_sanitize_service_name("elixir", seen_names),
+                    cmd=ex_cmd,
+                    cwd="/app",
+                    port=4000 if ex_cmd == "mix phx.server" else 3000,
+                    priority=40,
+                    is_primary_web=True,
+                    kind="custom",
+                    env={"PORT": "4000" if ex_cmd == "mix phx.server" else "3000", "PHX_HOST": "0.0.0.0"},
+                )
+            )
+        elif caps.has_scala:
+            services.append(
+                ServiceSpec(
+                    name=_sanitize_service_name("scala", seen_names),
+                    cmd="sbt \"run -Dhttp.port=${PORT:-3000}\"",
+                    cwd="/app",
+                    port=3000,
+                    priority=40,
+                    is_primary_web=True,
+                    kind="custom",
+                    env={"PORT": "3000"},
+                )
+            )
+        elif caps.has_dart:
+            dart_cmd = "dart run bin/server.dart" if (repo_dir / "bin" / "server.dart").is_file() else "dart run"
+            services.append(
+                ServiceSpec(
+                    name=_sanitize_service_name("dart", seen_names),
+                    cmd=dart_cmd,
+                    cwd="/app",
+                    port=3000,
+                    priority=40,
+                    is_primary_web=True,
+                    kind="custom",
+                    env={"PORT": "3000", "HOST": "0.0.0.0"},
+                )
+            )
+
     # 5. Last-resort fallbacks when no explicit service matched
     if not services:
         # 5a. Package.json with "main" entrypoint even without "scripts"
@@ -1524,7 +1694,7 @@ def _detect_compose_in_dir(
         return None
 
     services, reasons = compose_to_services(repo_dir=scan_dir, services_map=services_map, caps=caps)
-    if not services:
+    if not services or not any(s.kind != "broker" for s in services):
         # No runnable app service could be translated; defer to heuristic detection.
         return None
 

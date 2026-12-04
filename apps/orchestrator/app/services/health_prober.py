@@ -22,8 +22,8 @@ SUPERVISOR_LINE_RE = re.compile(
 PID_RE = re.compile(r"\bpid\s+(\d+)")
 UPTIME_RE = re.compile(r"\buptime\s+(\S+)")
 
-NON_HTTP_INFRA_PORTS = {1883, 9001, 5432, 6379, 27017}
-CANDIDATE_WEB_PORT_RANK = (3000, 8000, 5000, 5173, 8080, 4173, 8501, 7860, 80)
+NON_HTTP_INFRA_PORTS = {1883, 3306, 9001, 5432, 6379, 27017}
+CANDIDATE_WEB_PORT_RANK = (3000, 8000, 5000, 5173, 8080, 4000, 4173, 4200, 8501, 7860, 80)
 
 LOOPBACK_ADDR_HEX_V4 = {"0100007F"}
 LOOPBACK_ADDR_HEX_V6 = {
@@ -131,6 +131,50 @@ async def publish_discovered_upstream_port(
         await redis_client.set(upstream_port_redis_key(instance_id), str(port), ex=7200)
     except Exception as exc:
         logger.debug("Could not cache discovered upstream port for %s: %s", instance_id, exc)
+
+
+def start_loopback_forwarder(
+    docker_client: docker.DockerClient,
+    container_id: str,
+    port: int,
+) -> bool:
+    """Spawn a non-blocking container-internal eth0 -> 127.0.0.1 forwarder for loopback-only dev servers."""
+    if not (1 <= int(port) <= 65535):
+        return False
+    py_relay = (
+        "import socket,sys,threading\n"
+        f"port={int(port)}\n"
+        "ip=next((x for x in socket.gethostbyname_ex(socket.gethostname())[2] if not x.startswith('127.')),'')\n"
+        "if not ip: sys.exit(1)\n"
+        "s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((ip,port)); s.listen(64)\n"
+        "def pipe(a,b):\n"
+        "  try:\n"
+        "    while (d:=a.recv(8192)): b.sendall(d)\n"
+        "  except Exception: pass\n"
+        "  finally:\n"
+        "    for x in (a,b):\n"
+        "      try: x.close()\n"
+        "      except Exception: pass\n"
+        "while True:\n"
+        "  c,_=s.accept()\n"
+        "  try: u=socket.create_connection(('127.0.0.1',port),3)\n"
+        "  except Exception: c.close(); continue\n"
+        "  threading.Thread(target=pipe,args=(c,u),daemon=True).start()\n"
+        "  threading.Thread(target=pipe,args=(u,c),daemon=True).start()\n"
+    )
+    shell_cmd = (
+        f"IP=$(hostname -i 2>/dev/null | tr ' ' '\\n' | grep -v '^127\\.' | head -n1); "
+        f"if command -v socat >/dev/null 2>&1 && [ -n \"$IP\" ]; then "
+        f"nohup socat TCP-LISTEN:{int(port)},bind=$IP,reuseaddr,fork TCP:127.0.0.1:{int(port)} >/dev/null 2>&1 & exit 0; "
+        f"elif command -v python3 >/dev/null 2>&1; then "
+        f"nohup python3 -c {shlex.quote(py_relay)} >/dev/null 2>&1 & exit 0; fi; exit 1"
+    )
+    try:
+        container = docker_client.containers.get(container_id)
+        res = container.exec_run(["sh", "-c", shell_cmd], detach=False, demux=False)
+        return int(getattr(res, "exit_code", 1) or 0) == 0
+    except Exception:
+        return False
 
 
 def discover_listening_ports_in_container(
@@ -272,7 +316,9 @@ async def inspect_polyglot_health(
     instance_id: str | None = None,
 ) -> tuple[str, list[ServiceHealth], bool, int | None, list[int]]:
     ports_to_check = sorted({svc.port for svc in stack.services if svc.port is not None})
+    broker_ports = sorted({svc.port for svc in stack.services if svc.port is not None and svc.kind == "broker"})
     ports_json = json.dumps(ports_to_check)
+    broker_ports_json = json.dumps(broker_ports)
 
     def _exec_supervisor_and_ports() -> tuple[str, str, str, dict[int, bool], str]:
         try:
@@ -288,19 +334,29 @@ async def inspect_polyglot_health(
         probe_py = (
             "import json,socket\n"
             f"ports={ports_json}\n"
+            f"broker_ports=set({broker_ports_json})\n"
+            "data=''\n"
+            "listen=set()\n"
+            "for f in ('/proc/net/tcp','/proc/net/tcp6'):\n"
+            " try:\n"
+            "  txt=open(f).read()\n"
+            "  data += txt + '\\n'\n"
+            "  for ln in txt.splitlines()[1:]:\n"
+            "   parts=ln.split()\n"
+            "   if len(parts)>=4 and parts[3]=='0A' and ':' in parts[1]:\n"
+            "    listen.add(int(parts[1].rsplit(':',1)[1],16))\n"
+            " except Exception: pass\n"
             "res={}\n"
             "for p in ports:\n"
+            " if p in broker_ports and data:\n"
+            "  res[p]=(p in listen)\n"
+            "  continue\n"
             " s=socket.socket()\n"
             " s.settimeout(0.8)\n"
             " try:\n  res[p]=(s.connect_ex(('127.0.0.1',p))==0)\n except Exception:\n  res[p]=False\n"
             " finally:\n  s.close()\n"
             "print('__BB_PORTS__' + json.dumps(res))\n"
-            "try:\n"
-            " data=''\n"
-            " for f in ('/proc/net/tcp','/proc/net/tcp6'):\n"
-            "  try: data += open(f).read() + '\\n'\n  except Exception: pass\n"
-            " print('__BB_PROCNET__' + json.dumps(data))\n"
-            "except Exception: pass\n"
+            "print('__BB_PROCNET__' + json.dumps(data))\n"
         )
         cmd = [
             "/bin/bash",
@@ -458,10 +514,17 @@ async def wait_for_polyglot_ready(
             for lp in loopback_ports:
                 if lp not in warned_loopback_ports:
                     warned_loopback_ports.add(lp)
-                    await log_cb(
-                        f"[branchbox] Detected loopback-only binding on 127.0.0.1:{lp} — "
-                        "service must listen on 0.0.0.0 for tap proxy reachability"
-                    )
+                    if getattr(stack, "loopback_forwarder", True) and await asyncio.to_thread(
+                        start_loopback_forwarder, docker_client, container_id, lp
+                    ):
+                        await log_cb(
+                            f"[branchbox] Started safe loopback forwarder (eth0:{lp} -> 127.0.0.1:{lp})"
+                        )
+                    else:
+                        await log_cb(
+                            f"[branchbox] Detected loopback-only binding on 127.0.0.1:{lp} — "
+                            "service must listen on 0.0.0.0 for tap proxy reachability"
+                        )
 
             snapshot = "|".join(f"{h.name}:{h.state}:{h.port}:{h.port_open}:{h.http_ok}" for h in health_list)
             if snapshot != last_snapshot:

@@ -68,7 +68,11 @@ done
 
 if [[ "${BENCH_SKIP_WS:-0}" != "1" ]]; then
   ws_output="${work_dir}/ws.json"
-  if python3 "${SCRIPT_DIR}/bench_ws.py" \
+    bench_py="python3"
+    if [[ -x "${SCRIPT_DIR}/../apps/orchestrator/.venv/bin/python" ]]; then
+      bench_py="${SCRIPT_DIR}/../apps/orchestrator/.venv/bin/python"
+    fi
+  if "$bench_py" "${SCRIPT_DIR}/bench_ws.py" \
     --base-url "$BENCH_BASE_URL" \
     --session-id "$session_id" \
     --token "$BENCH_TOKEN" \

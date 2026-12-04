@@ -52,6 +52,10 @@ RUN chmod +x /usr/local/bin/branchbox-entry.sh \
          if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
        done
 
+{% if stack.root_subdir != "." %}
+ENV BRANCHBOX_SUBDIR={{ stack.root_subdir }}
+WORKDIR /app/{{ stack.root_subdir }}
+{% endif %}
 EXPOSE {{ primary_port }}
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/bash", "-c", {{ start_cmd_json }}]
 {% else %}

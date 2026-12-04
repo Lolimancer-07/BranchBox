@@ -26,6 +26,7 @@ async def measure(
     token: str,
     samples: int,
     timeout: float,
+    origin: str = "http://localhost:3002",
 ) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with httpx.AsyncClient(timeout=10.0) as client:
@@ -48,9 +49,14 @@ async def measure(
     for idx in range(samples):
         started = time.perf_counter()
         try:
-            async with websockets.connect(url, open_timeout=timeout) as socket:
+            async with websockets.connect(
+                url,
+                origin=origin,
+                open_timeout=timeout,
+                close_timeout=1.0,
+            ) as socket:
                 message = await asyncio.wait_for(socket.recv(), timeout=timeout)
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
             results.append(
                 {
                     "sample": idx,
@@ -70,6 +76,7 @@ def main() -> int:
     parser.add_argument("--token", default="")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--origin", default="http://localhost:3002")
     args = parser.parse_args()
 
     payload = asyncio.run(
@@ -79,6 +86,7 @@ def main() -> int:
             token=args.token,
             samples=max(1, args.samples),
             timeout=args.timeout,
+            origin=args.origin,
         )
     )
     print(json.dumps(payload))

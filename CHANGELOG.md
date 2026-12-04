@@ -21,14 +21,12 @@ All notable changes to BranchBox will be documented in this file.
 - Added automated test suites (`pytest` + `vitest`), `ruff` + `mypy` + `eslint` checks, `Makefile`, and GitHub Actions CI.
 
 ### Added (Plan 2 — speed, compatibility, hardening)
-- Build speed workstream (S0–S7): stage timers + `MetricsRegistry` JSON stage events, priority build scheduler with single-flight dedupe and image-refcounted cache keys, bare mirror clone cache, registry-backed build cache plumbing, retry priority routing, and frontend bundle budget enforcement.
+- Build speed workstream (S0–S9): stage timers + `MetricsRegistry` JSON stage events, priority build scheduler with two-key Redis Lua lease semaphore + single-flight dedupe + image-refcounted cache keys, bare mirror clone cache, registry-backed build cache plumbing, retry priority routing, warm-pool readiness (`POST /api/system/prewarm`), virtualized log drawer with rAF batching and dynamic terminal loading, and frontend bundle budget enforcement.
 - Performance harness: `scripts/bench-*.sh`, `scripts/bench_*.py`, `scripts/bench_frontend_browser.mjs`, `scripts/check-perf-budget.py`, `perf/budgets.json`, `perf/baseline/`, and frontend perf marks (`apps/web/src/lib/perf.ts`).
-- Compatibility workstream (C0–C8): expanded backing-service detection (Postgres/MySQL/Redis/Mongo/MySQL), ephemeral isolated sidecars with capacity limits and statuses, bounded migrations, safe-subset Compose translation, expanded language/version capability detection, backend diagnostics/retry taxonomy, and build-egress ecosystem allowlisting.
-- Ops surfaces: `/api/system/metrics`, `/api/repos/inspect`, `POST /api/sessions/{id}/retry`, session overrides, feature flags (build dedupe, registry cache, warm pool, private repos, perf enforcement), and adaptive build concurrency.
+- Compatibility workstream (C0–C8): compatibility preflight (`POST /api/repos/inspect`), session/retry overrides UI, backing-service detection (Postgres/MySQL/Redis/Mongo) with custom version/database/env support, ephemeral isolated sidecars with capacity limits, bounded migrations, safe-subset Compose translation with framework command inference, expanded language/recipe detection (Ruby/PHP/Java/.NET/Elixir/Scala/Dart/Deno/Bun), automatic loopback relay (`eth0 -> 127.0.0.1`), multi-provider Git support (GitHub/GitLab/Bitbucket/Gitea) with bounded submodule/LFS caps, backend diagnostics/retry taxonomy, and IPv4-mapped IPv6 hardening in `build-egress-proxy`.
+- Ops surfaces: `/api/system/metrics`, `/api/system/prewarm`, `/api/repos/inspect`, `POST /api/sessions/{id}/retry`, session overrides, feature flags (build dedupe, registry cache, warm pool, private repos, perf enforcement), and adaptive build concurrency.
 
 ### Planned
-- S8–relevant follow-ups: end-to-end prewarm verification against runtime + BuildKit image stores.
-- S9: warm-pool demo policy and admission reservation rollout.
-- S10: nightly perf regression runs and load-test gates beyond the initial bundle budget.
-- C9: nightly compatibility corpus expansion beyond the initial manifest.
+- S10: nightly perf regression runs and scheduled load-test gates in CI.
+- C9: scheduled nightly compatibility corpus runs against `compat/corpus.yml`.
 

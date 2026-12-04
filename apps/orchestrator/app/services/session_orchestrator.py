@@ -45,6 +45,7 @@ from app.schemas import (
 )
 from app.services.backing_services import detect_backing_requirements
 from app.services.build_scheduler import (
+    PRIORITY_COMPARE,
     PRIORITY_INTERACTIVE,
     PRIORITY_RESTART,
     PriorityBuildScheduler,
@@ -77,6 +78,7 @@ from app.services.diff_comparator import (
 )
 from app.services.diff_service import get_branch_diff_summary, get_file_diff_contents
 from app.services.env_hydrator import hydrate_env_file, mask_secrets
+from app.services.git_provider import fetch_optional_submodules_and_lfs
 from app.services.github_service import (
     check_repo_preflight,
     resolve_clone_source,
@@ -849,7 +851,7 @@ class SessionOrchestrator:
             self._ensure_comparator(session)
 
         branch_task = asyncio.create_task(
-            self._provision_branch(session, new_inst),
+            self._provision_branch(session, new_inst, priority=PRIORITY_COMPARE),
             name=f"branchbox-branch-{new_inst.instance_id}",
         )
         self._branch_tasks[new_inst.instance_id] = branch_task
@@ -1234,10 +1236,14 @@ class SessionOrchestrator:
                     f"[dockerfile] Native Dockerfile build failed ({primary_exc}); "
                     "falling back to BranchBox auto-detected runtime..."
                 )
+                fb_ov = self._session_overrides.get(session_id)
+                if fb_ov is not None:
+                    fb_ov = fb_ov.model_copy(update={"dockerfile_path": None})
                 fb_stack = await asyncio.to_thread(
                     detect_stack,
                     clone_dir,
                     allow_native_dockerfile=False,
+                    overrides=fb_ov,
                 )
                 fb_stack, secondary_urls, public_env, ws_url = await self._sync_stack_state(
                     session_id=session_id,
@@ -1409,6 +1415,8 @@ class SessionOrchestrator:
         cache_registry = self.settings.build_cache_registry.strip()
         build_key = ""
         build_telemetry: dict[str, object] = {}
+        if session_token and len(session_token) >= 4:
+            self._instance_secrets[instance_id] = [session_token]
         await self.build_coordinator.release_instance_refs(instance_id)
 
         async def build_log(line: str) -> None:
@@ -1447,6 +1455,21 @@ class SessionOrchestrator:
                     enabled=self.settings.git_mirror_cache_enabled,
                     timeout_seconds=self.settings.clone_timeout_seconds,
                 )
+            overrides = self._session_overrides.get(session_id)
+            if overrides and (overrides.allow_submodules or overrides.allow_lfs):
+                with timer.measure("clone"):
+                    await fetch_optional_submodules_and_lfs(
+                        clone_dir,
+                        canonical_url=session.repo_url,
+                        allow_submodules=overrides.allow_submodules,
+                        allow_lfs=overrides.allow_lfs,
+                        max_submodules=self.settings.max_submodules,
+                        max_lfs_bytes=self.settings.max_lfs_bytes,
+                        token=session_token,
+                        sandbox_base_dir=self.settings.sandbox_base_dir,
+                        allow_local_fixtures=self.settings.allow_local_fixtures,
+                        log_cb=build_log,
+                    )
             timer.clone_cache_hit = clone_cache_hit
             log_stage_event(
                 logger,
@@ -1464,7 +1487,6 @@ class SessionOrchestrator:
             )
 
             current_stage = "detect"
-            overrides = self._session_overrides.get(session_id)
             session_env_overrides = dict(self._session_env_overrides.get(session_id, {}))
             with timer.measure("detect"):
                 hydration = await asyncio.to_thread(hydrate_env_file, clone_dir, write_file=False)
@@ -1472,7 +1494,10 @@ class SessionOrchestrator:
                 runtime_hydrated_vars = dict(hydration.hydrated_vars)
                 if session_env_overrides:
                     runtime_hydrated_vars.update(session_env_overrides)
-                secret_vals = list(hydration.secret_values)
+                secret_vals = list(self._instance_secrets.get(instance_id, ()))
+                for sv in hydration.secret_values:
+                    if sv not in secret_vals:
+                        secret_vals.append(sv)
                 for ov_val in session_env_overrides.values():
                     if len(ov_val) >= 4 and ov_val not in secret_vals:
                         secret_vals.append(ov_val)
@@ -2561,6 +2586,7 @@ class SessionOrchestrator:
         self._session_locks.pop(session_id, None)
         self._session_overrides.pop(session_id, None)
         self._session_env_overrides.pop(session_id, None)
+        self._session_tokens.pop(session_id, None)
         self._instance_secrets.pop(f"__session_{session_id}", None)
         self._inc_metric("sessions_deleted")
 

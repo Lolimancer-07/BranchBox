@@ -4,16 +4,20 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  Clock,
   Copy,
   Cpu,
+  Database,
   ExternalLink,
   HardDrive,
   Monitor,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   Smartphone,
   Tablet,
   Terminal,
+  Wrench,
 } from "lucide-react";
 import { ServiceStatusBar } from "./ServiceStatusBar";
 import { BranchInstance, BranchStatus, statusBadgeStyle } from "./types";
@@ -26,6 +30,17 @@ interface BranchPreviewPaneProps {
   latestLog?: string;
   onRestartBranch: (branchSlug: string) => Promise<void>;
   onOpenTerminal?: (instanceId: string, branchName: string) => void;
+  onRetryWithOverrides?: (instance: BranchInstance) => void;
+}
+
+function formatDurationMs(ms?: number | null): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+    return null;
+  }
+  if (ms < 1000) {
+    return `${Math.round(ms)}ms`;
+  }
+  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 type ViewportMode = "full" | "tablet" | "mobile" | "custom";
@@ -44,6 +59,7 @@ export function BranchPreviewPane({
   latestLog,
   onRestartBranch,
   onOpenTerminal,
+  onRetryWithOverrides,
 }: BranchPreviewPaneProps) {
   const [viewport, setViewport] = useState<ViewportMode>("full");
   const [customWidthPx, setCustomWidthPx] = useState<number>(960);
@@ -51,6 +67,7 @@ export function BranchPreviewPane({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [isRestarting, setIsRestarting] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedDiagnostics, setCopiedDiagnostics] = useState(false);
   const [buildElapsedSec, setBuildElapsedSec] = useState(0);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -61,6 +78,28 @@ export function BranchPreviewPane({
       setTimeout(() => setCopiedUrl(false), 1500);
     } catch {
       // Ignore clipboard errors
+    }
+  };
+
+  const handleCopyDiagnostics = () => {
+    const payload = {
+      instance_id: instance.instance_id,
+      branch_name: instance.branch_name,
+      status: instance.status,
+      mode: instance.mode,
+      effective_config_source: instance.effective_config_source ?? null,
+      error_code: instance.diagnostic?.error_code ?? instance.error_code ?? null,
+      error: instance.error ?? null,
+      diagnostic: instance.diagnostic ?? null,
+      timings: instance.timings ?? null,
+      backing_services: instance.backing_services ?? [],
+    };
+    try {
+      void navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      setCopiedDiagnostics(true);
+      setTimeout(() => setCopiedDiagnostics(false), 1500);
+    } catch {
+      // Clipboard unavailable
     }
   };
 
@@ -301,6 +340,88 @@ export function BranchPreviewPane({
         secondaryUrls={instance.secondary_urls}
       />
 
+      {/* Per-branch backing services & stage timings strip */}
+      {((instance.backing_services && instance.backing_services.length > 0) ||
+        instance.effective_config_source ||
+        instance.timings) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E4E7] bg-[#FFFFFF] px-3 py-1 font-mono text-[10px] text-[#52525B]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {instance.effective_config_source && (
+              <span className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-1.5 py-0.5 text-[#52525B]">
+                cfg:{instance.effective_config_source}
+              </span>
+            )}
+            {(instance.backing_services ?? []).map((svc) => {
+              const health = instance.backing_service_status?.find((b) => b.kind === svc);
+              const ready = health ? health.ready : true;
+              return (
+                <span
+                  key={svc}
+                  title={health?.detail || `${svc} sidecar`}
+                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 ${
+                    ready
+                      ? "border-[#10B981]/40 bg-[#ECFDF5]/60 text-[#047857]"
+                      : "border-[#F59E0B]/40 bg-[#FFFBEB] text-[#92400E]"
+                  }`}
+                >
+                  <Database className="h-2.5 w-2.5" />
+                  <span>{svc}</span>
+                </span>
+              );
+            })}
+            {instance.timings?.build_cache_hit && (
+              <span className="rounded border border-[#0891B2]/40 bg-[#0891B2]/10 px-1.5 py-0.5 text-[#0891B2]">
+                cache-hit
+              </span>
+            )}
+            {instance.timings?.build_deduped && (
+              <span className="rounded border border-[#0891B2]/40 bg-[#0891B2]/10 px-1.5 py-0.5 text-[#0891B2]">
+                deduped
+              </span>
+            )}
+            {instance.timings?.clone_cache_hit && (
+              <span className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-1.5 py-0.5 text-[#18181B]">
+                mirror-clone
+              </span>
+            )}
+            {instance.timings?.registry_cache_hit && (
+              <span className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-1.5 py-0.5 text-[#18181B]">
+                registry-cache
+              </span>
+            )}
+          </div>
+
+          {instance.timings && (
+            <div className="flex flex-wrap items-center gap-2 text-[#52525B]">
+              <Clock className="h-3 w-3 text-[#0891B2]" />
+              {formatDurationMs(instance.timings.clone_ms) && (
+                <span>clone {formatDurationMs(instance.timings.clone_ms)}</span>
+              )}
+              {formatDurationMs(instance.timings.backing_ms) && (
+                <span>db {formatDurationMs(instance.timings.backing_ms)}</span>
+              )}
+              {formatDurationMs(instance.timings.build_ms) && (
+                <span>build {formatDurationMs(instance.timings.build_ms)}</span>
+              )}
+              {formatDurationMs(instance.timings.container_start_ms) && (
+                <span>start {formatDurationMs(instance.timings.container_start_ms)}</span>
+              )}
+              {formatDurationMs(instance.timings.health_probe_ms) && (
+                <span>probe {formatDurationMs(instance.timings.health_probe_ms)}</span>
+              )}
+              {formatDurationMs(instance.timings.total_ms ?? instance.timings.time_to_running_ms) && (
+                <span className="font-semibold text-[#18181B]">
+                  total{" "}
+                  {formatDurationMs(
+                    instance.timings.total_ms ?? instance.timings.time_to_running_ms
+                  )}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Per-branch live cgroup resource meter */}
       {(instance.resource_metrics || instance.security_posture) && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E4E7] bg-[#FFFFFF] px-3 py-1 font-mono text-[10px] text-[#52525B]">
@@ -488,17 +609,75 @@ export function BranchPreviewPane({
             </div>
           </div>
         ) : isFailed ? (
-          <div className="flex flex-1 items-center justify-center p-4">
-            <div className="w-full max-w-md rounded-lg border border-[#DC2626]/30 bg-[#FFFFFF] p-5">
-              <div className="mb-2 flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full bg-[#DC2626]" />
-                <h3 className="text-xs font-semibold text-[#B91C1C]">
-                  Branch Failed: {instance.branch_name}
-                </h3>
+          <div className="flex flex-1 items-center justify-center overflow-y-auto p-4">
+            <div className="w-full max-w-lg rounded-lg border border-[#DC2626]/30 bg-[#FFFFFF] p-5">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="h-2 w-2 rounded-full bg-[#DC2626]" />
+                  <h3 className="text-xs font-semibold text-[#B91C1C]">
+                    Branch Failed: {instance.branch_name}
+                  </h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                  {(instance.diagnostic?.error_code || instance.error_code) && (
+                    <span className="rounded border border-[#DC2626]/40 bg-[#FEF2F2] px-1.5 py-0.5 font-medium text-[#B91C1C]">
+                      {instance.diagnostic?.error_code || instance.error_code}
+                    </span>
+                  )}
+                  {instance.diagnostic?.failing_stage && (
+                    <span className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-1.5 py-0.5 text-[#52525B]">
+                      stage: {instance.diagnostic.failing_stage}
+                    </span>
+                  )}
+                </div>
               </div>
+
               <p className="rounded border border-[#E4E4E7] bg-[#F4F4F5] p-2.5 font-mono text-[11px] text-[#18181B]">
-                {instance.error || "Check the bottom log drawer filtered to this branch."}
+                {instance.diagnostic?.summary ||
+                  instance.error ||
+                  "Check the bottom log drawer filtered to this branch."}
               </p>
+
+              {instance.diagnostic?.suggested_action && (
+                <div className="mt-2.5 flex items-start gap-2 rounded border border-[#F59E0B]/40 bg-[#FFFBEB] p-2.5 text-[11px] text-[#92400E]">
+                  <Wrench className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D97706]" />
+                  <div>
+                    <span className="font-semibold">Suggested action: </span>
+                    <span>{instance.diagnostic.suggested_action}</span>
+                  </div>
+                </div>
+              )}
+
+              {instance.diagnostic?.log_tail && instance.diagnostic.log_tail.length > 0 && (
+                <pre className="mt-2.5 max-h-32 overflow-y-auto whitespace-pre-wrap break-all rounded border border-[#E4E4E7] bg-[#18181B] p-2.5 font-mono text-[10px] leading-relaxed text-[#F4F4F5]">
+                  {instance.diagnostic.log_tail.join("\n")}
+                </pre>
+              )}
+
+              <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopyDiagnostics}
+                  className="inline-flex h-7 items-center gap-1.5 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#18181B] hover:border-[#0891B2] hover:text-[#0891B2]"
+                >
+                  {copiedDiagnostics ? (
+                    <Check className="h-3 w-3 text-[#10B981]" />
+                  ) : (
+                    <Copy className="h-3 w-3 text-[#52525B]" />
+                  )}
+                  <span>{copiedDiagnostics ? "Copied Diagnostics" : "Copy Diagnostics"}</span>
+                </button>
+                {onRetryWithOverrides && (
+                  <button
+                    type="button"
+                    onClick={() => onRetryWithOverrides(instance)}
+                    className="inline-flex h-7 items-center gap-1.5 rounded bg-[#0891B2] px-2.5 text-[11px] font-medium text-[#FFFFFF] hover:bg-[#0E7490]"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Retry with Overrides</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         ) : (

@@ -12,6 +12,7 @@ import {
   BranchStatus,
   BuildMode,
   DetectedStack,
+  DiagnosticDetail,
   DiffResponse,
   ExtendSessionResponse,
   ResourceMetrics,
@@ -21,6 +22,8 @@ import {
   SecurityPosture,
   ServiceHealth,
   SessionAggregateStatus,
+  SessionOverrides,
+  StageTimings,
   StreamEnvelope,
   readApiJson,
 } from "../components/types";
@@ -51,6 +54,8 @@ export function useSessionWorkspace(sessionId: string) {
   const [isExiting, setIsExiting] = useState(false);
   const [isRelaunching, setIsRelaunching] = useState(false);
   const [relaunchError, setRelaunchError] = useState<string | null>(null);
+  const [isRetrying, setIsRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [drawerTab, setDrawerTab] = useState<"logs" | "terminal">(() => {
@@ -75,10 +80,88 @@ export function useSessionWorkspace(sessionId: string) {
   const seenSeqRef = useRef<Set<number>>(new Set());
   const maxSeqRef = useRef<number>(0);
   const seenDeltaIdsRef = useRef<Set<string>>(new Set());
+  const pendingLogsRef = useRef<StreamLogItem[]>([]);
+  const logFlushHandleRef = useRef<{ id: number; kind: "raf" | "timeout" } | null>(null);
   const firstWsEventRef = useRef(false);
   const firstLogRef = useRef(false);
   const viewModeRef = useRef<ViewMode>(viewMode);
   const lastWorkspaceViewRef = useRef<ViewMode>("split");
+
+  const flushPendingLogs = useCallback(() => {
+    logFlushHandleRef.current = null;
+    if (pendingLogsRef.current.length === 0) return;
+    const batch = pendingLogsRef.current;
+    pendingLogsRef.current = [];
+    setLogs((prev) => {
+      const merged = prev.concat(batch);
+      return merged.length > 3000 ? merged.slice(merged.length - 3000) : merged;
+    });
+  }, []);
+
+  const enqueueLogItem = useCallback(
+    (item: StreamLogItem) => {
+      pendingLogsRef.current.push(item);
+      if (logFlushHandleRef.current !== null) return;
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        const id = window.requestAnimationFrame(() => {
+          flushPendingLogs();
+        });
+        logFlushHandleRef.current = { id, kind: "raf" };
+      } else {
+        const id = setTimeout(() => {
+          flushPendingLogs();
+        }, 16) as unknown as number;
+        logFlushHandleRef.current = { id, kind: "timeout" };
+      }
+    },
+    [flushPendingLogs]
+  );
+
+  const handleClearLogs = useCallback(() => {
+    pendingLogsRef.current = [];
+    if (logFlushHandleRef.current !== null) {
+      if (
+        logFlushHandleRef.current.kind === "raf" &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(logFlushHandleRef.current.id);
+      } else {
+        clearTimeout(logFlushHandleRef.current.id);
+      }
+      logFlushHandleRef.current = null;
+    }
+    setLogs([]);
+  }, []);
+
+  const setLogsSafe = useCallback<typeof setLogs>(
+    (updater) => {
+      if (Array.isArray(updater) && updater.length === 0) {
+        handleClearLogs();
+        return;
+      }
+      setLogs(updater);
+    },
+    [handleClearLogs]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (logFlushHandleRef.current !== null) {
+        if (
+          logFlushHandleRef.current.kind === "raf" &&
+          typeof window !== "undefined" &&
+          typeof window.cancelAnimationFrame === "function"
+        ) {
+          window.cancelAnimationFrame(logFlushHandleRef.current.id);
+        } else {
+          clearTimeout(logFlushHandleRef.current.id);
+        }
+        logFlushHandleRef.current = null;
+      }
+      pendingLogsRef.current = [];
+    };
+  }, []);
 
   useEffect(() => {
     viewModeRef.current = viewMode;
@@ -207,18 +290,12 @@ export function useSessionWorkspace(sessionId: string) {
       }
       const line = typeof env.payload === "string" ? env.payload : JSON.stringify(env.payload);
       const id = `${env.seq ?? ""}-${env.timestamp}-${Math.random().toString(36).slice(2, 7)}`;
-      setLogs((prev) => {
-        const next = [
-          ...prev,
-          {
-            id,
-            branch: env.branch,
-            service: env.service || "system",
-            timestamp: env.timestamp,
-            line,
-          },
-        ];
-        return next.length > 2000 ? next.slice(next.length - 2000) : next;
+      enqueueLogItem({
+        id,
+        branch: env.branch,
+        service: env.service || "system",
+        timestamp: env.timestamp,
+        line,
       });
     } else if (env.type === "status" && env.payload && typeof env.payload === "object") {
       const p = env.payload as {
@@ -241,6 +318,10 @@ export function useSessionWorkspace(sessionId: string) {
         extended_count?: number;
         error?: string | null;
         error_code?: string | null;
+        diagnostic?: DiagnosticDetail | null;
+        timings?: StageTimings | null;
+        backing_services?: string[];
+        effective_config_source?: string | null;
       };
       setSession((prev) => {
         if (!prev) return prev;
@@ -269,6 +350,14 @@ export function useSessionWorkspace(sessionId: string) {
               p.security_posture !== undefined ? p.security_posture : inst.security_posture,
             error: p.error !== undefined ? p.error : inst.error,
             error_code: p.error_code !== undefined ? p.error_code : inst.error_code,
+            diagnostic: p.diagnostic !== undefined ? p.diagnostic : inst.diagnostic,
+            timings: p.timings !== undefined ? p.timings : inst.timings,
+            backing_services:
+              p.backing_services !== undefined ? p.backing_services : inst.backing_services,
+            effective_config_source:
+              p.effective_config_source !== undefined
+                ? p.effective_config_source
+                : inst.effective_config_source,
           };
         });
         return {
@@ -279,6 +368,24 @@ export function useSessionWorkspace(sessionId: string) {
             p.max_expires_at !== undefined ? p.max_expires_at : prev.max_expires_at,
           extended_count: p.extended_count ?? prev.extended_count,
           instances: nextInstances,
+        };
+      });
+    } else if (env.type === "timing" && env.payload && typeof env.payload === "object") {
+      const p = env.payload as {
+        instance_id?: string;
+        timings?: StageTimings | null;
+      };
+      if (!p.timings) return;
+      setSession((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          instances: prev.instances.map((inst) => {
+            if (inst.instance_id !== p.instance_id && inst.branch_name !== env.branch) {
+              return inst;
+            }
+            return { ...inst, timings: p.timings ?? inst.timings };
+          }),
         };
       });
     } else if (
@@ -336,7 +443,7 @@ export function useSessionWorkspace(sessionId: string) {
         };
       });
     }
-  }, [appendDelta]);
+  }, [appendDelta, enqueueLogItem]);
 
   useEffect(() => {
     let active = true;
@@ -409,11 +516,25 @@ export function useSessionWorkspace(sessionId: string) {
 
     void pollLogs();
     const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
       void pollLogs();
     }, 1000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void pollLogs();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     return () => {
       cancelled = true;
       clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
   }, [sessionId, wsState, sessionStatus, handleEnvelope]);
 
@@ -421,9 +542,25 @@ export function useSessionWorkspace(sessionId: string) {
     if (!sessionStatus || sessionStatus === "stopped") return;
     const ms = sessionStatus === "running" ? 8000 : 1200;
     const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
       void fetchSession();
     }, ms);
-    return () => clearInterval(timer);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void fetchSession();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
   }, [sessionStatus, fetchSession]);
 
   const loadRepoBranches = useCallback(async () => {
@@ -577,6 +714,35 @@ export function useSessionWorkspace(sessionId: string) {
     }
   };
 
+  const handleRetrySession = useCallback(
+    async (overrides?: SessionOverrides | null, branches?: string[] | null): Promise<boolean> => {
+      if (!session) return false;
+      setIsRetrying(true);
+      setRetryError(null);
+      setActionError(null);
+      try {
+        const res = await apiFetch(`/api/sessions/${sessionId}/retry`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            overrides: overrides ?? null,
+            branches: branches ?? null,
+          }),
+        });
+        const updated = await readApiJson<SandboxSession>(res, "Failed to retry session.");
+        setSession(updated);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to retry session.";
+        setRetryError(msg);
+        return false;
+      } finally {
+        setIsRetrying(false);
+      }
+    },
+    [session, sessionId]
+  );
+
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
     try {
@@ -682,12 +848,16 @@ export function useSessionWorkspace(sessionId: string) {
     setDeltas,
     unreadDivergences,
     logs,
-    setLogs,
+    setLogs: setLogsSafe,
+    clearLogs: handleClearLogs,
     wsState,
     isStopping,
     isExiting,
     isRelaunching,
     relaunchError,
+    isRetrying,
+    retryError,
+    setRetryError,
     isRefreshing,
     drawerTab,
     setDrawerTab,
@@ -724,6 +894,7 @@ export function useSessionWorkspace(sessionId: string) {
     handleStopSession,
     handleExitRepo,
     handleRelaunchRepo,
+    handleRetrySession,
     handleManualRefresh,
     handleExtendSession,
   };

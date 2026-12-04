@@ -125,6 +125,10 @@ def is_public_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str.split("%", 1)[0])
     except ValueError:
         return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        m = ip.ipv4_mapped
+        if m.is_private or m.is_loopback or m.is_link_local or m.is_multicast or m.is_reserved or m.is_unspecified:
+            return False
     return not (
         ip.is_private
         or ip.is_loopback

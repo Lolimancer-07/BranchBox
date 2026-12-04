@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import logging
 import os
@@ -11,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from app.services.builder import BuildError, _run_streaming_command, shallow_clone_repo
+from app.services.git_provider import git_auth_header_args
 
 logger = logging.getLogger("branchbox.repo_cache")
 
@@ -33,11 +33,7 @@ def compute_mirror_key(canonical_url: str, *, owner_scope: str, is_private: bool
 
 
 def _extra_auth_args(clone_url: str, token: str) -> list[str]:
-    clean = token.strip()
-    if clean and clone_url.startswith("https://github.com/"):
-        basic = base64.b64encode(f"x-access-token:{clean}".encode()).decode("ascii")
-        return ["-c", f"http.extraHeader=Authorization: Basic {basic}"]
-    return []
+    return git_auth_header_args(clone_url, token)
 
 
 async def clone_with_mirror_cache(

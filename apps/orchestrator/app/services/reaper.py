@@ -11,7 +11,7 @@ import docker
 from docker.errors import APIError
 
 from app.config import Settings
-from app.services.build_scheduler import img_refs_key
+from app.services.build_scheduler import IMG_REFS_KEY_PREFIX
 from app.services.repo_cache import cleanup_stale_mirrors
 from app.services.sandbox_manager import SandboxManager
 from app.services.security_policy import parse_mem_limit_bytes
@@ -94,7 +94,7 @@ class SandboxReaper:
     async def _prune_unused_branchbox_images(self) -> int:
         referenced_cache_tags: set[str] = set()
         try:
-            async for key in self.orchestrator.redis.scan_iter(match=f"{img_refs_key('')[:-1]}*"):
+            async for key in self.orchestrator.redis.scan_iter(match=f"{IMG_REFS_KEY_PREFIX}*"):
                 cnt = int(await cast(Awaitable[int], self.orchestrator.redis.scard(key)))
                 if cnt > 0:
                     referenced_cache_tags.add(key.split("branchbox:img_refs:", 1)[1])

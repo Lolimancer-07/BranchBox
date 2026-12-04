@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { requestWsToken } from "../lib/auth-client";
+import { useVirtualLogWindow } from "../lib/log-window";
 import {
   BuildMode,
   DetectedStack,
@@ -70,6 +71,31 @@ export function BuildLogViewer({
     let closedByEffect = false;
     let socket: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingLogs: LogEntry[] = [];
+    let flushRafId: number | null = null;
+    let flushTimerId: ReturnType<typeof setTimeout> | null = null;
+
+    const flushPending = () => {
+      flushRafId = null;
+      flushTimerId = null;
+      if (closedByEffect || pendingLogs.length === 0) return;
+      const batch = pendingLogs;
+      pendingLogs = [];
+      setLogs((prev) => {
+        const merged = prev.concat(batch);
+        return merged.length > 3000 ? merged.slice(merged.length - 3000) : merged;
+      });
+    };
+
+    const enqueueLog = (entry: LogEntry) => {
+      pendingLogs.push(entry);
+      if (flushRafId !== null || flushTimerId !== null) return;
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        flushRafId = window.requestAnimationFrame(flushPending);
+      } else {
+        flushTimerId = setTimeout(flushPending, 16);
+      }
+    };
 
     const connect = async () => {
       if (closedByEffect) return;
@@ -100,7 +126,7 @@ export function BuildLogViewer({
             if (seq > 0) {
               seenSeqRef.current.add(seq);
             }
-            setLogs((prev) => [...prev, payload as LogEntry]);
+            enqueueLog(payload as LogEntry);
           } else if (payload.type === "status" && payload.status) {
             onStatusUpdateRef.current({
               status: payload.status as SessionStatus,
@@ -142,6 +168,17 @@ export function BuildLogViewer({
 
     return () => {
       closedByEffect = true;
+      pendingLogs = [];
+      if (
+        flushRafId !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(flushRafId);
+      }
+      if (flushTimerId !== null) {
+        clearTimeout(flushTimerId);
+      }
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
       }
@@ -172,10 +209,22 @@ export function BuildLogViewer({
     });
   }, [logs, activeService]);
 
+  const { windowSlice, handleScroll } = useVirtualLogWindow(
+    scrollContainerRef,
+    filteredLogs.length,
+    autoScroll,
+    !isCollapsed
+  );
+
+  const visibleLogs = useMemo(
+    () => filteredLogs.slice(windowSlice.startIdx, windowSlice.endIdx),
+    [filteredLogs, windowSlice.startIdx, windowSlice.endIdx]
+  );
+
   useEffect(() => {
     if (!autoScroll || isCollapsed || !scrollContainerRef.current) return;
     scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
-  }, [filteredLogs, autoScroll, isCollapsed]);
+  }, [filteredLogs.length, autoScroll, isCollapsed]);
 
   const formatTime = (iso: string) => {
     try {
@@ -325,6 +374,7 @@ export function BuildLogViewer({
 
       <div
         ref={scrollContainerRef}
+        onScroll={handleScroll}
         className="flex-1 overflow-y-auto bg-[#FFFFFF] p-3 font-mono text-[11.5px] leading-relaxed text-[#18181B]"
       >
         {!session ? (
@@ -343,8 +393,18 @@ export function BuildLogViewer({
             )}
           </div>
         ) : (
-          <div className="space-y-0.5">
-            {filteredLogs.map((entry) => {
+          <div
+            className="space-y-0.5"
+            style={
+              windowSlice.virtualized
+                ? {
+                    paddingTop: windowSlice.topSpacerPx,
+                    paddingBottom: windowSlice.bottomSpacerPx,
+                  }
+                : undefined
+            }
+          >
+            {visibleLogs.map((entry) => {
               const isSystem = entry.stream === "system";
               const isRuntime = entry.stream === "runtime";
               const isErrorLine =

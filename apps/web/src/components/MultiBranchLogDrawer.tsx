@@ -1,10 +1,23 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Terminal, Trash2, Maximize2, Minimize2 } from "lucide-react";
+import { useVirtualLogWindow } from "../lib/log-window";
 import { WsConnectionState } from "../lib/ws-client";
 import { BranchInstance } from "./types";
-import { TerminalPane } from "./TerminalPane";
+
+const TerminalPane = dynamic(
+  () => import("./TerminalPane").then((mod) => mod.TerminalPane),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-full items-center justify-center p-6 text-xs text-[#52525B]">
+        Loading terminal…
+      </div>
+    ),
+  }
+);
 
 export interface StreamLogItem {
   id: string;
@@ -114,10 +127,22 @@ export function MultiBranchLogDrawer({
     });
   }, [logs, selectedBranch, selectedService]);
 
+  const { windowSlice, handleScroll } = useVirtualLogWindow(
+    scrollRef,
+    filteredLogs.length,
+    autoScroll,
+    !isCollapsed && activeTab === "logs"
+  );
+
+  const visibleLogs = useMemo(
+    () => filteredLogs.slice(windowSlice.startIdx, windowSlice.endIdx),
+    [filteredLogs, windowSlice.startIdx, windowSlice.endIdx]
+  );
+
   useEffect(() => {
     if (!autoScroll || isCollapsed || activeTab !== "logs" || !scrollRef.current) return;
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [filteredLogs, autoScroll, isCollapsed, activeTab]);
+  }, [filteredLogs.length, autoScroll, isCollapsed, activeTab]);
 
   const formatTime = (iso: string) => {
     try {
@@ -400,6 +425,7 @@ export function MultiBranchLogDrawer({
 
               <div
                 ref={scrollRef}
+                onScroll={handleScroll}
                 className="flex-1 overflow-y-auto bg-[#FFFFFF] px-3 py-2 font-mono text-[11.5px] leading-relaxed text-[#18181B]"
               >
                 {filteredLogs.length === 0 ? (
@@ -409,8 +435,18 @@ export function MultiBranchLogDrawer({
                       : "Waiting for build & runtime logs..."}
                   </div>
                 ) : (
-                  <div className="space-y-0.5">
-                    {filteredLogs.map((entry) => {
+                  <div
+                    className="space-y-0.5"
+                    style={
+                      windowSlice.virtualized
+                        ? {
+                            paddingTop: windowSlice.topSpacerPx,
+                            paddingBottom: windowSlice.bottomSpacerPx,
+                          }
+                        : undefined
+                    }
+                  >
+                    {visibleLogs.map((entry) => {
                       const isErr = entry.line.includes("ERROR:");
                       const isSys =
                         entry.service === "branchbox" || entry.service === "detector";

@@ -16,6 +16,7 @@ from docker.errors import DockerException, ImageNotFound
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from app.schemas import DetectedStack
+from app.services.git_provider import git_auth_header_args
 from app.services.security_policy import kill_process_group
 
 PREWARMED_BASE_POLYGLOT = "branchbox-base-polyglot:latest"
@@ -189,13 +190,7 @@ async def shallow_clone_repo(
     env["GIT_TERMINAL_PROMPT"] = "0"
 
     await log_cb(f"[git] Cloning {clone_url} (branch: {branch}) into {dest_dir}")
-    cmd = ["git"]
-    clean_tok = token.strip()
-    if clean_tok and clone_url.startswith("https://"):
-        import base64
-
-        basic = base64.b64encode(f"x-access-token:{clean_tok}".encode()).decode("ascii")
-        cmd.extend(["-c", f"http.extraHeader=Authorization: Basic {basic}"])
+    cmd = ["git", *git_auth_header_args(clone_url, token)]
     cmd.extend(
         [
             "clone",
@@ -1137,7 +1132,11 @@ async def build_recipe_image(
         return df_path, start_cmd, str(primary_port)
 
     df_path, start_cmd, port_hint = await asyncio.to_thread(_prep)
-    lang_label = "Go" if stack.has_go else ("Rust" if stack.has_rust else f"Python/{stack.python_tool}")
+    lang_label = (
+        "Go"
+        if stack.has_go
+        else ("Rust" if stack.has_rust else ("Dart" if "Dart" in stack.languages else f"Python/{stack.python_tool}"))
+    )
     await log_cb(
         f"[recipe] Building {lang_label} image '{image_name}' (port hint={port_hint}, cmd={start_cmd})"
     )

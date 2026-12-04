@@ -21,6 +21,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  SlidersHorizontal,
   Square,
   Terminal,
   X,
@@ -28,13 +29,19 @@ import {
 import { AuthGate } from "../../../components/AuthGate";
 import { ErrorBoundary } from "../../../components/ErrorBoundary";
 import { MultiBranchLogDrawer } from "../../../components/MultiBranchLogDrawer";
+import {
+  OverridesDraft,
+  OverridesEditor,
+  createEmptyOverridesDraft,
+  serializeOverridesDraft,
+} from "../../../components/OverridesEditor";
 import { RepoForm } from "../../../components/RepoForm";
 import { ResizableSplit } from "../../../components/ResizableSplit";
 import { RuntimeDiffPanel } from "../../../components/RuntimeDiffPanel";
 import { SecurityGovernanceBar } from "../../../components/SecurityGovernanceBar";
 import { ShareSnapshotButton } from "../../../components/ShareSnapshotButton";
 import { SplitPreviewWorkspace } from "../../../components/SplitPreviewWorkspace";
-import { statusBadgeStyle } from "../../../components/types";
+import { BranchInstance, statusBadgeStyle } from "../../../components/types";
 import { useSessionWorkspace } from "../../../hooks/useSessionWorkspace";
 import { apiFetch } from "../../../lib/auth-client";
 import { mark } from "../../../lib/perf";
@@ -99,6 +106,9 @@ function SessionWorkspaceView() {
     isExiting,
     isRelaunching,
     relaunchError,
+    isRetrying,
+    retryError,
+    setRetryError,
     isRefreshing,
     drawerTab,
     setDrawerTab,
@@ -135,6 +145,7 @@ function SessionWorkspaceView() {
     handleStopSession,
     handleExitRepo,
     handleRelaunchRepo,
+    handleRetrySession,
     handleManualRefresh,
     handleExtendSession,
   } = useSessionWorkspace(sessionId);
@@ -146,15 +157,50 @@ function SessionWorkspaceView() {
   const [newRepoOpen, setNewRepoOpen] = useState(false);
   const [stopCurrentOnNewRepo, setStopCurrentOnNewRepo] = useState(false);
   const [copiedRepo, setCopiedRepo] = useState(false);
+  const [retryModalOpen, setRetryModalOpen] = useState(false);
+  const [retryDraft, setRetryDraft] = useState<OverridesDraft>(() => createEmptyOverridesDraft());
+  const [retryValidationError, setRetryValidationError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!newRepoOpen) return;
+    if (!newRepoOpen && !retryModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setNewRepoOpen(false);
+      if (e.key === "Escape") {
+        setNewRepoOpen(false);
+        setRetryModalOpen(false);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [newRepoOpen]);
+  }, [newRepoOpen, retryModalOpen]);
+
+  const openRetryWithOverrides = (instance?: BranchInstance) => {
+    setRetryError(null);
+    setRetryValidationError(null);
+    setRetryDraft(
+      createEmptyOverridesDraft({
+        root_subdir:
+          session?.override_root_subdir ??
+          (instance?.detected_stack?.root_subdir && instance.detected_stack.root_subdir !== "."
+            ? instance.detected_stack.root_subdir
+            : undefined),
+        port: instance?.detected_upstream_port ?? instance?.detected_stack?.primary_web_port ?? undefined,
+      })
+    );
+    setRetryModalOpen(true);
+  };
+
+  const handleSubmitRetryOverrides = async () => {
+    const serialized = serializeOverridesDraft(retryDraft);
+    if (serialized.error) {
+      setRetryValidationError(serialized.error);
+      return;
+    }
+    setRetryValidationError(null);
+    const ok = await handleRetrySession(serialized.overrides);
+    if (ok) {
+      setRetryModalOpen(false);
+    }
+  };
 
   const handleCopyRepoUrl = () => {
     if (!session?.repo_url) return;
@@ -456,6 +502,14 @@ function SessionWorkspaceView() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => openRetryWithOverrides(session.instances.find((i) => i.status === "failed"))}
+              className="inline-flex h-7 items-center gap-1.5 rounded border border-[#0891B2]/50 bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#0891B2] hover:bg-[#0891B2]/10"
+            >
+              <SlidersHorizontal className="h-3 w-3" />
+              <span>Retry with Overrides</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleRelaunchRepo()}
               disabled={isRelaunching}
               className="inline-flex h-7 items-center gap-1.5 rounded bg-[#0891B2] px-2.5 text-[11px] font-medium text-[#FFFFFF] hover:bg-[#0E7490] disabled:opacity-50"
@@ -571,6 +625,7 @@ function SessionWorkspaceView() {
             latestLogsByBranch={latestLogsByBranch}
             onRestartBranch={handleRestartBranch}
             onOpenTerminal={handleOpenTerminal}
+            onRetryWithOverrides={openRetryWithOverrides}
           />
         ) : viewMode === "terminal" ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#FFFFFF]">
@@ -638,6 +693,7 @@ function SessionWorkspaceView() {
                 latestLogsByBranch={latestLogsByBranch}
                 onRestartBranch={handleRestartBranch}
                 onOpenTerminal={handleOpenTerminal}
+                onRetryWithOverrides={openRetryWithOverrides}
               />
             }
             second={
@@ -667,6 +723,7 @@ function SessionWorkspaceView() {
                 latestLogsByBranch={latestLogsByBranch}
                 onRestartBranch={handleRestartBranch}
                 onOpenTerminal={handleOpenTerminal}
+                onRetryWithOverrides={openRetryWithOverrides}
               />
             }
             second={
@@ -699,6 +756,74 @@ function SessionWorkspaceView() {
           />
         )}
       </div>
+
+      {retryModalOpen && session && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Retry Session with Overrides"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setRetryModalOpen(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#18181B]/45 p-4 backdrop-blur-[1px]"
+        >
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] shadow-xl">
+            <div className="flex items-center justify-between border-b border-[#E4E4E7] bg-[#F4F4F5] px-5 py-3">
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="h-4 w-4 text-[#0891B2]" />
+                <h2 className="text-sm font-semibold text-[#18181B]">
+                  Retry with Session Overrides
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRetryModalOpen(false)}
+                aria-label="Close retry modal"
+                className="rounded p-1 text-[#52525B] hover:bg-[#E4E4E7] hover:text-[#18181B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 p-5">
+              <p className="text-xs text-[#52525B]">
+                Adjust root directory, start command, port, backing services, or resource profile
+                and re-run <code className="font-mono text-[11px]">{session.owner}/{session.repo_name}</code>.
+              </p>
+
+              <OverridesEditor draft={retryDraft} onChange={setRetryDraft} compact />
+
+              {(retryValidationError || retryError) && (
+                <div
+                  role="alert"
+                  className="rounded border border-[#DC2626]/30 bg-[#FEF2F2] px-3 py-2 text-xs text-[#B91C1C]"
+                >
+                  {retryValidationError || retryError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 border-t border-[#E4E4E7] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setRetryModalOpen(false)}
+                  className="inline-flex h-8 items-center rounded border border-[#E4E4E7] bg-[#FFFFFF] px-3 text-xs font-medium text-[#18181B]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isRetrying}
+                  onClick={() => void handleSubmitRetryOverrides()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded bg-[#0891B2] px-3.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#0E7490] disabled:opacity-50"
+                >
+                  <RotateCcw className={`h-3.5 w-3.5 ${isRetrying ? "animate-spin" : ""}`} />
+                  <span>{isRetrying ? "Retrying..." : "Retry Sandbox"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {newRepoOpen && (
         <div

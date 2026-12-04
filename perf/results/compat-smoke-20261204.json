@@ -1,0 +1,21 @@
+{
+  "run_label": "smoke-20261204",
+  "generated_at": "2026-12-04T15:06:52.086043+00:00",
+  "total": 1,
+  "pass": 1,
+  "fail": 0,
+  "entries": [
+    {
+      "repo": "render-examples/express-hello-world",
+      "branch": "main",
+      "tier": "A",
+      "stack": "node_express",
+      "outcome": "pass",
+      "status": "running",
+      "error": null,
+      "error_code": null,
+      "expected_port": 3000,
+      "preview_url": "http://main--express-hello-world-m4v7uvvta4mpptvme5vsgieuti.localtest.me"
+    }
+  ]
+}

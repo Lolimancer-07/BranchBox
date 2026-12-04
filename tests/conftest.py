@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from docker.errors import ImageNotFound
 from fastapi.testclient import TestClient
 
 # Ensure orchestrator package is importable and Settings don't require external daemons
@@ -276,7 +277,6 @@ class FakeRedis:
         return sl if withscores else [m for m, _ in sl]
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> list[Any] | int:
-        del script
         if numkeys == 1 and len(keys_and_args) == 2:
             key = str(keys_and_args[0])
             token = str(keys_and_args[1])
@@ -284,6 +284,41 @@ class FakeRedis:
                 del self._kv[key]
                 return 1
             return 0
+        if numkeys == 2 and len(keys_and_args) == 3:
+            k1 = str(keys_and_args[0])
+            k2 = str(keys_and_args[1])
+            token = str(keys_and_args[2])
+            removed = 0
+            for k in (k1, k2):
+                z = self._zsets.get(k, {})
+                if token in z:
+                    del z[token]
+                    removed += 1
+            return removed
+        if numkeys == 2 and len(keys_and_args) == 8:
+            global_key = str(keys_and_args[0])
+            sess_key = str(keys_and_args[1])
+            expired_before = float(keys_and_args[2])
+            now_ts = float(keys_and_args[3])
+            max_conc = int(keys_and_args[4])
+            per_sess = int(keys_and_args[5])
+            ttl = int(keys_and_args[6])
+            token = str(keys_and_args[7])
+
+            gz = self._zsets.setdefault(global_key, {})
+            sz = self._zsets.setdefault(sess_key, {})
+            for z in (gz, sz):
+                for m in [k for k, sc in z.items() if sc <= expired_before]:
+                    del z[m]
+            if len(gz) >= max_conc or len(sz) >= per_sess:
+                return 0
+            gz[token] = now_ts
+            sz[token] = now_ts
+            exp = time.time() + ttl
+            self._expires[global_key] = exp
+            self._expires[sess_key] = exp
+            return 1
+        del script
         key = str(keys_and_args[0])
         window_start = float(keys_and_args[1])
         now_ts = float(keys_and_args[2])
@@ -348,9 +383,20 @@ class FakeNetworksCollection:
 
 
 class FakeImagesCollection:
+    def __init__(self) -> None:
+        self._refs: set[str] = set()
+
+    def add(self, ref: str) -> None:
+        self._refs.add(ref)
+
+    def get(self, ref: str) -> Any:
+        if ref in self._refs:
+            return type("FakeImg", (), {"id": ref, "tags": [ref]})()
+        raise ImageNotFound(ref)
+
     def list(self, **kwargs: Any) -> list[Any]:
         del kwargs
-        return []
+        return [type("FakeImg", (), {"id": r, "tags": [r]})() for r in sorted(self._refs)]
 
 
 class FakeDockerAPI:
@@ -412,6 +458,7 @@ def isolated_app(tmp_path: Path, fake_redis: FakeRedis, fake_docker: FakeDockerC
     from app.services.sandbox_manager import SandboxManager
     from app.services.session_orchestrator import SessionOrchestrator
     from app.services.snapshot_service import SnapshotService
+    from app.services.warm_pool import WarmPoolManager
 
     test_settings = Settings(
         PUBLIC_SCHEME="http",
@@ -456,6 +503,7 @@ def isolated_app(tmp_path: Path, fake_redis: FakeRedis, fake_docker: FakeDockerC
     main_mod.app.state.snapshot_service = snapshot_service
     main_mod.app.state.rate_limiter = rate_limiter
     main_mod.app.state.auth_service = auth_service
+    main_mod.app.state.warm_pool = WarmPoolManager(settings=test_settings, docker_client=fake_docker)
     return main_mod.app, test_settings, orchestrator, snapshot_service, fake_redis
 
 
