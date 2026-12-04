@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import signal
+from typing import Any
+
+logger = logging.getLogger("branchbox.docker_proxy")
+
+DOCKER_SOCKET_PATH = os.environ.get("DOCKER_SOCKET_PATH", "/var/run/docker.sock")
+PROXY_HOST = os.environ.get("DOCKER_PROXY_HOST", "0.0.0.0")
+PROXY_PORT = int(os.environ.get("DOCKER_PROXY_PORT", "2375"))
+REQUIRE_GVISOR = os.environ.get("REQUIRE_GVISOR", "true").strip().lower() == "true"
+
+VERSION_PREFIX_RE = re.compile(r"^/v\d+\.\d+(?=/|$)")
+
+ALLOWED_GET_PATTERNS = (
+    re.compile(r"^/_ping$"),
+    re.compile(r"^/version$"),
+    re.compile(r"^/info$"),
+    re.compile(r"^/containers/json$"),
+    re.compile(r"^/containers/[A-Za-z0-9_.-]+/json$"),
+    re.compile(r"^/containers/[A-Za-z0-9_.-]+/stats$"),
+    re.compile(r"^/containers/[A-Za-z0-9_.-]+/logs$"),
+    re.compile(r"^/images/json$"),
+    re.compile(r"^/images/[A-Za-z0-9_.:/@-]+/json$"),
+    re.compile(r"^/networks$"),
+    re.compile(r"^/networks/[A-Za-z0-9_.-]+$"),
+    re.compile(r"^/exec/[A-Za-z0-9_.-]+/json$"),
+)
+
+CONTAINER_MUTATION_RE = re.compile(
+    r"^/containers/([A-Za-z0-9_.-]+)/(start|stop|kill|restart|wait|exec)$"
+)
+CONTAINER_DELETE_RE = re.compile(r"^/containers/([A-Za-z0-9_.-]+)$")
+NETWORK_MUTATION_RE = re.compile(r"^/networks/([A-Za-z0-9_.-]+)(?:/(connect|disconnect))?$")
+EXEC_ACTION_RE = re.compile(r"^/exec/([A-Za-z0-9_.-]+)/(start|resize)$")
+IMAGE_MUTATION_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@-]+)$")
+
+
+def strip_api_version(path_only: str) -> str:
+    stripped = VERSION_PREFIX_RE.sub("", path_only)
+    return stripped or "/"
+
+
+def validate_container_create_payload(
+    payload: dict[str, Any],
+    *,
+    require_gvisor: bool = REQUIRE_GVISOR,
+) -> tuple[bool, str]:
+    host_cfg = payload.get("HostConfig")
+    if not isinstance(host_cfg, dict):
+        host_cfg = {}
+
+    if host_cfg.get("Privileged"):
+        return False, "Privileged containers are forbidden by Docker socket policy."
+
+    cap_add = host_cfg.get("CapAdd") or []
+    if cap_add:
+        return False, f"CapAdd ({cap_add}) is forbidden by Docker socket policy."
+
+    net_mode = str(host_cfg.get("NetworkMode") or "").strip().lower()
+    if net_mode == "host" or net_mode.startswith("container:"):
+        return False, f"NetworkMode '{net_mode}' is forbidden by Docker socket policy."
+
+    for ns_field in ("PidMode", "IpcMode", "UTSMode", "UsernsMode"):
+        val = str(host_cfg.get(ns_field) or "").strip().lower()
+        if val == "host" or val.startswith("container:"):
+            return False, f"{ns_field} '{val}' is forbidden by Docker socket policy."
+
+    if host_cfg.get("Binds"):
+        return False, "Host path bind mounts (Binds) are forbidden by Docker socket policy."
+    if host_cfg.get("Mounts"):
+        return False, "Host Mounts are forbidden by Docker socket policy."
+
+    labels = payload.get("Labels")
+    if not isinstance(labels, dict):
+        labels = {}
+
+    if str(labels.get("branchbox.managed") or "").lower() != "true":
+        return False, "All containers created via docker-proxy must carry label branchbox.managed=true."
+
+    cap_drop = {str(c).upper() for c in (host_cfg.get("CapDrop") or [])}
+    if "ALL" not in cap_drop:
+        return False, "Managed containers must set CapDrop=['ALL']."
+
+    if host_cfg.get("ReadonlyRootfs") is not True:
+        return False, "Managed containers must enforce ReadonlyRootfs=true."
+
+    sec_opt = {str(s).lower() for s in (host_cfg.get("SecurityOpt") or [])}
+    if "no-new-privileges:true" not in sec_opt and "no-new-privileges" not in sec_opt:
+        return False, "Managed containers must set security_opt=['no-new-privileges:true']."
+
+    role = str(labels.get("branchbox.role") or "")
+    if require_gvisor and role in {"app", "tap"}:
+        runtime = str(host_cfg.get("Runtime") or "").strip()
+        if runtime != "runsc":
+            return False, f"REQUIRE_GVISOR=true forbids runtime='{runtime or 'default'}' for role={role}."
+
+    return True, "ok"
+
+
+def validate_network_create_payload(payload: dict[str, Any]) -> tuple[bool, str]:
+    name = str(payload.get("Name") or "")
+    labels = payload.get("Labels") if isinstance(payload.get("Labels"), dict) else {}
+    if str(labels.get("branchbox.managed") or "").lower() != "true":
+        return False, "Created networks must carry branchbox.managed=true."
+    if name.startswith("branchbox-iso-") and payload.get("Internal") is not True:
+        return False, "Isolated sandbox networks must set Internal=true."
+    return True, "ok"
+
+
+async def _unix_json_get(path: str) -> tuple[int, dict[str, Any] | None]:
+    reader, writer = await asyncio.open_unix_connection(DOCKER_SOCKET_PATH)
+    try:
+        req = f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii")
+        writer.write(req)
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.read(512 * 1024), timeout=5.0)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+    head_end = raw.find(b"\r\n\r\n")
+    if head_end == -1:
+        return 502, None
+    head = raw[:head_end].decode("latin1", errors="replace")
+    body = raw[head_end + 4 :]
+    first_line = head.splitlines()[0] if head else ""
+    parts = first_line.split(" ", 2)
+    status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 500
+    if "transfer-encoding: chunked" in head.lower():
+        decoded = bytearray()
+        pos = 0
+        while pos < len(body):
+            nl = body.find(b"\r\n", pos)
+            if nl == -1:
+                break
+            size_hex = body[pos:nl].split(b";", 1)[0].strip()
+            if not size_hex:
+                break
+            chunk_len = int(size_hex, 16)
+            pos = nl + 2
+            if chunk_len == 0:
+                break
+            decoded.extend(body[pos : pos + chunk_len])
+            pos += chunk_len + 2
+        body = bytes(decoded)
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+        return status_code, parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return status_code, None
+
+
+async def _is_managed_container(container_ref: str) -> bool:
+    code, info = await _unix_json_get(f"/containers/{container_ref}/json")
+    if code != 200 or info is None:
+        return code == 404  # allow idempotent delete/cleanup when absent
+    labels = ((info.get("Config") or {}).get("Labels") or {})
+    return str(labels.get("branchbox.managed") or "").lower() == "true"
+
+
+async def _is_managed_network(net_ref: str) -> bool:
+    code, info = await _unix_json_get(f"/networks/{net_ref}")
+    if code != 200 or info is None:
+        return code == 404
+    name = str(info.get("Name") or "")
+    labels = info.get("Labels") or {}
+    return (
+        name.startswith("branchbox-")
+        or str(labels.get("branchbox.managed") or "").lower() == "true"
+    )
+
+
+async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[bool, str]:
+    m = method.upper()
+    path_only = raw_target.split("?", 1)[0]
+    norm = strip_api_version(path_only)
+
+    if m == "GET":
+        if any(pat.match(norm) for pat in ALLOWED_GET_PATTERNS):
+            return True, "ok"
+        return False, f"GET {norm} is not permitted by Docker socket policy."
+
+    if m == "HEAD" and norm == "/_ping":
+        return True, "ok"
+
+    if m == "POST" and norm == "/containers/create":
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            return False, "Invalid JSON payload on /containers/create."
+        if not isinstance(payload, dict):
+            return False, "Container create payload must be a JSON object."
+        return validate_container_create_payload(payload)
+
+    cm = CONTAINER_MUTATION_RE.match(norm)
+    if m == "POST" and cm:
+        if await _is_managed_container(cm.group(1)):
+            return True, "ok"
+        return False, f"Refusing container '{cm.group(2)}' on unmanaged container '{cm.group(1)}'."
+
+    cd = CONTAINER_DELETE_RE.match(norm)
+    if m == "DELETE" and cd:
+        if await _is_managed_container(cd.group(1)):
+            return True, "ok"
+        return False, f"Refusing DELETE on unmanaged container '{cd.group(1)}'."
+
+    if m == "POST" and norm == "/networks/create":
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            return False, "Invalid JSON payload on /networks/create."
+        if not isinstance(payload, dict):
+            return False, "Network create payload must be a JSON object."
+        return validate_network_create_payload(payload)
+
+    nm = NETWORK_MUTATION_RE.match(norm)
+    if nm and m in {"POST", "DELETE"}:
+        if await _is_managed_network(nm.group(1)):
+            return True, "ok"
+        return False, f"Refusing network operation on unmanaged network '{nm.group(1)}'."
+
+    if m == "POST" and EXEC_ACTION_RE.match(norm):
+        return True, "ok"
+
+    if m == "POST" and norm in {"/images/load", "/images/prune", "/build/prune"}:
+        return True, "ok"
+
+    im = IMAGE_MUTATION_RE.match(norm)
+    if m == "DELETE" and im:
+        img_ref = im.group(1)
+        if img_ref.startswith("branchbox-") or img_ref.startswith("sha256:"):
+            return True, "ok"
+        return False, f"Refusing image deletion on non-branchbox image '{img_ref}'."
+
+    return False, f"{m} {norm} is blocked by Docker socket policy."
+
+
+async def _read_http_request(
+    reader: asyncio.StreamReader,
+) -> tuple[bytes, str, str, dict[str, str], bytes, bool] | None:
+    raw_head = bytearray()
+    while b"\r\n\r\n" not in raw_head:
+        chunk = await reader.readuntil(b"\n") if not raw_head else await reader.read(4096)
+        if not chunk:
+            return None
+        raw_head.extend(chunk)
+        if len(raw_head) > 128 * 1024:
+            raise ValueError("HTTP request header too large")
+
+    idx = raw_head.find(b"\r\n\r\n")
+    head_bytes = bytes(raw_head[: idx + 4])
+    remainder = bytes(raw_head[idx + 4 :])
+
+    lines = head_bytes[:-4].decode("latin1", errors="replace").split("\r\n")
+    req_parts = lines[0].split(" ", 2)
+    if len(req_parts) != 3:
+        raise ValueError("Malformed HTTP request line")
+    method, target, _proto = req_parts
+
+    headers: dict[str, str] = {}
+    for ln in lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+
+    is_chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+    if is_chunked:
+        return head_bytes, method, target, headers, remainder, True
+
+    content_length = int(headers.get("content-length") or "0")
+    if content_length <= 0:
+        return head_bytes, method, target, headers, remainder, False
+
+    if content_length > 16 * 1024 * 1024:
+        # Large streaming upload (e.g. /images/load tarball): pass remainder and stream directly
+        return head_bytes, method, target, headers, remainder, True
+
+    buf = bytearray(remainder)
+    while len(buf) < content_length:
+        more = await reader.read(min(65536, content_length - len(buf)))
+        if not more:
+            break
+        buf.extend(more)
+    return head_bytes, method, target, headers, bytes(buf[:content_length]), False
+
+
+async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            data = await src.read(65536)
+            if not data:
+                break
+            dst.write(data)
+            await dst.drain()
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError, OSError):
+        pass
+    finally:
+        try:
+            if dst.can_write_eof():
+                dst.write_eof()
+        except Exception as exc:
+            logger.debug("Could not write EOF during docker proxy pipe teardown: %s", exc)
+
+
+async def _send_json_error(writer: asyncio.StreamWriter, status_code: int, message: str) -> None:
+    body = json.dumps({"message": message}).encode("utf-8")
+    reason = "Forbidden" if status_code == 403 else "Bad Request"
+    resp = (
+        f"HTTP/1.1 {status_code} {reason}\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    writer.write(resp)
+    await writer.drain()
+
+
+def _rewrite_connection_close(head_bytes: bytes) -> bytes:
+    """Force Connection: close on non-upgraded requests so keep-alive pools do not hang on pipe EOF."""
+    raw = head_bytes[:-4].decode("latin1", errors="replace")
+    lines = raw.split("\r\n")
+    filtered = [lines[0]]
+    for ln in lines[1:]:
+        header_name = ln.split(":", 1)[0].strip().lower()
+        if header_name in {"connection", "proxy-connection"}:
+            continue
+        filtered.append(ln)
+    filtered.append("Connection: close")
+    return ("\r\n".join(filtered) + "\r\n\r\n").encode("latin1")
+
+
+async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
+    upstream_writer: asyncio.StreamWriter | None = None
+    try:
+        parsed = await _read_http_request(client_reader)
+        if parsed is None:
+            return
+        head_bytes, method, target, _headers, body_or_rem, stream_body = parsed
+
+        allowed, reason = await authorize_request(method, target, b"" if stream_body else body_or_rem)
+        if not allowed:
+            await _send_json_error(client_writer, 403, reason)
+            return
+
+        norm_path = strip_api_version(target.split("?", 1)[0])
+        is_exec_start = method.upper() == "POST" and norm_path.startswith("/exec/") and norm_path.endswith("/start")
+        is_upgrade = (
+            _headers.get("upgrade", "").lower() == "tcp"
+            or "upgrade" in _headers.get("connection", "").lower()
+            or is_exec_start
+        )
+        forward_head = head_bytes if is_upgrade else _rewrite_connection_close(head_bytes)
+
+        upstream_reader, upstream_writer = await asyncio.open_unix_connection(DOCKER_SOCKET_PATH)
+        upstream_writer.write(forward_head)
+        if body_or_rem:
+            upstream_writer.write(body_or_rem)
+        await upstream_writer.drain()
+
+        if stream_body or is_upgrade:
+            t1 = asyncio.create_task(_pipe(client_reader, upstream_writer))
+            t2 = asyncio.create_task(_pipe(upstream_reader, client_writer))
+            await asyncio.gather(t1, t2, return_exceptions=True)
+        else:
+            await _pipe(upstream_reader, client_writer)
+    except Exception as exc:
+        try:
+            await _send_json_error(client_writer, 400, f"Docker proxy error: {exc}")
+        except Exception as send_exc:
+            logger.debug("Could not send JSON error response: %s", send_exc)
+    finally:
+        if upstream_writer is not None:
+            upstream_writer.close()
+        client_writer.close()
+
+
+async def main() -> None:
+    server = await asyncio.start_server(handle_client, PROXY_HOST, PROXY_PORT)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    async with server:
+        await stop_event.wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

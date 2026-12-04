@@ -1,10 +1,10 @@
 import asyncio
-from dataclasses import dataclass
 import ipaddress
 import os
-from pathlib import Path
 import re
 import signal
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -187,11 +187,22 @@ def validate_repo_preflight_metadata(
         )
 
 
+def validate_writable_relative_path(raw_path: str) -> str | None:
+    """Validate nested relative writable directory (e.g. 'data/uploads'), rejecting traversal/absolute paths."""
+    cleaned = (raw_path or "").strip().replace("\\", "/")
+    if not cleaned or "\x00" in cleaned or cleaned.startswith("/"):
+        return None
+    parts = [p for p in Path(cleaned).parts if p not in {"", "."}]
+    if not parts or any(p == ".." or not re.fullmatch(r"[A-Za-z0-9._-]+", p) for p in parts):
+        return None
+    return "/".join(parts)
+
+
 def parse_mem_limit_bytes(mem_limit: str) -> int:
     """Parse Docker memory limit string (e.g. '512m', '2g', '64m') to integer bytes."""
     match = MEM_LIMIT_RE.match(mem_limit or "")
     if not match:
-        return 512 * 1024 * 1024
+        raise SecurityPolicyError(f"Invalid memory limit specification: '{mem_limit}'.", status_code=500)
     value = float(match.group(1))
     unit = (match.group(2) or "b").lower().rstrip("b")
     multipliers = {
@@ -200,7 +211,12 @@ def parse_mem_limit_bytes(mem_limit: str) -> int:
         "m": 1024 * 1024,
         "g": 1024 * 1024 * 1024,
     }
-    return int(value * multipliers.get(unit, 1))
+    if unit not in multipliers:
+        raise SecurityPolicyError(f"Unsupported memory limit unit in '{mem_limit}'.", status_code=500)
+    total = int(value * multipliers[unit])
+    if total <= 0:
+        raise SecurityPolicyError(f"Memory limit '{mem_limit}' must be positive.", status_code=500)
+    return total
 
 
 async def kill_process_group(proc: asyncio.subprocess.Process) -> None:

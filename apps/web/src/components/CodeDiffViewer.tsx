@@ -3,12 +3,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DiffEditor } from "@monaco-editor/react";
 import { Columns2, FileCode2, RefreshCw, Rows2, Search } from "lucide-react";
+import { apiFetch } from "../lib/auth-client";
 import {
   DiffFileContent,
   DiffFileSummary,
   DiffResponse,
   DiffStatus,
-  getApiHttpBase,
   readApiJson,
 } from "./types";
 
@@ -21,6 +21,7 @@ interface CodeDiffViewerProps {
   diffError: string | null;
   onRefreshDiff: () => void;
   snapshotId?: string;
+  snapshotToken?: string | null;
 }
 
 function diffStatusBadge(status: DiffStatus): { letter: string; cls: string } {
@@ -58,6 +59,7 @@ export function CodeDiffViewer({
   diffError,
   onRefreshDiff,
   snapshotId,
+  snapshotToken,
 }: CodeDiffViewerProps) {
   const [filterText, setFilterText] = useState("");
   const [selectedFile, setSelectedFile] = useState<DiffFileSummary | null>(null);
@@ -90,7 +92,7 @@ export function CodeDiffViewer({
     };
   }, [isResizingSidebar]);
 
-  const files = diffSummary?.files ?? [];
+  const files = useMemo(() => diffSummary?.files ?? [], [diffSummary]);
 
   const filteredFiles = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -98,69 +100,72 @@ export function CodeDiffViewer({
     return files.filter((f) => f.path.toLowerCase().includes(q));
   }, [files, filterText]);
 
-  useEffect(() => {
-    if (files.length === 0) {
-      setSelectedFile(null);
-      return;
-    }
-    if (!selectedFile || !files.some((f) => f.path === selectedFile.path)) {
-      setSelectedFile(files[0]);
-    }
-  }, [files, selectedFile]);
+  const activeFile = useMemo(
+    () =>
+      (selectedFile && files.find((f) => f.path === selectedFile.path)) || files[0] || null,
+    [files, selectedFile]
+  );
 
   useEffect(() => {
-    if (!selectedFile) {
-      setFileContent(null);
-      setFileError(null);
+    if (!activeFile) {
       return;
     }
 
-    const cacheKey = `${baseBranch}:${compareBranch}:${selectedFile.path}`;
+    const cacheKey = `${baseBranch}:${compareBranch}:${activeFile.path}`;
     const cached = cacheRef.current.get(cacheKey);
     if (cached) {
-      setFileContent(cached);
-      setFileError(null);
-      return;
+      let activeCache = true;
+      void Promise.resolve().then(() => {
+        if (activeCache) {
+          setFileContent(cached);
+          setFileError(null);
+        }
+      });
+      return () => {
+        activeCache = false;
+      };
     }
 
     let cancelled = false;
-    setFileLoading(true);
-    setFileError(null);
+    void (async () => {
+      setFileLoading(true);
+      setFileError(null);
+      try {
+        const params = new URLSearchParams({
+          path: activeFile.path,
+          base: baseBranch,
+          compare: compareBranch,
+        });
+        if (activeFile.previous_path) {
+          params.set("previous_path", activeFile.previous_path);
+        }
+        if (snapshotId && snapshotToken) {
+          params.set("token", snapshotToken);
+        }
 
-    const params = new URLSearchParams({
-      path: selectedFile.path,
-      base: baseBranch,
-      compare: compareBranch,
-    });
-    if (selectedFile.previous_path) {
-      params.set("previous_path", selectedFile.previous_path);
-    }
+        const fileDiffEndpoint = snapshotId
+          ? `/api/snapshots/${snapshotId}/diff/file?${params.toString()}`
+          : `/api/sessions/${sessionId}/diff/file?${params.toString()}`;
 
-    const fileDiffEndpoint = snapshotId
-      ? `${getApiHttpBase()}/api/snapshots/${snapshotId}/diff/file?${params.toString()}`
-      : `${getApiHttpBase()}/api/sessions/${sessionId}/diff/file?${params.toString()}`;
-
-    fetch(fileDiffEndpoint, {
-      cache: "no-store",
-    })
-      .then((res) => readApiJson<DiffFileContent>(res, "Failed to load file diff."))
-      .then((content) => {
-        if (cancelled) return;
-        cacheRef.current.set(cacheKey, content);
-        setFileContent(content);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setFileError(err instanceof Error ? err.message : "Failed to load file contents.");
-      })
-      .finally(() => {
+        const res = await apiFetch(fileDiffEndpoint);
+        const content = await readApiJson<DiffFileContent>(res, "Failed to load file diff.");
+        if (!cancelled) {
+          cacheRef.current.set(cacheKey, content);
+          setFileContent(content);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setFileError(err instanceof Error ? err.message : "Failed to load file contents.");
+        }
+      } finally {
         if (!cancelled) setFileLoading(false);
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [sessionId, snapshotId, baseBranch, compareBranch, selectedFile]);
+  }, [sessionId, snapshotId, snapshotToken, baseBranch, compareBranch, activeFile]);
 
   return (
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col bg-[#FFFFFF] md:flex-row">
@@ -223,7 +228,7 @@ export function CodeDiffViewer({
           ) : (
             <div className="space-y-0.5">
               {filteredFiles.map((file) => {
-                const active = selectedFile?.path === file.path;
+                const active = activeFile?.path === file.path;
                 const badge = diffStatusBadge(file.status);
                 return (
                   <button
@@ -289,7 +294,7 @@ export function CodeDiffViewer({
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4E4E7] bg-[#FFFFFF] px-4 py-2">
           <div className="flex min-w-0 items-center gap-2">
             <span className="truncate font-mono text-xs font-medium text-[#18181B]">
-              {selectedFile ? selectedFile.path : "Select a changed file"}
+              {activeFile ? activeFile.path : "Select a changed file"}
             </span>
             {fileContent && (
               <span className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-1.5 py-0.5 font-mono text-[10px] text-[#52525B]">
@@ -337,7 +342,7 @@ export function CodeDiffViewer({
         </div>
 
         <div className="relative min-h-0 flex-1 bg-[#FFFFFF]">
-          {!selectedFile ? (
+          {!activeFile ? (
             <div className="flex h-full items-center justify-center text-xs text-[#52525B]">
               {files.length === 0
                 ? "No changed files to compare between these branches."
@@ -346,7 +351,7 @@ export function CodeDiffViewer({
           ) : fileLoading ? (
             <div className="flex h-full items-center justify-center gap-2 text-xs text-[#52525B]">
               <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[#0891B2] border-t-transparent" />
-              Loading {selectedFile.path}...
+              Loading {activeFile.path}...
             </div>
           ) : fileError ? (
             <div className="flex h-full items-center justify-center p-6">
@@ -361,13 +366,13 @@ export function CodeDiffViewer({
                   Binary file not rendered in Monaco DiffEditor
                 </div>
                 <div className="mt-1 font-mono text-[11px] text-[#52525B]">
-                  {selectedFile.path} ({selectedFile.status})
+                  {activeFile.path} ({activeFile.status})
                 </div>
               </div>
             </div>
           ) : fileContent ? (
             <DiffEditor
-              key={`${selectedFile.path}-${renderSideBySide ? "sbs" : "inline"}`}
+              key={`${activeFile.path}-${renderSideBySide ? "sbs" : "inline"}`}
               height="100%"
               language={fileContent.language}
               original={fileContent.original_content}

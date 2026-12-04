@@ -8,6 +8,25 @@ networks:
   branchbox-net:
     name: branchbox-net
     driver: bridge
+  branchbox-tap-edge:
+    name: ${BRANCHBOX_TAP_EDGE_NETWORK:-branchbox-tap-edge}
+    driver: bridge
+    internal: true
+  branchbox-tap-redis:
+    name: ${BRANCHBOX_TAP_REDIS_NETWORK:-branchbox-tap-redis}
+    driver: bridge
+    internal: true
+  branchbox-build-ctrl:
+    name: branchbox-build-ctrl
+    driver: bridge
+    internal: true
+  branchbox-build-sandbox:
+    name: branchbox-build-sandbox
+    driver: bridge
+    internal: true
+  branchbox-egress-net:
+    name: branchbox-egress-net
+    driver: bridge
 
 volumes:
   letsencrypt:
@@ -16,6 +35,10 @@ volumes:
     name: branchbox-snapshot-data
   redis-data:
     name: branchbox-redis-data
+  sandbox-work:
+    name: branchbox-sandbox-work
+  buildkit-data:
+    name: branchbox-buildkit-data
 
 services:
   traefik:
@@ -57,6 +80,7 @@ services:
       - letsencrypt:/letsencrypt
     networks:
       - branchbox-net
+      - branchbox-tap-edge
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -72,13 +96,127 @@ services:
     container_name: branchbox-redis
     restart: unless-stopped
     logging: *default-logging
-    command: ["redis-server", "--appendonly", "yes", "--save", "60 1"]
+    env_file:
+      - path: .env.prod
+        required: false
+    environment:
+      REDIS_ORCHESTRATOR_PASSWORD: ${REDIS_ORCHESTRATOR_PASSWORD:?REDIS_ORCHESTRATOR_PASSWORD is required in .env.prod}
+      REDIS_TAP_PASSWORD: ${REDIS_TAP_PASSWORD:?REDIS_TAP_PASSWORD is required in .env.prod}
     volumes:
       - redis-data:/data
+      - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
+    entrypoint: ["/usr/local/bin/start-redis.sh"]
+    command: ["--appendonly", "yes", "--save", "60 1"]
     networks:
       - branchbox-net
+      - branchbox-tap-redis
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_ORCHESTRATOR_PASSWORD\" redis-cli --user orchestrator ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  docker-proxy:
+    build:
+      context: ./apps/docker-proxy
+      dockerfile: Dockerfile
+    container_name: branchbox-docker-proxy
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      DOCKER_PROXY_HOST: 0.0.0.0
+      DOCKER_PROXY_PORT: 2375
+      REQUIRE_GVISOR: ${REQUIRE_GVISOR:-true}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - branchbox-build-ctrl
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2375/_ping', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  build-egress-proxy:
+    build:
+      context: ./apps/build-egress-proxy
+      dockerfile: Dockerfile
+    container_name: branchbox-build-egress-proxy
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      EGRESS_PROXY_HOST: 0.0.0.0
+      EGRESS_PROXY_PORT: 3128
+    networks:
+      - branchbox-build-sandbox
+      - branchbox-egress-net
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',3128), timeout=3); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  buildkitd:
+    image: moby/buildkit:v0.17.3-rootless
+    container_name: branchbox-buildkitd
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      build-egress-proxy:
+        condition: service_healthy
+    environment:
+      HTTP_PROXY: http://build-egress-proxy:3128
+      HTTPS_PROXY: http://build-egress-proxy:3128
+      http_proxy: http://build-egress-proxy:3128
+      https_proxy: http://build-egress-proxy:3128
+      NO_PROXY: localhost,127.0.0.1,buildkitd,build-worker
+    command:
+      - "--addr"
+      - "tcp://0.0.0.0:1234"
+      - "--oci-worker-no-process-sandbox"
+    volumes:
+      - buildkit-data:/home/user/.local/share/buildkit
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
+    networks:
+      - branchbox-build-sandbox
+
+  build-worker:
+    build:
+      context: ./apps/build-worker
+      dockerfile: Dockerfile
+    container_name: branchbox-build-worker
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      docker-proxy:
+        condition: service_healthy
+      build-egress-proxy:
+        condition: service_healthy
+      buildkitd:
+        condition: service_started
+    environment:
+      BUILDKIT_ADDR: tcp://buildkitd:1234
+      DOCKER_PROXY_URL: http://docker-proxy:2375
+      BUILD_EGRESS_PROXY_URL: http://build-egress-proxy:3128
+      BUILD_WORKER_TOKEN: ${BUILD_WORKER_TOKEN:?BUILD_WORKER_TOKEN is required in .env.prod}
+      BUILD_WORKER_HOST: 0.0.0.0
+      BUILD_WORKER_PORT: 8090
+      HTTP_PROXY: http://build-egress-proxy:3128
+      HTTPS_PROXY: http://build-egress-proxy:3128
+      NO_PROXY: localhost,127.0.0.1,docker-proxy,buildkitd,build-egress-proxy
+    networks:
+      - branchbox-build-ctrl
+      - branchbox-build-sandbox
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -96,6 +234,10 @@ services:
         condition: service_healthy
       traefik:
         condition: service_healthy
+      docker-proxy:
+        condition: service_healthy
+      build-worker:
+        condition: service_healthy
     env_file:
       - path: .env.prod
         required: false
@@ -103,22 +245,39 @@ services:
       BASE_DOMAIN: ${BASE_DOMAIN:?BASE_DOMAIN is required in .env.prod}
       PUBLIC_SCHEME: ${PUBLIC_SCHEME:-https}
       BRANCHBOX_DOMAIN: ${BASE_DOMAIN:?BASE_DOMAIN is required in .env.prod}
+      PREVIEW_DOMAIN: ${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}}
+      DOCKER_HOST: tcp://docker-proxy:2375
+      BUILD_WORKER_URL: http://build-worker:8090
+      BUILD_WORKER_TOKEN: ${BUILD_WORKER_TOKEN:?BUILD_WORKER_TOKEN is required in .env.prod}
+      REQUIRE_BUILD_WORKER: "true"
+      ALLOW_INSECURE_LOCAL: "false"
+      EXPOSE_OPENAPI_DOCS: "false"
+      AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET is required in .env.prod}
+      AUTH_ACCESS_TOKEN: ${AUTH_ACCESS_TOKEN:-}
       MAX_CONCURRENT_BUILDS: ${MAX_CONCURRENT_BUILDS:-4}
       MAX_ACTIVE_SESSIONS: ${MAX_ACTIVE_SESSIONS:-8}
       RATE_LIMIT_SESSIONS_PER_HOUR: ${RATE_LIMIT_SESSIONS_PER_HOUR:-5}
       ADMIN_BYPASS_TOKEN: ${ADMIN_BYPASS_TOKEN:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
       SNAPSHOT_DB_PATH: ${SNAPSHOT_DB_PATH:-/data/branchbox.db}
       TRAEFIK_API_URL: ${TRAEFIK_API_URL:-http://traefik:8080}
-      TRAEFIK_PROXY_URL: ${TRAEFIK_PROXY_URL:-https://traefik:443}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      TRAEFIK_PROXY_URL: ${TRAEFIK_PROXY_URL:-http://traefik:8089}
+      INTERNAL_PROBE_USE_HTTP: "true"
+      REDIS_URL: redis://orchestrator:${REDIS_ORCHESTRATOR_PASSWORD:?REDIS_ORCHESTRATOR_PASSWORD is required in .env.prod}@redis:6379/0
+      TAP_REDIS_URL: redis://tap:${REDIS_TAP_PASSWORD:?REDIS_TAP_PASSWORD is required in .env.prod}@redis:6379/0
       SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runsc}
       REQUIRE_GVISOR: ${REQUIRE_GVISOR:-true}
+      SANDBOX_READINESS_TIMEOUT_SECONDS: ${SANDBOX_READINESS_TIMEOUT_SECONDS:-45}
+      SANDBOX_POLYGLOT_READINESS_TIMEOUT_SECONDS: ${SANDBOX_POLYGLOT_READINESS_TIMEOUT_SECONDS:-120}
+      ENABLE_EPHEMERAL_SERVICES: ${ENABLE_EPHEMERAL_SERVICES:-true}
+      BRANCHBOX_TAP_EDGE_NETWORK: ${BRANCHBOX_TAP_EDGE_NETWORK:-branchbox-tap-edge}
+      BRANCHBOX_TAP_REDIS_NETWORK: ${BRANCHBOX_TAP_REDIS_NETWORK:-branchbox-tap-redis}
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - /tmp/branchbox-sandboxes:/tmp/branchbox-sandboxes
+      - sandbox-work:/tmp/branchbox-sandboxes
       - snapshot-data:/data
     networks:
       - branchbox-net
+      - branchbox-build-ctrl
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -167,7 +326,7 @@ services:
       - "traefik.http.routers.web-root.tls=true"
       - "traefik.http.routers.web-root.tls.certresolver=letsencrypt"
       - "traefik.http.routers.web-root.tls.domains[0].main=${BASE_DOMAIN}"
-      - "traefik.http.routers.web-root.tls.domains[0].sans=*.${BASE_DOMAIN}"
+      - "traefik.http.routers.web-root.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}}"
       - "traefik.http.routers.web-root.priority=10"
       - "traefik.http.services.web-root.loadbalancer.server.port=3000"
     healthcheck:

@@ -1,0 +1,7 @@
+http:
+  routers:
+    traefik-internal-api:
+      entryPoints:
+        - internal_api
+      rule: "PathPrefix(`/`)"
+      service: "api@internal"

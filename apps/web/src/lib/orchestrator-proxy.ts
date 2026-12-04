@@ -26,6 +26,42 @@ function getCandidateBases(): string[] {
   return unique;
 }
 
+const FORWARDED_REQUEST_HEADERS = [
+  "content-type",
+  "accept",
+  "cookie",
+  "authorization",
+  "x-csrf-token",
+  "x-github-token",
+  "github_token",
+  "x-branchbox-admin-key",
+  "x-request-id",
+  "origin",
+] as const;
+
+const FORWARDED_RESPONSE_HEADERS = [
+  "content-type",
+  "set-cookie",
+  "x-request-id",
+  "x-ratelimit-limit",
+  "x-ratelimit-remaining",
+  "x-ratelimit-reset",
+  "x-active-sessions",
+  "x-max-active-sessions",
+  "retry-after",
+] as const;
+
+export function buildForwardedHeaders(req: NextRequest): Headers {
+  const forwardHeaders = new Headers();
+  for (const headerName of FORWARDED_REQUEST_HEADERS) {
+    const val = req.headers.get(headerName);
+    if (val) {
+      forwardHeaders.set(headerName, val);
+    }
+  }
+  return forwardHeaders;
+}
+
 export async function proxyToOrchestrator(
   req: NextRequest,
   targetPath: string,
@@ -33,22 +69,7 @@ export async function proxyToOrchestrator(
 ): Promise<NextResponse> {
   const timeoutMs = options?.timeoutMs ?? 30_000;
   const search = req.nextUrl.search || "";
-  const forwardHeaders = new Headers();
-
-  for (const headerName of [
-    "content-type",
-    "accept",
-    "x-github-token",
-    "github_token",
-    "x-branchbox-admin-key",
-    "x-real-ip",
-    "x-forwarded-for",
-  ]) {
-    const val = req.headers.get(headerName);
-    if (val) {
-      forwardHeaders.set(headerName, val);
-    }
-  }
+  const forwardHeaders = buildForwardedHeaders(req);
 
   let bodyBytes: ArrayBuffer | undefined;
   if (req.method !== "GET" && req.method !== "HEAD") {
@@ -56,7 +77,6 @@ export async function proxyToOrchestrator(
   }
 
   const candidates = getCandidateBases();
-  const errors: string[] = [];
 
   for (const base of candidates) {
     const targetUrl = `${base}${targetPath}${search}`;
@@ -72,15 +92,16 @@ export async function proxyToOrchestrator(
       cachedOrchestratorBase = base;
 
       const respHeaders = new Headers();
-      for (const hName of [
-        "content-type",
-        "x-ratelimit-limit",
-        "x-ratelimit-remaining",
-        "x-ratelimit-reset",
-        "x-active-sessions",
-        "x-max-active-sessions",
-        "retry-after",
-      ]) {
+      for (const hName of FORWARDED_RESPONSE_HEADERS) {
+        if (hName === "set-cookie") {
+          const getSetCookie = (upstream.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+          if (typeof getSetCookie === "function") {
+            for (const c of getSetCookie.call(upstream.headers)) {
+              respHeaders.append("set-cookie", c);
+            }
+            continue;
+          }
+        }
         const hv = upstream.headers.get(hName);
         if (hv !== null) {
           respHeaders.set(hName, hv);
@@ -94,8 +115,6 @@ export async function proxyToOrchestrator(
         headers: respHeaders,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`${base}: ${msg}`);
       if (cachedOrchestratorBase === base) {
         cachedOrchestratorBase = null;
       }
@@ -107,7 +126,7 @@ export async function proxyToOrchestrator(
 
   return NextResponse.json(
     {
-      detail: `Orchestrator unreachable (${errors.join(" | ")})`,
+      detail: "Orchestrator service unavailable. Please retry shortly.",
     },
     {
       status: 503,

@@ -10,10 +10,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { apiFetch } from "../lib/auth-client";
 import { ApiReplayBar } from "./ApiReplayBar";
 import { JsonDeltaView } from "./JsonDeltaView";
 import { StreamLogItem } from "./MultiBranchLogDrawer";
-import { RuntimeDeltaEvent, TapChannel, getApiHttpBase } from "./types";
+import { RuntimeDeltaEvent, TapChannel } from "./types";
 
 type SubTab = "stream" | "replay" | "synced_logs";
 type ChannelFilter = "all" | TapChannel;
@@ -56,9 +57,7 @@ export function RuntimeDiffPanel({
   useEffect(() => {
     if (readOnly) return;
     let active = true;
-    fetch(`${getApiHttpBase()}/api/sessions/${sessionId}/deltas/ignore-keys`, {
-      cache: "no-store",
-    })
+    apiFetch(`/api/sessions/${sessionId}/deltas/ignore-keys`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { keys?: string[] } | null) => {
         if (active && data && Array.isArray(data.keys)) {
@@ -74,14 +73,11 @@ export function RuntimeDiffPanel({
   const updateIgnoreKeysRemote = async (nextKeys: string[]) => {
     setIgnoreKeys(nextKeys);
     try {
-      const res = await fetch(
-        `${getApiHttpBase()}/api/sessions/${sessionId}/deltas/ignore-keys`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ keys: nextKeys }),
-        }
-      );
+      const res = await apiFetch(`/api/sessions/${sessionId}/deltas/ignore-keys`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keys: nextKeys }),
+      });
       if (res.ok) {
         const data = (await res.json()) as { keys?: string[] };
         if (Array.isArray(data.keys)) {

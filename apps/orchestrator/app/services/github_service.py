@@ -1,12 +1,17 @@
-from dataclasses import dataclass
+import asyncio
 import json
-from pathlib import Path
+import logging
+import os
 import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 from redis.asyncio import Redis
 
-from app.schemas import BranchInfo, BranchesResponse
+from app.schemas import BranchesResponse, BranchInfo
 from app.services.security_policy import (
     SecurityPolicyError,
     validate_clone_source,
@@ -17,6 +22,7 @@ from app.services.security_policy import (
 GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 BRANCH_FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f\s~^:?*\[\\]")
+logger = logging.getLogger(__name__)
 
 
 class GitHubValidationError(SecurityPolicyError):
@@ -121,28 +127,88 @@ def _raise_for_github_status(response: httpx.Response, owner: str, repo: str) ->
     )
 
 
+_GITHUB_CIRCUIT_FAILS_KEY = "branchbox:github:circuit_fails"
+_GITHUB_CIRCUIT_OPEN_KEY = "branchbox:github:circuit_open"
+_LOCAL_CIRCUIT_STATE: dict[str, float] = {"fails": 0.0, "open_until": 0.0}
+
+
+async def _ensure_github_circuit_closed(redis_client: Redis | None) -> None:
+    if redis_client is not None:
+        try:
+            if await redis_client.exists(_GITHUB_CIRCUIT_OPEN_KEY):
+                raise GitHubAPIError(
+                    "GitHub API circuit breaker is temporarily open due to upstream failures. Please retry shortly.",
+                    status_code=503,
+                )
+        except GitHubAPIError:
+            raise
+        except Exception as exc:
+            logger.debug("Redis circuit-breaker check skipped: %s", exc)
+    if _LOCAL_CIRCUIT_STATE["open_until"] > time.monotonic():
+        raise GitHubAPIError(
+            "GitHub API circuit breaker is temporarily open due to upstream failures. Please retry shortly.",
+            status_code=503,
+        )
+
+
+async def _record_github_outcome(redis_client: Redis | None, *, ok: bool, trip_status: int | None = None) -> None:
+    if ok:
+        _LOCAL_CIRCUIT_STATE["fails"] = 0.0
+        _LOCAL_CIRCUIT_STATE["open_until"] = 0.0
+        if redis_client is not None:
+            try:
+                await redis_client.delete(_GITHUB_CIRCUIT_FAILS_KEY, _GITHUB_CIRCUIT_OPEN_KEY)
+            except Exception as exc:
+                logger.debug("Redis circuit-breaker reset skipped: %s", exc)
+        return
+    if trip_status is not None and trip_status not in {429, 500, 502, 503, 504}:
+        return
+    _LOCAL_CIRCUIT_STATE["fails"] += 1.0
+    if _LOCAL_CIRCUIT_STATE["fails"] >= 3:
+        _LOCAL_CIRCUIT_STATE["open_until"] = time.monotonic() + 30.0
+    if redis_client is not None:
+        try:
+            fails = int(await redis_client.incr(_GITHUB_CIRCUIT_FAILS_KEY))
+            await redis_client.expire(_GITHUB_CIRCUIT_FAILS_KEY, 60)
+            if fails >= 3:
+                await redis_client.set(_GITHUB_CIRCUIT_OPEN_KEY, "1", ex=30)
+        except Exception as exc:
+            logger.debug("Redis circuit-breaker increment skipped: %s", exc)
+
+
 async def _github_get(
     client: httpx.AsyncClient,
     url: str,
     headers: dict[str, str],
     owner: str,
     repo: str,
+    *,
+    redis_client: Redis | None = None,
 ) -> httpx.Response:
     """Perform a GitHub GET request and translate transport/DNS/timeout errors into GitHubAPIError."""
+    await _ensure_github_circuit_closed(redis_client)
     try:
         resp = await client.get(url, headers=headers)
     except httpx.TimeoutException as exc:
+        await _record_github_outcome(redis_client, ok=False, trip_status=504)
         raise GitHubAPIError(
             f"Timed out connecting to GitHub API while inspecting '{owner}/{repo}'. Please try again.",
             status_code=504,
         ) from exc
     except httpx.RequestError as exc:
+        await _record_github_outcome(redis_client, ok=False, trip_status=502)
         raise GitHubAPIError(
             f"Network/DNS error reaching GitHub API while inspecting '{owner}/{repo}' ({exc}). "
             "Check connectivity and retry.",
             status_code=502,
         ) from exc
-    _raise_for_github_status(resp, owner, repo)
+    try:
+        _raise_for_github_status(resp, owner, repo)
+    except GitHubAPIError as exc:
+        if exc.status_code in {429, 502, 503, 504}:
+            await _record_github_outcome(redis_client, ok=False, trip_status=exc.status_code)
+        raise
+    await _record_github_outcome(redis_client, ok=True)
     return resp
 
 
@@ -156,8 +222,123 @@ async def _cache_repo_preflight(redis_client: Redis | None, owner: str, repo: st
             "size": repo_data.get("size"),
         })
         await redis_client.set(f"branchbox:preflight:{owner.lower()}:{repo.lower()}", payload, ex=300)
+    except Exception as exc:
+        logger.debug("GitHub preflight cache write skipped: %s", exc)
+
+
+async def _list_remote_refs_git(clone_url: str) -> set[str] | None:
+    """List branch and tag short names using `git ls-remote` without consuming GitHub REST API quota."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "ls-remote",
+            "--heads",
+            "--tags",
+            "--",
+            clone_url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        if proc.returncode != 0:
+            return None
+        refs: set[str] = set()
+        for line in stdout_b.decode("utf-8", errors="replace").splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) != 2:
+                continue
+            ref = parts[1].strip()
+            if ref.endswith("^{}"):
+                ref = ref[:-3]
+            if ref.startswith("refs/heads/"):
+                refs.add(ref[len("refs/heads/"):])
+            elif ref.startswith("refs/tags/"):
+                refs.add(ref[len("refs/tags/"):])
+        return refs
     except Exception:
-        pass
+        return None
+
+
+async def verify_branches_exist(
+    parsed: ParsedGitHubRepo,
+    branches: list[str],
+    *,
+    token: str | None = None,
+    redis_client: Redis | None = None,
+) -> None:
+    """Ensure every requested branch or tag exists on the remote before queuing a clone."""
+    if not branches:
+        return
+
+    if parsed.canonical_url.startswith("file://"):
+        refs = await _list_remote_refs_git(parsed.canonical_url)
+        if refs is not None:
+            missing = [b for b in branches if b not in refs]
+            if missing:
+                available = ", ".join(sorted(refs)[:10]) or "none"
+                raise GitHubValidationError(
+                    f"Branch '{missing[0]}' does not exist in local repository '{parsed.repo}' "
+                    f"(available: {available})."
+                )
+        return
+
+    cache_key = f"branchbox:branch_names:{parsed.owner.lower()}:{parsed.repo.lower()}"
+    if redis_client is not None:
+        try:
+            cached_raw = await redis_client.get(cache_key)
+            if cached_raw:
+                cached_names = set(json.loads(cached_raw))
+                if all(b in cached_names for b in branches):
+                    return
+        except Exception as exc:
+            logger.debug("Branch cache read skipped: %s", exc)
+
+    # Prefer `git ls-remote` (fast, zero GitHub API rate-limit consumption, sees all branches + tags)
+    refs = await _list_remote_refs_git(parsed.canonical_url)
+    if refs is not None:
+        if redis_client is not None and refs:
+            try:
+                await redis_client.set(cache_key, json.dumps(sorted(refs)), ex=120)
+            except Exception as exc:
+                logger.debug("Branch cache write skipped: %s", exc)
+        missing = [b for b in branches if b not in refs]
+        if missing:
+            available = ", ".join(sorted(refs)[:10]) or "none"
+            raise GitHubValidationError(
+                f"Branch '{missing[0]}' was not found in '{parsed.owner}/{parsed.repo}' "
+                f"(available branches: {available})."
+            )
+        return
+
+    # Fallback to GitHub REST API per-branch check if git ls-remote failed transiently
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "BranchBox/1.0",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    clean_token = (token or "").strip()
+    if clean_token:
+        headers["Authorization"] = f"Bearer {clean_token}"
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        for branch in branches:
+            b_q = quote(branch, safe="")
+            try:
+                resp = await client.get(
+                    f"https://api.github.com/repos/{parsed.owner}/{parsed.repo}/branches/{b_q}",
+                    headers=headers,
+                )
+            except httpx.HTTPError:
+                return
+            if resp.status_code == 404:
+                raise GitHubValidationError(
+                    f"Branch '{branch}' was not found in '{parsed.owner}/{parsed.repo}'."
+                )
+            if resp.status_code in (403, 429):
+                return
 
 
 async def check_repo_preflight(
@@ -191,8 +372,8 @@ async def check_repo_preflight(
                 return parsed
         except SecurityPolicyError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Preflight cache read skipped: %s", exc)
 
     headers = {
         "Accept": "application/vnd.github+json",
@@ -204,14 +385,22 @@ async def check_repo_preflight(
         headers["Authorization"] = f"Bearer {clean_token}"
 
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-        repo_resp = await _github_get(
-            client,
-            f"https://api.github.com/repos/{parsed.owner}/{parsed.repo}",
-            headers,
-            parsed.owner,
-            parsed.repo,
-        )
-        repo_data = repo_resp.json()
+        try:
+            repo_resp = await _github_get(
+                client,
+                f"https://api.github.com/repos/{parsed.owner}/{parsed.repo}",
+                headers,
+                parsed.owner,
+                parsed.repo,
+            )
+            repo_data = repo_resp.json()
+        except GitHubAPIError as exc:
+            if exc.status_code == 429:
+                # GitHub REST API unauthenticated quota exhausted: confirm public reachability via git ls-remote
+                refs = await _list_remote_refs_git(parsed.canonical_url)
+                if refs is not None:
+                    return parsed
+            raise
 
     await _cache_repo_preflight(redis_client, parsed.owner, parsed.repo, repo_data)
     validate_repo_preflight_metadata(
@@ -229,8 +418,27 @@ async def fetch_branches(
     *,
     max_repo_size_mb: int = 250,
     redis_client: Redis | None = None,
+    cache_ttl_seconds: int = 120,
 ) -> BranchesResponse:
     parsed = parse_github_url(repo_url)
+    response_cache_key = f"branchbox:branches_resp:{parsed.owner.lower()}:{parsed.repo.lower()}"
+    etag_cache_key = f"branchbox:branches_etag:{parsed.owner.lower()}:{parsed.repo.lower()}"
+    cached_resp: BranchesResponse | None = None
+    cached_etag: str | None = None
+
+    if redis_client is not None:
+        try:
+            raw_cached = await redis_client.get(response_cache_key)
+            if raw_cached:
+                cached_resp = BranchesResponse.model_validate_json(raw_cached)
+                fresh_ttl = await redis_client.ttl(response_cache_key)
+                # Return immediately if within active cache window
+                if fresh_ttl is not None and fresh_ttl > 0:
+                    return cached_resp
+            cached_etag = await redis_client.get(etag_cache_key)
+        except Exception:
+            cached_resp = None
+
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "BranchBox/1.0",
@@ -240,6 +448,8 @@ async def fetch_branches(
     if clean_token:
         headers["Authorization"] = f"Bearer {clean_token}"
 
+    await _ensure_github_circuit_closed(redis_client)
+
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
         repo_resp = await _github_get(
             client,
@@ -247,6 +457,7 @@ async def fetch_branches(
             headers,
             parsed.owner,
             parsed.repo,
+            redis_client=redis_client,
         )
         repo_data = repo_resp.json()
 
@@ -266,10 +477,42 @@ async def fetch_branches(
         )
         pages_fetched = 0
         max_pages = 5
+        first_etag: str | None = None
 
         while next_url and pages_fetched < max_pages:
-            resp = await _github_get(client, next_url, headers, parsed.owner, parsed.repo)
-            payload = resp.json()
+            req_headers = dict(headers)
+            if pages_fetched == 0 and cached_etag and cached_resp is not None:
+                req_headers["If-None-Match"] = cached_etag
+            try:
+                raw_resp = await client.get(next_url, headers=req_headers)
+            except httpx.TimeoutException as exc:
+                await _record_github_outcome(redis_client, ok=False, trip_status=504)
+                raise GitHubAPIError(
+                    f"Timed out connecting to GitHub API while inspecting '{parsed.owner}/{parsed.repo}'.",
+                    status_code=504,
+                ) from exc
+            except httpx.RequestError as exc:
+                await _record_github_outcome(redis_client, ok=False, trip_status=502)
+                raise GitHubAPIError(
+                    f"Network/DNS error reaching GitHub API while inspecting '{parsed.owner}/{parsed.repo}' ({exc}).",
+                    status_code=502,
+                ) from exc
+
+            if pages_fetched == 0 and raw_resp.status_code == 304 and cached_resp is not None:
+                await _record_github_outcome(redis_client, ok=True)
+                return cached_resp
+
+            try:
+                _raise_for_github_status(raw_resp, parsed.owner, parsed.repo)
+            except GitHubAPIError as exc:
+                if exc.status_code in {429, 502, 503, 504}:
+                    await _record_github_outcome(redis_client, ok=False, trip_status=exc.status_code)
+                raise
+
+            await _record_github_outcome(redis_client, ok=True)
+            if pages_fetched == 0:
+                first_etag = raw_resp.headers.get("ETag")
+            payload = raw_resp.json()
             for item in payload:
                 commit = item.get("commit") or {}
                 branches.append(
@@ -279,7 +522,7 @@ async def fetch_branches(
                         protected=bool(item.get("protected", False)),
                     )
                 )
-            next_url = _extract_next_link(resp.headers.get("Link"))
+            next_url = _extract_next_link(raw_resp.headers.get("Link"))
             pages_fetched += 1
 
     branches.sort(
@@ -290,10 +533,26 @@ async def fetch_branches(
         )
     )
 
-    return BranchesResponse(
+    result = BranchesResponse(
         owner=parsed.owner,
         repo=parsed.repo,
         repo_url=parsed.canonical_url,
         default_branch=default_branch,
         branches=branches,
     )
+
+    if redis_client is not None:
+        try:
+            await redis_client.set(response_cache_key, result.model_dump_json(), ex=cache_ttl_seconds)
+            if first_etag:
+                await redis_client.set(etag_cache_key, first_etag, ex=max(cache_ttl_seconds * 2, 300))
+            if branches:
+                await redis_client.set(
+                    f"branchbox:branch_names:{parsed.owner.lower()}:{parsed.repo.lower()}",
+                    json.dumps([b.name for b in branches]),
+                    ex=cache_ttl_seconds,
+                )
+        except Exception as exc:
+            logger.debug("Branches list cache write skipped: %s", exc)
+
+    return result

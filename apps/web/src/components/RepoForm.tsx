@@ -2,13 +2,8 @@
 
 import { FormEvent, useState } from "react";
 import { GitBranch, GitCompare, Link2, Play, Plus, X } from "lucide-react";
-import {
-  BranchInfo,
-  BranchesResponse,
-  SandboxSession,
-  getApiHttpBase,
-  readApiJson,
-} from "./types";
+import { apiFetch } from "../lib/auth-client";
+import { BranchInfo, BranchesResponse, SandboxSession, readApiJson } from "./types";
 
 interface RepoFormProps {
   onSessionCreated: (session: SandboxSession) => void;
@@ -57,7 +52,7 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
     setError(null);
     setIsFetchingBranches(true);
     try {
-      const res = await fetch(`${getApiHttpBase()}/api/repos/branches`, {
+      const res = await apiFetch("/api/repos/branches", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ repo_url: candidate }),
@@ -148,7 +143,7 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
       if (beforeLaunch) {
         await beforeLaunch();
       }
-      const res = await fetch(`${getApiHttpBase()}/api/sessions`, {
+      const res = await apiFetch("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

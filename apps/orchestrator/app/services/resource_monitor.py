@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import docker
@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 class ResourceMonitor:
-    """Collects per-branch CPU, memory, PID, and OOM telemetry from Docker without blocking the event loop."""
+    """Collects per-branch telemetry and detects unexpected app/tap exits across all stack modes."""
 
     def __init__(
         self,
@@ -27,6 +27,7 @@ class ResourceMonitor:
         self.orchestrator = orchestrator
         self._task: asyncio.Task[None] | None = None
         self._oom_announced: set[str] = set()
+        self._exit_reported: set[str] = set()
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -61,7 +62,9 @@ class ResourceMonitor:
             return round(min(max(pct, 0.0), online_cpus * 100.0), 2)
         return 0.0
 
-    def _collect_container_sample(self, container_id: str) -> tuple[dict[str, str], ResourceMetrics, bool] | None:
+    def _collect_container_sample(
+        self, container_id: str
+    ) -> tuple[dict[str, str], ResourceMetrics | None, bool, int | None] | None:
         try:
             c = self.docker.containers.get(container_id)
             c.reload()
@@ -69,24 +72,28 @@ class ResourceMonitor:
             return None
 
         labels = {str(k): str(v) for k, v in (c.labels or {}).items()}
+        role = labels.get("branchbox.role", "app")
         profile = labels.get("branchbox.resource_profile", "standard")
         limits = self.settings.get_resource_limits(profile)
-        configured_limit_bytes = parse_mem_limit_bytes(limits.mem_limit)
+        configured_limit_bytes = (
+            parse_mem_limit_bytes(self.settings.tap_mem_limit)
+            if role == "tap"
+            else parse_mem_limit_bytes(limits.mem_limit)
+        )
 
         state = c.attrs.get("State") or {}
         oom_killed = bool(state.get("OOMKilled", False))
         exit_code = int(state.get("ExitCode") or 0)
         status = str(c.status or "")
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = datetime.now(UTC).isoformat()
 
         if status != "running":
-            # Only emit once for containers that exited due to OOM
-            if status in ("exited", "dead") and (oom_killed or exit_code == 137):
-                if container_id in self._oom_announced:
+            if status in ("exited", "dead"):
+                is_oom = oom_killed or exit_code == 137
+                if container_id in self._exit_reported:
                     return None
                 limit_mb = round(configured_limit_bytes / (1024.0 * 1024.0), 1)
-                return (
-                    labels,
+                metrics = (
                     ResourceMetrics(
                         cpu_percent=0.0,
                         memory_used_mb=limit_mb if oom_killed else 0.0,
@@ -94,11 +101,16 @@ class ResourceMonitor:
                         memory_percent=100.0 if oom_killed else 0.0,
                         pids_current=0,
                         pids_limit=limits.pids_limit,
-                        oom_killed=True,
+                        oom_killed=is_oom,
                         updated_at=now_iso,
-                    ),
-                    True,
+                    )
+                    if role == "app"
+                    else None
                 )
+                return labels, metrics, is_oom, exit_code
+            return None
+
+        if role == "tap":
             return None
 
         try:
@@ -125,7 +137,11 @@ class ResourceMonitor:
 
         mem_used_mb = round(mem_used_bytes / (1024.0 * 1024.0), 1)
         mem_limit_mb = round(effective_limit_bytes / (1024.0 * 1024.0), 1)
-        mem_pct = round(min(100.0, (mem_used_bytes / effective_limit_bytes) * 100.0), 1) if effective_limit_bytes > 0 else 0.0
+        mem_pct = (
+            round(min(100.0, (mem_used_bytes / effective_limit_bytes) * 100.0), 1)
+            if effective_limit_bytes > 0
+            else 0.0
+        )
 
         pids_stats = stats.get("pids_stats") or {}
         pids_current = int(pids_stats.get("current") or 0)
@@ -147,24 +163,25 @@ class ResourceMonitor:
             oom_killed=oom_killed,
             updated_at=now_iso,
         )
-        return labels, metrics, False
+        return labels, metrics, False, None
 
     async def collect_once(self) -> int:
         def _list_target_ids() -> list[str]:
             containers = self.docker.containers.list(
                 all=True,
-                filters={"label": ["branchbox.managed=true", "branchbox.role=app"]},
+                filters={"label": ["branchbox.managed=true"]},
             )
             return [str(c.id) for c in containers]
 
         cids = await asyncio.to_thread(_list_target_ids)
         if not cids:
-            # Prune announcement cache for removed containers
             self._oom_announced.clear()
+            self._exit_reported.clear()
             return 0
 
         active_set = set(cids)
         self._oom_announced.intersection_update(active_set)
+        self._exit_reported.intersection_update(active_set)
 
         samples = await asyncio.gather(
             *(asyncio.to_thread(self._collect_container_sample, cid) for cid in cids),
@@ -172,32 +189,61 @@ class ResourceMonitor:
         )
 
         emitted = 0
-        for cid, sample in zip(cids, samples):
+        for cid, sample in zip(cids, samples, strict=True):
             if isinstance(sample, BaseException) or sample is None:
                 continue
-            labels, metrics, crashed_oom = sample
+            labels, metrics, crashed_oom, exit_code = sample
             sid = labels.get("branchbox.session_id")
             iid = labels.get("branchbox.instance_id")
             bname = labels.get("branchbox.branch")
             bslug = labels.get("branchbox.slug")
+            role = labels.get("branchbox.role", "app")
             if not (sid and iid and bname and bslug):
                 continue
 
-            announce_oom = False
-            if metrics.oom_killed and cid not in self._oom_announced:
-                self._oom_announced.add(cid)
-                announce_oom = True
+            if exit_code is not None:
+                self._exit_reported.add(cid)
+                announce_oom = False
+                if crashed_oom and cid not in self._oom_announced:
+                    self._oom_announced.add(cid)
+                    announce_oom = True
+                if metrics is not None:
+                    await self.orchestrator.record_resource_metrics(
+                        sid,
+                        iid,
+                        bname,
+                        bslug,
+                        metrics,
+                        announce_oom=announce_oom,
+                        crashed_oom=crashed_oom,
+                    )
+                if role == "tap" or not crashed_oom:
+                    await self.orchestrator.record_container_exit(
+                        sid,
+                        iid,
+                        bname,
+                        bslug,
+                        role=role,
+                        exit_code=exit_code,
+                    )
+                emitted += 1
+                continue
 
-            await self.orchestrator.record_resource_metrics(
-                sid,
-                iid,
-                bname,
-                bslug,
-                metrics,
-                announce_oom=announce_oom,
-                crashed_oom=crashed_oom,
-            )
-            emitted += 1
+            if metrics is not None:
+                announce_oom = False
+                if metrics.oom_killed and cid not in self._oom_announced:
+                    self._oom_announced.add(cid)
+                    announce_oom = True
+                await self.orchestrator.record_resource_metrics(
+                    sid,
+                    iid,
+                    bname,
+                    bslug,
+                    metrics,
+                    announce_oom=announce_oom,
+                    crashed_oom=False,
+                )
+                emitted += 1
         return emitted
 
     async def _loop(self) -> None:

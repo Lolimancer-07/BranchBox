@@ -8,20 +8,41 @@ import {
   ExternalLink,
   FolderGit2,
   GitBranch,
+  LogOut,
   RefreshCw,
   Square,
   Terminal,
 } from "lucide-react";
+import { AuthGate } from "../components/AuthGate";
 import { DemoShowcaseCards } from "../components/DemoShowcaseCards";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { RepoForm } from "../components/RepoForm";
 import {
   HealthData,
   SandboxSession,
   getApiHttpBase,
+  readApiJson,
   statusBadgeStyle,
 } from "../components/types";
+import { apiFetch } from "../lib/auth-client";
 
 export default function HomePage() {
+  return (
+    <ErrorBoundary>
+      <AuthGate>
+        {({ user, onLogout }) => <HomeDashboard userId={user.user_id} onLogout={onLogout} />}
+      </AuthGate>
+    </ErrorBoundary>
+  );
+}
+
+function HomeDashboard({
+  userId,
+  onLogout,
+}: {
+  userId: string;
+  onLogout: () => Promise<void>;
+}) {
   const router = useRouter();
   const [health, setHealth] = useState<HealthData | null>(null);
   const [healthOffline, setHealthOffline] = useState(false);
@@ -30,6 +51,7 @@ export default function HomePage() {
 
   const [sessions, setSessions] = useState<SandboxSession[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessionActionError, setSessionActionError] = useState<string | null>(null);
   const [stoppingIds, setStoppingIds] = useState<Record<string, boolean>>({});
   const [stoppingAll, setStoppingAll] = useState(false);
 
@@ -38,14 +60,13 @@ export default function HomePage() {
   const fetchSessions = useCallback(async (manual = false) => {
     if (manual) setSessionsLoading(true);
     try {
-      const res = await fetch(`${getApiHttpBase()}/api/sessions`, {
-        cache: "no-store",
-      });
+      const res = await apiFetch("/api/sessions");
       if (!res.ok) return;
       const data = (await res.json()) as SandboxSession[];
       setSessions(Array.isArray(data) ? data : []);
+      setSessionActionError(null);
     } catch {
-      // Ignore transient session list errors
+      // Transient list error retried on next interval
     } finally {
       if (manual) setSessionsLoading(false);
     }
@@ -63,9 +84,7 @@ export default function HomePage() {
       if (!res.ok) {
         const errBody = await res.json().catch(() => null);
         const detail =
-          errBody && typeof errBody.detail === "string"
-            ? errBody.detail
-            : `HTTP ${res.status}`;
+          errBody && typeof errBody.detail === "string" ? errBody.detail : `HTTP ${res.status}`;
         throw new Error(detail);
       }
       const data = (await res.json()) as HealthData;
@@ -91,7 +110,6 @@ export default function HomePage() {
 
   useEffect(() => {
     let active = true;
-
     const loop = async () => {
       const ok = await pollHealth(false);
       if (!active) return;
@@ -102,7 +120,6 @@ export default function HomePage() {
         void loop();
       }, ok ? 10000 : 3000);
     };
-
     void loop();
     return () => {
       active = false;
@@ -116,11 +133,13 @@ export default function HomePage() {
 
   const handleStopSession = async (sessionId: string) => {
     setStoppingIds((prev) => ({ ...prev, [sessionId]: true }));
+    setSessionActionError(null);
     try {
-      await fetch(`${getApiHttpBase()}/api/sessions/${sessionId}`, {
-        method: "DELETE",
-      });
+      const res = await apiFetch(`/api/sessions/${sessionId}`, { method: "DELETE" });
+      await readApiJson(res, `Failed to stop session ${sessionId}.`);
       await fetchSessions(false);
+    } catch (err) {
+      setSessionActionError(err instanceof Error ? err.message : "Failed to stop session.");
     } finally {
       setStoppingIds((prev) => ({ ...prev, [sessionId]: false }));
     }
@@ -134,15 +153,14 @@ export default function HomePage() {
   const handleStopAllActive = async () => {
     if (activeSessions.length === 0) return;
     setStoppingAll(true);
+    setSessionActionError(null);
     try {
       await Promise.allSettled(
-        activeSessions.map((s) =>
-          fetch(`${getApiHttpBase()}/api/sessions/${s.session_id}`, {
-            method: "DELETE",
-          })
-        )
+        activeSessions.map((s) => apiFetch(`/api/sessions/${s.session_id}`, { method: "DELETE" }))
       );
       await fetchSessions(false);
+    } catch (err) {
+      setSessionActionError(err instanceof Error ? err.message : "Failed to stop all sessions.");
     } finally {
       setStoppingAll(false);
     }
@@ -152,32 +170,16 @@ export default function HomePage() {
 
   return (
     <div className="flex min-h-screen flex-col bg-[#FFFFFF] text-[#18181B]">
-      {/* Top Bar */}
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-[#E4E4E7] bg-[#FFFFFF] px-4 sm:px-6">
         <div className="flex items-center gap-2.5">
           <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <line
-              x1="6"
-              y1="5.5"
-              x2="6"
-              y2="14.5"
-              stroke="#18181B"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-            />
-            <path
-              d="M6 12C6 9.5 14 10 14 7.5"
-              stroke="#0891B2"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-            />
+            <line x1="6" y1="5.5" x2="6" y2="14.5" stroke="#18181B" strokeWidth="1.6" strokeLinecap="round" />
+            <path d="M6 12C6 9.5 14 10 14 7.5" stroke="#0891B2" strokeWidth="1.6" strokeLinecap="round" />
             <circle cx="6" cy="4.5" r="2.2" fill="#FFFFFF" stroke="#18181B" strokeWidth="1.6" />
             <circle cx="6" cy="15.5" r="2.2" fill="#FFFFFF" stroke="#18181B" strokeWidth="1.6" />
             <circle cx="14" cy="6.5" r="2.4" fill="#0891B2" />
           </svg>
-          <span className="text-sm font-semibold tracking-tight text-[#18181B]">
-            branchbox
-          </span>
+          <span className="text-sm font-semibold tracking-tight text-[#18181B]">branchbox</span>
         </div>
 
         <div className="flex items-center gap-2.5">
@@ -207,11 +209,7 @@ export default function HomePage() {
           >
             <span
               className={`h-2 w-2 rounded-full ${
-                healthOffline
-                  ? "bg-[#DC2626]"
-                  : systemHealthy
-                  ? "bg-[#0891B2]"
-                  : "bg-[#52525B]"
+                healthOffline ? "bg-[#DC2626]" : systemHealthy ? "bg-[#0891B2]" : "bg-[#52525B]"
               }`}
             />
             <span>
@@ -227,10 +225,22 @@ export default function HomePage() {
               <RefreshCw className={`h-3 w-3 text-[#52525B] ${isChecking ? "animate-spin" : ""}`} />
             )}
           </button>
+
+          <span className="hidden rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-0.5 font-mono text-[10.5px] text-[#52525B] sm:inline">
+            {userId}
+          </span>
+          <button
+            type="button"
+            onClick={() => void onLogout()}
+            title="Sign out"
+            className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#52525B] hover:border-[#DC2626]/40 hover:text-[#B91C1C]"
+          >
+            <LogOut className="h-3 w-3" />
+            <span className="hidden sm:inline">Sign out</span>
+          </button>
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="flex flex-1 flex-col items-center justify-center gap-5 bg-[#F4F4F5] p-6">
         <div className="w-full max-w-3xl rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-6 sm:p-8">
           {healthOffline && (
@@ -276,8 +286,7 @@ export default function HomePage() {
             <div className="rounded border border-[#E4E4E7] bg-[#F4F4F5] p-3">
               <div className="font-mono font-medium text-[#18181B]">1. Isolated Sandboxes</div>
               <div className="mt-1">
-                Every branch runs in an ephemeral container with its own{" "}
-                <code className="font-mono">branchbox-iso-*</code> bridge and resource caps.
+                Every branch runs in an ephemeral gVisor container with internal networking and resource caps.
               </div>
             </div>
             <div className="rounded border border-[#E4E4E7] bg-[#F4F4F5] p-3">
@@ -295,17 +304,15 @@ export default function HomePage() {
           </div>
         </div>
 
-        {/* One-click Demo Presets */}
         <DemoShowcaseCards onSessionCreated={handleSessionCreated} />
 
-        {/* Active & Recent Sandboxes Panel */}
         {sessions.length > 0 && (
           <div className="w-full max-w-3xl rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-5">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <FolderGit2 className="h-4 w-4 text-[#0891B2]" />
                 <h2 className="text-xs font-semibold uppercase tracking-wide text-[#18181B]">
-                  Active &amp; Recent Sandboxes ({sessions.length})
+                  Your Active &amp; Recent Sandboxes ({sessions.length})
                 </h2>
               </div>
 
@@ -335,6 +342,12 @@ export default function HomePage() {
                 )}
               </div>
             </div>
+
+            {sessionActionError && (
+              <div className="mb-2 rounded border border-[#DC2626]/30 bg-[#FEF2F2] px-3 py-1.5 text-[11px] text-[#B91C1C]">
+                {sessionActionError}
+              </div>
+            )}
 
             <div className="space-y-2">
               {sessions.slice(0, 8).map((sess) => {

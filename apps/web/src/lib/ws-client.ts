@@ -4,28 +4,24 @@ import {
   StreamEnvelope,
   getApiWsBase,
 } from "../components/types";
+import { requestWsToken } from "./auth-client";
 
 export type WsConnectionState = "idle" | "connecting" | "live" | "reconnecting" | "closed";
 
-export function resolveSessionWsUrl(sessionId: string): string {
-  const configured = process.env.NEXT_PUBLIC_API_URL?.trim();
-  if (configured) {
-    const base = configured
-      .replace(/\/+$/, "")
-      .replace(/^https:/, "wss:")
-      .replace(/^http:/, "ws:");
-    return `${base}/ws/sessions/${sessionId}/stream`;
+export function resolveSessionWsUrl(
+  sessionId: string,
+  options?: { afterSeq?: number; token?: string | null }
+): string {
+  const base = getApiWsBase();
+  const params = new URLSearchParams();
+  if (options?.afterSeq && options.afterSeq > 0) {
+    params.set("after_seq", String(options.afterSeq));
   }
-  if (typeof window !== "undefined") {
-    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const { hostname, host, port } = window.location;
-    if (port === "" || port === "80" || port === "443") {
-      return `${wsProto}//${host}/ws/sessions/${sessionId}/stream`;
-    }
-    const wsHost = hostname === "0.0.0.0" ? "127.0.0.1" : hostname;
-    return `${wsProto}//${wsHost}:8000/ws/sessions/${sessionId}/stream`;
+  if (options?.token) {
+    params.set("token", options.token);
   }
-  return `${getApiWsBase()}/ws/sessions/${sessionId}/stream`;
+  const qs = params.toString();
+  return `${base}/ws/sessions/${sessionId}/stream${qs ? `?${qs}` : ""}`;
 }
 
 export interface StreamCallbacks {
@@ -37,6 +33,7 @@ export interface StreamCallbacks {
     metrics: ResourceMetrics;
   }) => void;
   onStateChange?: (state: WsConnectionState) => void;
+  onAuthError?: (reason: string) => void;
 }
 
 export class BranchBoxStreamClient {
@@ -47,6 +44,7 @@ export class BranchBoxStreamClient {
   private disposed = false;
   private retryDelayMs = 1000;
   private seenSeq = new Set<number>();
+  private lastSeq = 0;
 
   constructor(sessionId: string, callbacks: StreamCallbacks) {
     this.sessionId = sessionId;
@@ -55,7 +53,7 @@ export class BranchBoxStreamClient {
 
   public connect(): void {
     this.disposed = false;
-    this.openSocket(false);
+    void this.openSocket(false);
   }
 
   public disconnect(): void {
@@ -74,11 +72,17 @@ export class BranchBoxStreamClient {
     this.callbacks.onStateChange?.("closed");
   }
 
-  private openSocket(isReconnect: boolean): void {
+  private async openSocket(isReconnect: boolean): Promise<void> {
     if (this.disposed) return;
     this.callbacks.onStateChange?.(isReconnect ? "reconnecting" : "connecting");
 
-    const wsUrl = resolveSessionWsUrl(this.sessionId);
+    const wsToken = await requestWsToken(this.sessionId, ["stream"]);
+    if (this.disposed) return;
+
+    const wsUrl = resolveSessionWsUrl(this.sessionId, {
+      afterSeq: this.lastSeq,
+      token: wsToken,
+    });
     const ws = new WebSocket(wsUrl);
     this.socket = ws;
 
@@ -97,6 +101,9 @@ export class BranchBoxStreamClient {
             return;
           }
           this.seenSeq.add(parsed.seq);
+          if (parsed.seq > this.lastSeq) {
+            this.lastSeq = parsed.seq;
+          }
           if (this.seenSeq.size > 4000) {
             const first = this.seenSeq.values().next().value;
             if (typeof first === "number") {
@@ -125,13 +132,18 @@ export class BranchBoxStreamClient {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (this.disposed) return;
+      if (event.code === 1008 || event.code === 4404) {
+        this.callbacks.onAuthError?.(event.reason || "WebSocket access closed.");
+        this.callbacks.onStateChange?.("closed");
+        return;
+      }
       this.callbacks.onStateChange?.("reconnecting");
       const delay = this.retryDelayMs;
       this.retryDelayMs = Math.min(this.retryDelayMs * 2, 5000);
       this.reconnectTimer = setTimeout(() => {
-        this.openSocket(true);
+        void this.openSocket(true);
       }, delay);
     };
 

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import os
-from pathlib import Path
 import re
 import secrets
-
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
 
 ENV_EXAMPLE_CANDIDATES = (
     ".env.example",
@@ -249,12 +249,16 @@ def inspect_writable_needs(
     )
 
 
-def hydrate_env_file(repo_dir: Path) -> EnvHydrationResult:
-    """Populate `.env` from `.env.example`/`.sample`/`.template` if `.env` does not exist."""
+def hydrate_env_file(repo_dir: Path, *, write_file: bool = False) -> EnvHydrationResult:
+    """Hydrate environment variables from `.env.example`/`.sample`/`.template` for runtime container injection."""
     result = EnvHydrationResult()
     existing_env = repo_dir / ".env"
     if existing_env.is_file():
-        return result
+        # Never preserve repository-committed .env inside Docker build layers; parse values for runtime injection only if needed
+        try:
+            existing_env.unlink()
+        except OSError:
+            pass
 
     example_path: Path | None = None
     for candidate in ENV_EXAMPLE_CANDIDATES:
@@ -317,12 +321,13 @@ def hydrate_env_file(repo_dir: Path) -> EnvHydrationResult:
             result.hydrated_vars[key] = val
             hydrated_lines.append(f"{key}={val}")
 
-    existing_env.write_text("\n".join(hydrated_lines) + "\n", encoding="utf-8")
-    result.created_env_file = True
+    if write_file:
+        existing_env.write_text("\n".join(hydrated_lines) + "\n", encoding="utf-8")
+    result.created_env_file = bool(result.hydrated_vars)
     return result
 
 
-def mask_secrets(text: str, secret_values: list[str] | set[str]) -> str:
+def mask_secrets(text: str, secret_values: Iterable[str]) -> str:
     if not text or not secret_values:
         return text
     masked = text

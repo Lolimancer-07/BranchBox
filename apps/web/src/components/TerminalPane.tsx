@@ -2,16 +2,14 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle,
+  Check,
   Copy,
   Maximize2,
   Minimize2,
-  Play,
   RotateCw,
-  Terminal as TerminalIcon,
   Trash2,
-  Check,
 } from "lucide-react";
+import { requestWsToken } from "../lib/auth-client";
 import { getApiWsBase } from "./types";
 
 export interface TerminalPaneProps {
@@ -19,6 +17,7 @@ export interface TerminalPaneProps {
   instanceId?: string;
   branchName?: string;
   containerId?: string | null;
+  terminalAvailable?: boolean;
   status?: string;
   isMaximized?: boolean;
   onToggleMaximize?: () => void;
@@ -32,6 +31,7 @@ export function TerminalPane({
   instanceId,
   branchName,
   containerId,
+  terminalAvailable,
   status = "running",
   isMaximized,
   onToggleMaximize,
@@ -112,11 +112,22 @@ export function TerminalPane({
       termRef.current = term;
       fitAddonRef.current = fitAddon;
 
+      const isTermReady = terminalAvailable ?? (Boolean(containerId) || status === "running");
+      if (!isTermReady) {
+        setConnStatus("disconnected");
+        term.writeln("\r\n\x1b[33m[terminal] Sandbox container is not running.\x1b[0m");
+        return;
+      }
+
+      const wsToken = await requestWsToken(sessionId, ["terminal"]);
+      if (isDisposed) return;
+
       // Construct WebSocket URL
       const wsBase = getApiWsBase();
       const params = new URLSearchParams();
       if (instanceId) params.set("instance_id", instanceId);
       if (branchName) params.set("branch", branchName);
+      if (wsToken) params.set("token", wsToken);
       params.set("cols", String(term.cols || 80));
       params.set("rows", String(term.rows || 24));
 
@@ -209,7 +220,7 @@ export function TerminalPane({
         termRef.current = null;
       }
     };
-  }, [sessionId, instanceId, branchName, reconnectKey]);
+  }, [sessionId, instanceId, branchName, containerId, terminalAvailable, status, reconnectKey]);
 
   const handleClear = () => {
     if (termRef.current) {

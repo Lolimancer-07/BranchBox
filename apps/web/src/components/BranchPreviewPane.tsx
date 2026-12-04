@@ -97,19 +97,18 @@ export function BranchPreviewPane({
 
   useEffect(() => {
     if (!isBuilding) {
-      setBuildElapsedSec(0);
       return;
     }
     const startMs = Date.now();
-    setBuildElapsedSec(0);
     const id = setInterval(() => {
       setBuildElapsedSec(Math.floor((Date.now() - startMs) / 1000));
     }, 1000);
     return () => clearInterval(id);
   }, [isBuilding, instance.instance_id]);
 
-  const elapsedLabel = `${String(Math.floor(buildElapsedSec / 60)).padStart(2, "0")}:${String(
-    buildElapsedSec % 60
+  const displayedElapsedSec = isBuilding ? buildElapsedSec : 0;
+  const elapsedLabel = `${String(Math.floor(displayedElapsedSec / 60)).padStart(2, "0")}:${String(
+    displayedElapsedSec % 60
   ).padStart(2, "0")}`;
 
   const handleRestartClick = async () => {
@@ -239,7 +238,7 @@ export function BranchPreviewPane({
           <button
             type="button"
             onClick={() => void handleRestartClick()}
-            disabled={!instance.container_id || isRestarting || isBuilding}
+            disabled={(instance.status !== "running" && instance.status !== "failed") || isRestarting || isBuilding}
             title="Restart branch container or supervisor processes"
             className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#18181B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:cursor-not-allowed disabled:bg-[#F4F4F5] disabled:text-[#52525B]/50"
           >
@@ -250,7 +249,7 @@ export function BranchPreviewPane({
           <button
             type="button"
             onClick={() => onOpenTerminal?.(instance.instance_id, instance.branch_name)}
-            disabled={!instance.container_id || !isRunning}
+            disabled={!(instance.terminal_available ?? Boolean(instance.container_id)) || !isRunning}
             title="Open interactive Linux terminal for this branch"
             className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#18181B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:cursor-not-allowed disabled:bg-[#F4F4F5] disabled:text-[#52525B]/50"
           >
@@ -395,6 +394,8 @@ export function BranchPreviewPane({
                 key={`${instance.instance_id}-${reloadNonce}`}
                 src={instance.preview_url}
                 title={`Preview for ${instance.branch_name}`}
+                sandbox="allow-scripts allow-same-origin allow-forms"
+                referrerPolicy="no-referrer"
                 className={`h-full min-w-0 flex-1 border-0 bg-[#FFFFFF] ${
                   isDraggingDivider || resizingEdge !== null ? "pointer-events-none" : ""
                 }`}

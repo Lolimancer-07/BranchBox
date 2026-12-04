@@ -1,6 +1,7 @@
+import json
 from typing import Any, Literal
-from pydantic import BaseModel, Field, model_validator
 
+from pydantic import BaseModel, Field, model_validator
 
 BranchStatus = Literal[
     "queued",
@@ -97,8 +98,12 @@ class DetectedStack(BaseModel):
     node_has_build_script: bool = False
     node_root_has_build_script: bool = False
     python_tool: Literal["pip", "uv", "poetry"] = "pip"
+    python_version_hint: str = "3.12"
     python_requirements_files: list[str] = Field(default_factory=list)
     python_editable_packages: list[str] = Field(default_factory=list)
+    inferred_python_packages: list[str] = Field(default_factory=list)
+    has_compose_file: bool = False
+    compose_services_count: int = 0
     static_root: str = "."
     dockerfile_path: str | None = None
     dockerfile_exposed_ports: list[int] = Field(default_factory=list)
@@ -208,6 +213,7 @@ class BranchInstance(BaseModel):
     status: BranchStatus = "queued"
     container_id: str | None = None
     tap_container_id: str | None = None
+    terminal_available: bool = False
     tap_port_map: dict[str, int] = Field(default_factory=dict)
     detected_upstream_port: int | None = None
     network_name: str
@@ -221,10 +227,12 @@ class BranchInstance(BaseModel):
     security_posture: SecurityPosture | None = None
     resource_metrics: ResourceMetrics | None = None
     error: str | None = None
+    error_code: str | None = None
 
 
 class SandboxSession(BaseModel):
     session_id: str
+    owner_id: str = "system"
     repo_url: str
     owner: str
     repo_name: str
@@ -362,6 +370,19 @@ class ReplayRequest(BaseModel):
     body: Any = None
     target: Literal["primary", "api"] = "primary"
 
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> "ReplayRequest":
+        if len(self.headers) > 32:
+            raise ValueError("At most 32 replay headers may be supplied.")
+        for k, v in self.headers.items():
+            if len(str(k)) > 128 or len(str(v)) > 4096:
+                raise ValueError("Replay header name/value exceeds maximum allowed length.")
+        if self.body is not None:
+            encoded = self.body.encode("utf-8") if isinstance(self.body, str) else json.dumps(self.body).encode("utf-8")
+            if len(encoded) > 65536:
+                raise ValueError("Replay body exceeds maximum 65536 byte limit.")
+        return self
+
 
 class IgnoreKeysRequest(BaseModel):
     keys: list[str] = Field(default_factory=list)
@@ -444,6 +465,10 @@ class DemoPreset(BaseModel):
 class SnapshotRecord(BaseModel):
     snapshot_id: str
     session_id: str
+    owner_id: str = "system"
+    is_public: bool = False
+    share_token: str | None = None
+    expires_at: str | None = None
     repo_url: str
     owner: str
     repo_name: str
@@ -458,10 +483,87 @@ class SnapshotRecord(BaseModel):
     created_at: str
 
 
+class CreateSnapshotRequest(BaseModel):
+    is_public: bool = False
+    acknowledge_redaction: bool = True
+
+
 class CreateSnapshotResponse(BaseModel):
     snapshot_id: str
     share_url: str
+    is_public: bool = False
+    expires_at: str | None = None
     created_at: str
+
+
+class SnapshotSummary(BaseModel):
+    snapshot_id: str
+    session_id: str
+    repo_url: str
+    owner: str
+    repo_name: str
+    base_branch: str
+    compare_branch: str | None = None
+    is_public: bool = False
+    expires_at: str | None = None
+    created_at: str
+
+
+class PaginatedSnapshotsResponse(BaseModel):
+    items: list[SnapshotSummary] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 20
+    offset: int = 0
+
+
+class DeleteSnapshotResponse(BaseModel):
+    snapshot_id: str
+    deleted: bool = True
+
+
+class PaginatedLogsResponse(BaseModel):
+    session_id: str
+    events: list[dict[str, Any]] = Field(default_factory=list)
+    total_returned: int = 0
+    has_more: bool = False
+    next_after_seq: int = 0
+
+
+class AuthLoginRequest(BaseModel):
+    access_key: str = Field(default="", max_length=512)
+    username: str = Field(default="", max_length=64)
+    mode: Literal["passcode", "local_dev"] = "passcode"
+
+
+class AuthConfigResponse(BaseModel):
+    auth_required: bool = True
+    allow_insecure_local: bool = False
+    passcode_enabled: bool = True
+    preview_domain: str = "localtest.me"
+
+
+class AuthUserResponse(BaseModel):
+    authenticated: bool
+    user_id: str
+    role: Literal["user", "admin"]
+    scopes: list[str] = Field(default_factory=list)
+    csrf_token: str = ""
+    token: str | None = None
+
+
+def _default_ws_scopes() -> list[Literal["stream", "terminal"]]:
+    return ["stream"]
+
+
+class WsTokenRequest(BaseModel):
+    scopes: list[Literal["stream", "terminal"]] = Field(default_factory=_default_ws_scopes)
+
+
+class WsTokenResponse(BaseModel):
+    session_id: str
+    token: str
+    scopes: list[str]
+    expires_at: int
 
 
 class RelaunchSnapshotResponse(BaseModel):
@@ -479,3 +581,38 @@ class RateLimitStatus(BaseModel):
     active_sessions: int
     max_active_sessions: int
     bypassed: bool = False
+
+
+def sanitize_instance_for_client(inst: BranchInstance, *, include_internals: bool = False) -> BranchInstance:
+    term_ready = inst.terminal_available or (inst.status == "running" and bool(inst.container_id))
+    if include_internals:
+        return inst.model_copy(update={"terminal_available": term_ready})
+    return inst.model_copy(
+        update={
+            "container_id": None,
+            "tap_container_id": None,
+            "network_name": "isolated",
+            "terminal_available": term_ready,
+        }
+    )
+
+
+def sanitize_session_for_client(session: SandboxSession, *, include_internals: bool = False) -> SandboxSession:
+    sanitized_instances = [
+        sanitize_instance_for_client(inst, include_internals=include_internals)
+        for inst in session.instances
+    ]
+    if include_internals:
+        return session.model_copy(update={"instances": sanitized_instances})
+    return session.model_copy(
+        update={
+            "owner_id": "redacted",
+            "instances": sanitized_instances,
+        }
+    )
+
+
+def sanitize_snapshot_for_client(record: SnapshotRecord, *, include_owner: bool = False) -> SnapshotRecord:
+    if include_owner:
+        return record
+    return record.model_copy(update={"owner_id": "redacted", "share_token": None})

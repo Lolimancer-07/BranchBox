@@ -1,18 +1,23 @@
 import asyncio
-from datetime import datetime, timezone
-from pathlib import Path
+import logging
 import shutil
 import time
-from typing import TYPE_CHECKING, Any
+from collections.abc import Awaitable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 import docker
 from docker.errors import APIError
 
 from app.config import Settings
 from app.services.sandbox_manager import SandboxManager
+from app.services.security_policy import parse_mem_limit_bytes
 
 if TYPE_CHECKING:
     from app.services.session_orchestrator import SessionOrchestrator
+
+logger = logging.getLogger(__name__)
 
 
 class SandboxReaper:
@@ -90,8 +95,8 @@ class SandboxReaper:
             for container in self.docker.containers.list(all=True):
                 try:
                     in_use_image_ids.add(str(container.image.id))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Could not resolve image ID for container: %s", exc)
 
             removed = 0
             for image in self.docker.images.list():
@@ -126,30 +131,19 @@ class SandboxReaper:
         return await asyncio.to_thread(_prune)
 
     async def _run_builder_prune(self) -> str:
-        proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "builder",
-            "prune",
-            "-f",
-            "--keep-storage",
-            self.settings.disk_builder_keep_storage,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return "builder prune timed out"
-        out = (stdout_b or b"").decode("utf-8", errors="replace").strip()
-        err = (stderr_b or b"").decode("utf-8", errors="replace").strip()
-        if proc.returncode != 0:
-            return f"builder prune rc={proc.returncode}: {err[:120]}"
-        for line in reversed(out.splitlines()):
-            if "reclaimed" in line.lower():
-                return line.strip()
-        return "builder prune ok"
+        def _prune() -> str:
+            try:
+                keep_bytes = parse_mem_limit_bytes(self.settings.disk_builder_keep_storage)
+            except Exception:
+                keep_bytes = 15 * 1024 * 1024 * 1024
+            try:
+                res = self.docker.api.prune_builds(keep_storage=keep_bytes)
+                reclaimed = int((res or {}).get("SpaceReclaimed") or 0)
+                return f"builder prune reclaimed {reclaimed / (1024 * 1024):.1f}MB"
+            except Exception as exc:
+                return f"builder prune skipped: {str(exc)[:100]}"
+
+        return await asyncio.to_thread(_prune)
 
     async def _sweep_stale_dirs(self, min_age_seconds: int) -> int:
         base_dir = self.settings.sandbox_base_dir
@@ -200,7 +194,7 @@ class SandboxReaper:
         builder_note = await self._run_builder_prune()
 
         after_metrics = self.get_disk_metrics()
-        self.last_gc_at = datetime.now(timezone.utc).isoformat()
+        self.last_gc_at = datetime.now(UTC).isoformat()
         self.last_gc_summary = (
             f"disk {used_pct:.1f}%->{after_metrics['disk_used_percent']:.1f}% | "
             f"evicted={evicted_sessions}, images={pruned_imgs}, dirs={removed_dirs}, {builder_note}"
@@ -250,8 +244,8 @@ class SandboxReaper:
             if latest_act_epoch > session_act_epoch + 5.0 or effective_idle_deadline > session_exp_epoch + 5.0:
                 await self.orchestrator.sync_session_activity(
                     sid,
-                    last_activity_iso=datetime.fromtimestamp(latest_act_epoch, tz=timezone.utc).isoformat(),
-                    expires_iso=datetime.fromtimestamp(effective_idle_deadline, tz=timezone.utc).isoformat(),
+                    last_activity_iso=datetime.fromtimestamp(latest_act_epoch, tz=UTC).isoformat(),
+                    expires_iso=datetime.fromtimestamp(effective_idle_deadline, tz=UTC).isoformat(),
                 )
 
             if now_epoch >= max_exp_epoch:
@@ -273,6 +267,15 @@ class SandboxReaper:
                 )
                 reaped += 1
                 active_session_ids.discard(sid)
+
+        # 1b. Reconcile O(1) active-instance capacity set so crashes never cause counter drift
+        if active_instance_ids:
+            tmp_key = "branchbox:active_instances:reconcile"
+            await redis_client.delete(tmp_key)
+            await cast(Awaitable[int], redis_client.sadd(tmp_key, *active_instance_ids))
+            await redis_client.rename(tmp_key, "branchbox:active_instances")
+        else:
+            await redis_client.delete("branchbox:active_instances")
 
         # 2. Sweep orphaned managed containers (no active session or exceeded idle TTL)
         def _find_orphan_containers() -> tuple[set[str], list[tuple[str, str | None]]]:

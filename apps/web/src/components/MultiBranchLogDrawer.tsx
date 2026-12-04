@@ -318,6 +318,7 @@ export function MultiBranchLogDrawer({
                   instanceId={currentInstance?.instance_id}
                   branchName={selectedTerminalBranch || branches[0]}
                   containerId={currentInstance?.container_id}
+                  terminalAvailable={currentInstance?.terminal_available}
                   status={currentInstance?.status}
                   isMaximized={isMaximized}
                   onToggleMaximize={() => setIsMaximized((v) => !v)}

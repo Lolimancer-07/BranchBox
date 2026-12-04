@@ -2,7 +2,8 @@
 
 import { FormEvent, useState } from "react";
 import { Braces, Send } from "lucide-react";
-import { ReplayRequestPayload, RuntimeDeltaEvent, getApiHttpBase, readApiJson } from "./types";
+import { apiFetch } from "../lib/auth-client";
+import { ReplayRequestPayload, RuntimeDeltaEvent, readApiJson } from "./types";
 
 interface ApiReplayBarProps {
   sessionId: string;
@@ -51,7 +52,7 @@ export function ApiReplayBar({
         body: parsedBody,
         target,
       };
-      const res = await fetch(`${getApiHttpBase()}/api/sessions/${sessionId}/replay`, {
+      const res = await apiFetch(`/api/sessions/${sessionId}/replay`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),

@@ -1,12 +1,13 @@
 import asyncio
-from datetime import datetime, timezone
 import json
+import logging
 import os
-from pathlib import PurePosixPath
 import re
 import secrets
 import signal
 import time
+from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from typing import Any
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
@@ -62,11 +63,37 @@ STATIC_EXTENSIONS = {
 
 STATIC_PREFIXES = ("/_next/static/", "/static/", "/assets/")
 FRAME_ANCESTORS_RE = re.compile(r"(?:^|;)\s*frame-ancestors[^;]*", re.IGNORECASE)
-ALLOWED_FRAME_ANCESTORS = (
+DEFAULT_FRAME_ANCESTORS = (
     "frame-ancestors 'self' http://localhost:3000 http://localhost:3001 http://localhost:3002 "
     "http://127.0.0.1:3000 http://127.0.0.1:3001 http://127.0.0.1:3002 "
-    "http://localhost:* http://127.0.0.1:* http://*.localtest.me"
+    "http://branchbox.localtest.me"
 )
+ALLOWED_FRAME_ANCESTORS = (
+    os.environ.get("BRANCHBOX_FRAME_ANCESTORS", "").strip() or DEFAULT_FRAME_ANCESTORS
+)
+SENSITIVE_KEY_RE = re.compile(
+    r"(?:password|passwd|secret|token|api[-_]?key|private[-_]?key|authorization|cookie|set-cookie|jwt|session[-_]?id|bearer|credential)",
+    re.IGNORECASE,
+)
+BEARER_TEXT_RE = re.compile(r"(Bearer\s+|Basic\s+)[A-Za-z0-9._\-+=]+", re.IGNORECASE)
+QUERY_TOKEN_RE = re.compile(
+    r"([?&](?:token|api[-_]?key|key|secret|client_secret|access_token|auth|password|passwd|code)=)[^&#\s]+",
+    re.IGNORECASE,
+)
+
+
+def _redact_capture(value: Any, *, key_hint: str = "") -> Any:
+    if key_hint and SENSITIVE_KEY_RE.search(key_hint):
+        return "***REDACTED***"
+    if isinstance(value, dict):
+        return {k: _redact_capture(v, key_hint=str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_capture(item) for item in value]
+    if isinstance(value, str):
+        masked = BEARER_TEXT_RE.sub(r"\1***REDACTED***", value)
+        masked = QUERY_TOKEN_RE.sub(r"\1***REDACTED***", masked)
+        return masked
+    return value
 
 
 def _env_int(name: str, default: int) -> int:
@@ -92,6 +119,7 @@ STREAM_MAXLEN = _env_int("STREAM_MAXLEN", 500)
 WS_THROTTLE_SECONDS = float(os.environ.get("WS_THROTTLE_SECONDS", "0.1"))
 ACTIVITY_HEARTBEAT_SECONDS = float(os.environ.get("ACTIVITY_HEARTBEAT_SECONDS", "30"))
 AUTO_PROBE_PORTS = (3000, 8000, 5000, 5173, 8080, 4173, 8501, 7860, 80)
+logger = logging.getLogger("branchbox.tap_proxy")
 
 
 def parse_port_mappings() -> list[tuple[int, int]]:
@@ -300,8 +328,8 @@ class TapState:
                     if 1 <= port_val <= 65535:
                         self.primary_upstream_port = port_val
                         return self.primary_upstream_port
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not read upstream port from Redis: %s", exc)
 
         if probe_fallback:
             candidates = [self.primary_upstream_port] + [
@@ -314,16 +342,17 @@ class TapState:
                     writer.close()
                     try:
                         await writer.wait_closed()
-                    except Exception:
-                        pass
+                    except Exception as close_exc:
+                        logger.debug("Probe socket close error on port %s: %s", port, close_exc)
                     self.primary_upstream_port = port
                     if self.upstream_port_key:
                         try:
                             await self.redis.set(self.upstream_port_key, str(port), ex=7200)
-                        except Exception:
-                            pass
+                        except Exception as redis_exc:
+                            logger.debug("Could not cache probed port %s in Redis: %s", port, redis_exc)
                     break
-                except Exception:
+                except Exception as conn_exc:
+                    logger.debug("Probe connect to %s:%s failed: %s", UPSTREAM_HOST, port, conn_exc)
                     continue
 
         return self.primary_upstream_port
@@ -354,11 +383,11 @@ class TapState:
         try:
             await self.redis.set(
                 self.activity_key,
-                datetime.now(timezone.utc).isoformat(),
+                datetime.now(UTC).isoformat(),
                 ex=7200,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not push activity heartbeat to Redis: %s", exc)
 
     def emit_event_async(self, event: dict[str, Any]) -> None:
         if len(self.pending_tasks) >= 256:
@@ -376,8 +405,8 @@ class TapState:
                 maxlen=STREAM_MAXLEN,
                 approximate=True,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not append tap event to Redis stream: %s", exc)
 
     def allow_ws_tap(self, topic: str) -> bool:
         now = time.monotonic()
@@ -412,16 +441,16 @@ def build_event(
         "branch_name": BRANCH_NAME,
         "channel": channel,
         "method": method,
-        "path": path,
+        "path": str(_redact_capture(path)),
         "topic": topic,
         "status_code": status_code,
         "latency_ms": latency_ms,
         "correlation_id": correlation_id,
         "content_type": content_type,
-        "payload_json": payload_json,
-        "payload_text": payload_text,
+        "payload_json": _redact_capture(payload_json),
+        "payload_text": str(_redact_capture(payload_text)) if payload_text is not None else None,
         "truncated": truncated,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
     }
 
 

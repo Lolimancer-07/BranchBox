@@ -1,0 +1,303 @@
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import os
+import shutil
+import socket
+import tarfile
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse, urlunparse
+
+from aiohttp import ClientSession, ClientTimeout, web
+
+BUILDKIT_ADDR = os.environ.get("BUILDKIT_ADDR", "tcp://buildkitd:1234")
+DOCKER_PROXY_URL = os.environ.get("DOCKER_PROXY_URL", "http://docker-proxy:2375")
+BUILD_EGRESS_PROXY_URL = os.environ.get("BUILD_EGRESS_PROXY_URL", "http://build-egress-proxy:3128")
+BUILD_WORKER_TOKEN = os.environ.get("BUILD_WORKER_TOKEN", "").strip()
+BUILD_WORKER_HOST = os.environ.get("BUILD_WORKER_HOST", "0.0.0.0")
+BUILD_WORKER_PORT = int(os.environ.get("BUILD_WORKER_PORT", "8090"))
+
+REQUIRED_IGNORE_ENTRIES = (
+    ".git",
+    ".git/**",
+    ".env",
+    ".env.*",
+    "**/.env",
+    "**/.env.*",
+    "*.pem",
+    "*.key",
+)
+
+
+def _resolve_egress_proxy_url(raw_url: str) -> str:
+    """Resolve the proxy hostname to its cluster IP because BuildKit RUN steps strip 127.0.0.11."""
+    try:
+        parsed = urlparse(raw_url)
+        host = parsed.hostname
+        if not host:
+            return raw_url
+        ip = socket.gethostbyname(host)
+        netloc = f"{ip}:{parsed.port}" if parsed.port else ip
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+    except OSError:
+        return raw_url
+
+
+def enforce_context_dockerignore(context_dir: Path) -> None:
+    """Guarantee .env and local secret files are excluded from BuildKit context."""
+    dockerignore = context_dir / ".dockerignore"
+    lines = dockerignore.read_text(encoding="utf-8", errors="replace").splitlines() if dockerignore.is_file() else []
+    existing = {ln.strip() for ln in lines}
+    additions = [entry for entry in REQUIRED_IGNORE_ENTRIES if entry not in existing]
+    if "!.branchbox" not in existing:
+        additions.append("!.branchbox")
+    if "!.branchbox/**" not in existing:
+        additions.append("!.branchbox/**")
+    if additions:
+        body = "\n".join(lines).rstrip("\n")
+        dockerignore.write_text((body + "\n" if body else "") + "\n".join(additions) + "\n", encoding="utf-8")
+
+
+def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
+    root = dest_dir.resolve()
+    with tarfile.open(tar_path, "r:*") as tf:
+        for member in tf.getmembers():
+            target = (root / member.name).resolve()
+            if not target.is_relative_to(root) and target != root:
+                raise ValueError(f"Tar entry escapes build context: {member.name}")
+            if member.issym() or member.islnk():
+                continue
+        tf.extractall(root, filter="data")
+
+
+def _is_authorized(request: web.Request) -> bool:
+    if not BUILD_WORKER_TOKEN:
+        return True
+    auth = (request.headers.get("Authorization") or "").strip()
+    if not auth.lower().startswith("bearer "):
+        return False
+    provided = auth[7:].strip()
+    return hmac.compare_digest(provided, BUILD_WORKER_TOKEN)
+
+
+async def handle_health(_request: web.Request) -> web.Response:
+    return web.json_response({"status": "ok", "buildkit_addr": BUILDKIT_ADDR})
+
+
+async def _run_cmd_stream(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    resp: web.StreamResponse,
+    timeout_seconds: int,
+) -> int:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        env=env,
+    )
+
+    async def _pump() -> int:
+        assert proc.stdout is not None
+        while True:
+            line_b = await proc.stdout.readline()
+            if not line_b:
+                break
+            line = line_b.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line:
+                await resp.write((json.dumps({"type": "log", "line": line}) + "\n").encode("utf-8"))
+        return await proc.wait()
+
+    try:
+        return await asyncio.wait_for(_pump(), timeout=timeout_seconds)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise
+
+
+async def handle_build(request: web.Request) -> web.StreamResponse:
+    if not _is_authorized(request):
+        return web.json_response({"detail": "Unauthorized build-worker request"}, status=401)
+
+    reader = await request.multipart()
+    tmp_dir = Path(tempfile.mkdtemp(prefix="bb-build-"))
+    context_dir = tmp_dir / "context"
+    context_dir.mkdir(parents=True, exist_ok=True)
+    context_tar = tmp_dir / "context.tar.gz"
+    out_tar = tmp_dir / "image.tar"
+
+    meta: dict[str, object] = {}
+    secrets_map: dict[str, str] = {}
+
+    try:
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "meta":
+                meta = json.loads((await part.read()).decode("utf-8"))
+            elif part.name == "secrets":
+                secrets_map = json.loads((await part.read()).decode("utf-8"))
+            elif part.name == "context":
+                with context_tar.open("wb") as f:
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+
+        if not context_tar.is_file():
+            return web.json_response({"detail": "Missing context tarball"}, status=400)
+
+        await asyncio.to_thread(_safe_extract_tar, context_tar, context_dir)
+        await asyncio.to_thread(enforce_context_dockerignore, context_dir)
+
+        # Scrub any stray .env files in extracted context before invoking BuildKit
+        for env_file in context_dir.rglob(".env*"):
+            if env_file.is_file() and env_file.name in {".env", ".env.local", ".env.prod", ".env.production"}:
+                env_file.unlink(missing_ok=True)
+
+        image_name = str(meta.get("image_name") or "").strip()
+        if not image_name:
+            return web.json_response({"detail": "Missing image_name"}, status=400)
+
+        mode = str(meta.get("mode") or "dockerfile")
+        dockerfile_rel = str(meta.get("dockerfile_rel") or "Dockerfile")
+        timeout_seconds = int(meta.get("timeout_seconds") or 600)
+        build_args = dict(meta.get("build_args") or {})  # type: ignore[arg-type]
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={"Content-Type": "application/x-ndjson"},
+        )
+        await resp.prepare(request)
+
+        env = os.environ.copy()
+        env["BUILDKIT_HOST"] = BUILDKIT_ADDR
+
+        dockerfile_dir = context_dir
+        dockerfile_name = dockerfile_rel
+
+        if mode == "nixpacks":
+            nix_cmd = [
+                "nixpacks",
+                "build",
+                str(context_dir),
+                "--out",
+                str(context_dir),
+                "--env",
+                "PORT=3000",
+                "--env",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "--env",
+                "NIXPACKS_NODE_VERSION=22",
+            ]
+            if meta.get("nix_build_cmd"):
+                nix_cmd.extend(["--build-cmd", str(meta["nix_build_cmd"])])
+            if meta.get("nix_start_cmd"):
+                nix_cmd.extend(["--start-cmd", str(meta["nix_start_cmd"])])
+            for pkg in meta.get("nix_pkgs") or []:  # type: ignore[attr-defined]
+                nix_cmd.extend(["--pkgs", str(pkg)])
+            rc = await _run_cmd_stream(nix_cmd, env=env, resp=resp, timeout_seconds=120)
+            if rc != 0:
+                await resp.write((json.dumps({"type": "done", "ok": False, "error": f"nixpacks plan generation failed ({rc})"}) + "\n").encode("utf-8"))
+                await resp.write_eof()
+                return resp
+            dockerfile_dir = context_dir / ".nixpacks"
+            dockerfile_name = "Dockerfile"
+        else:
+            df_full = (context_dir / dockerfile_rel).resolve()
+            if not df_full.is_relative_to(context_dir.resolve()) or not df_full.is_file():
+                await resp.write((json.dumps({"type": "done", "ok": False, "error": f"Dockerfile not found: {dockerfile_rel}"}) + "\n").encode("utf-8"))
+                await resp.write_eof()
+                return resp
+            dockerfile_dir = df_full.parent
+            dockerfile_name = df_full.name
+
+        secret_files: list[Path] = []
+        proxy_url = _resolve_egress_proxy_url(BUILD_EGRESS_PROXY_URL)
+        buildctl_cmd = [
+            "buildctl",
+            "--addr",
+            BUILDKIT_ADDR,
+            "build",
+            "--progress=plain",
+            "--frontend=dockerfile.v0",
+            "--local",
+            f"context={context_dir}",
+            "--local",
+            f"dockerfile={dockerfile_dir}",
+            "--opt",
+            f"filename={dockerfile_name}",
+            "--opt",
+            f"build-arg:HTTP_PROXY={proxy_url}",
+            "--opt",
+            f"build-arg:HTTPS_PROXY={proxy_url}",
+            "--opt",
+            f"build-arg:http_proxy={proxy_url}",
+            "--opt",
+            f"build-arg:https_proxy={proxy_url}",
+            "--opt",
+            "build-arg:NO_PROXY=localhost,127.0.0.1",
+            "--output",
+            f"type=docker,name={image_name},dest={out_tar}",
+        ]
+        for k, v in sorted(build_args.items()):
+            buildctl_cmd.extend(["--opt", f"build-arg:{k}={v}"])
+
+        for sec_id, sec_val in sorted(secrets_map.items()):
+            sec_path = tmp_dir / f"secret_{sec_id}"
+            sec_path.write_text(str(sec_val), encoding="utf-8")
+            os.chmod(sec_path, 0o600)
+            secret_files.append(sec_path)
+            buildctl_cmd.extend(["--secret", f"id={sec_id},src={sec_path}"])
+
+        rc = await _run_cmd_stream(buildctl_cmd, env=env, resp=resp, timeout_seconds=timeout_seconds)
+        if rc != 0 or not out_tar.is_file():
+            await resp.write((json.dumps({"type": "done", "ok": False, "error": f"buildctl failed with exit code {rc}"}) + "\n").encode("utf-8"))
+            await resp.write_eof()
+            return resp
+
+        await resp.write((json.dumps({"type": "log", "line": f"[build-worker] Loading '{image_name}' into Docker runtime via policy proxy..."}) + "\n").encode("utf-8"))
+
+        async def _tar_chunks():
+            with out_tar.open("rb") as f:
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        async with ClientSession(timeout=ClientTimeout(total=180)) as session:
+            async with session.post(
+                f"{DOCKER_PROXY_URL.rstrip('/')}/images/load",
+                data=_tar_chunks(),
+                headers={"Content-Type": "application/x-tar"},
+            ) as load_resp:
+                load_body = await load_resp.text()
+                if load_resp.status >= 400 or '"error"' in load_body.lower():
+                    await resp.write((json.dumps({"type": "done", "ok": False, "error": f"Image load failed ({load_resp.status}): {load_body[:300]}"}) + "\n").encode("utf-8"))
+                    await resp.write_eof()
+                    return resp
+
+        await resp.write((json.dumps({"type": "done", "ok": True}) + "\n").encode("utf-8"))
+        await resp.write_eof()
+        return resp
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def create_app() -> web.Application:
+    app = web.Application(client_max_size=256 * 1024 * 1024)
+    app.router.add_get("/health", handle_health)
+    app.router.add_post("/builds", handle_build)
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(create_app(), host=BUILD_WORKER_HOST, port=BUILD_WORKER_PORT)

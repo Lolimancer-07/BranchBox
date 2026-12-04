@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+from app.config import Settings
+from app.services.builder import _ensure_fast_dockerignore, _scrub_env_files
+from app.services.env_hydrator import hydrate_env_file
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_module(name: str, file_path: Path):
+    spec = importlib.util.spec_from_file_location(name, file_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_docker_proxy_rejects_dangerous_container_configs() -> None:
+    docker_proxy = _load_module("branchbox_docker_proxy", REPO_ROOT / "apps" / "docker-proxy" / "proxy.py")
+
+    valid_payload = {
+        "Labels": {"branchbox.managed": "true"},
+        "HostConfig": {
+            "Runtime": "runsc",
+            "CapDrop": ["ALL"],
+            "ReadonlyRootfs": True,
+            "SecurityOpt": ["no-new-privileges:true"],
+            "NetworkMode": "branchbox-iso-abc-0",
+        },
+    }
+    ok, _ = docker_proxy.validate_container_create_payload(valid_payload, require_gvisor=True)
+    assert ok is True
+
+    bad_cases = [
+        {"HostConfig": {**valid_payload["HostConfig"], "Privileged": True}},
+        {"HostConfig": {**valid_payload["HostConfig"], "CapAdd": ["SYS_ADMIN"]}},
+        {"HostConfig": {**valid_payload["HostConfig"], "NetworkMode": "host"}},
+        {"HostConfig": {**valid_payload["HostConfig"], "Binds": ["/:/host:rw"]}},
+        {"HostConfig": {**valid_payload["HostConfig"], "PidMode": "host"}},
+        {"HostConfig": {**valid_payload["HostConfig"], "Runtime": "runc"}},
+        {"HostConfig": {**valid_payload["HostConfig"], "CapDrop": ["NET_RAW"]}},
+        {"HostConfig": {**valid_payload["HostConfig"], "ReadonlyRootfs": False}},
+        {"HostConfig": {**valid_payload["HostConfig"], "SecurityOpt": []}},
+    ]
+    for bad in bad_cases:
+        ok, _ = docker_proxy.validate_container_create_payload(bad, require_gvisor=True)
+        assert not ok, f"Expected policy rejection for {bad}"
+
+    # Verify socket paths via authorize_request: build is blocked, unmanaged mutations blocked
+    import asyncio
+    import json
+
+    async def fake_unix_get(path_only: str):
+        if "branchbox-app-abc-0" in path_only:
+            return 200, {"Config": {"Labels": {"branchbox.managed": "true"}}}
+        return 200, {"Config": {"Labels": {}}}
+
+    original_get = docker_proxy._unix_json_get
+    docker_proxy._unix_json_get = fake_unix_get
+    try:
+        assert not asyncio.run(docker_proxy.authorize_request("POST", "/v1.45/build", b""))[0]
+        assert not asyncio.run(docker_proxy.authorize_request("DELETE", "/containers/branchbox-redis", b""))[0]
+        assert not asyncio.run(docker_proxy.authorize_request("POST", "/containers/traefik/stop", b""))[0]
+        assert asyncio.run(docker_proxy.authorize_request("POST", "/containers/branchbox-app-abc-0/start", b""))[0]
+        assert asyncio.run(docker_proxy.authorize_request("POST", "/containers/create", json.dumps(valid_payload).encode()))[0]
+        assert asyncio.run(docker_proxy.authorize_request("POST", "/images/load", b""))[0]
+        assert asyncio.run(docker_proxy.authorize_request("DELETE", "/images/branchbox-sandbox-abc-0", b""))[0]
+    finally:
+        docker_proxy._unix_json_get = original_get
+
+
+def test_build_egress_proxy_allowlist_and_private_ip_block() -> None:
+    egress = _load_module("branchbox_build_egress_proxy", REPO_ROOT / "apps" / "build-egress-proxy" / "proxy.py")
+
+    allowlist = egress.parse_allowlist()
+    assert egress.is_host_allowlisted("pypi.org", allowlist)
+    assert egress.is_host_allowlisted("cdn.ghcr.io", allowlist)
+    assert not egress.is_host_allowlisted("evil-exfil.example", allowlist)
+    assert not egress.is_host_allowlisted("169.254.169.254", allowlist)
+
+    for forbidden_ip in ("127.0.0.1", "10.0.0.5", "172.17.0.1", "192.168.1.10", "169.254.169.254", "::1"):
+        assert not egress.is_public_ip(forbidden_ip)
+    assert egress.is_public_ip("151.101.1.63")
+
+
+def test_build_worker_enforces_dockerignore_and_no_env_in_context(tmp_path: Path) -> None:
+    worker = _load_module("branchbox_build_worker", REPO_ROOT / "apps" / "build-worker" / "worker.py")
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / ".env.example").write_text("JWT_SECRET=placeholder\nPORT=3000\n", encoding="utf-8")
+    (repo_dir / ".env").write_text("SECRET_SHOULD_NOT_EXIST=1\n", encoding="utf-8")
+    (repo_dir / ".env.local").write_text("LOCAL_SECRET=2\n", encoding="utf-8")
+
+    result = hydrate_env_file(repo_dir, write_file=False)
+    assert "JWT_SECRET" in result.hydrated_vars
+    assert not (repo_dir / ".env").exists()
+
+    _ensure_fast_dockerignore(repo_dir, exclude_vcs=True)
+    _scrub_env_files(repo_dir)
+    worker.enforce_context_dockerignore(repo_dir)
+
+    ignore_text = (repo_dir / ".dockerignore").read_text(encoding="utf-8")
+    assert ".env" in ignore_text
+    assert ".env.*" in ignore_text
+    assert not (repo_dir / ".env.local").exists()
+    assert (repo_dir / ".env.example").exists()
+
+
+def test_settings_production_validation_guards() -> None:
+    with pytest.raises(ValueError, match="ALLOW_INSECURE_LOCAL"):
+        Settings(
+            PUBLIC_SCHEME="https",
+            BASE_DOMAIN="branchbox.dev",
+            ALLOW_INSECURE_LOCAL=True,
+            AUTH_SECRET="valid-secret-12345",
+            REQUIRE_GVISOR=False,
+            SANDBOX_RUNTIME="runc",
+        )
+
+    with pytest.raises(ValueError, match="AUTH_SECRET"):
+        Settings(
+            PUBLIC_SCHEME="https",
+            BASE_DOMAIN="branchbox.dev",
+            ALLOW_INSECURE_LOCAL=False,
+            AUTH_SECRET="",
+            REQUIRE_GVISOR=False,
+            SANDBOX_RUNTIME="runc",
+        )
+
+    prod = Settings(
+        PUBLIC_SCHEME="https",
+        BASE_DOMAIN="branchbox.dev",
+        ALLOW_INSECURE_LOCAL=False,
+        AUTH_SECRET="strong-prod-secret-value-123456",
+    )
+    assert prod.preview_domain == "preview.branchbox.dev"
+    assert prod.traefik_proxy_url == "https://traefik:443"
+
+
+def test_docker_proxy_rewrites_keepalive_to_connection_close() -> None:
+    docker_proxy = _load_module("branchbox_docker_proxy", REPO_ROOT / "apps" / "docker-proxy" / "proxy.py")
+    raw_head = (
+        b"GET /v1.47/info HTTP/1.1\r\n"
+        b"Host: docker-proxy:2375\r\n"
+        b"Connection: keep-alive\r\n"
+        b"Proxy-Connection: keep-alive\r\n"
+        b"\r\n"
+    )
+    rewritten = docker_proxy._rewrite_connection_close(raw_head)
+    text = rewritten.decode("latin1")
+    assert "Connection: keep-alive" not in text
+    assert "Proxy-Connection" not in text
+    assert "Connection: close\r\n\r\n" in text

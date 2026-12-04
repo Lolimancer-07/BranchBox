@@ -1,19 +1,26 @@
 import asyncio
-from collections.abc import Awaitable, Callable
 import json
-from pathlib import Path
+import logging
 import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 from urllib.parse import urlparse
 
 import docker
+import httpx
 from docker.errors import APIError, ImageNotFound, NotFound
 from docker.types import Ulimit
 from fastapi import WebSocket, WebSocketDisconnect
-import httpx
 from redis.asyncio import Redis
 
 from app.config import Settings
 from app.schemas import DetectedStack, SecurityPosture, ServiceHealth
+from app.services.backing_services import (
+    BackingRequirements,
+    pg_container_name,
+    redis_container_name,
+    start_backing_services,
+)
 from app.services.builder import build_subroute_host
 from app.services.health_prober import (
     discover_listening_ports_in_container,
@@ -22,7 +29,9 @@ from app.services.health_prober import (
     upstream_port_redis_key,
     wait_for_polyglot_ready,
 )
-from app.services.security_policy import parse_mem_limit_bytes
+from app.services.security_policy import parse_mem_limit_bytes, validate_writable_relative_path
+
+logger = logging.getLogger(__name__)
 
 
 class SandboxStartupError(RuntimeError):
@@ -60,7 +69,7 @@ class SandboxManager:
         branch_slug: str,
         stack: DetectedStack,
     ) -> tuple[dict[str, str], dict[str, str]]:
-        domain = self.settings.branchbox_domain
+        domain = self.settings.preview_domain
         http_scheme = self.settings.public_scheme
         ws_scheme = self.settings.ws_scheme
         secondary_urls: dict[str, str] = {}
@@ -190,6 +199,8 @@ class SandboxManager:
         secondary_urls: dict[str, str],
         public_env: dict[str, str],
         hydrated_env: dict[str, str] | None = None,
+        backing_reqs: BackingRequirements | None = None,
+        backing_notes_out: list[str] | None = None,
     ) -> tuple[str, str, str, dict[str, int], SecurityPosture]:
         effective_runtime = await asyncio.to_thread(self.ensure_runtime_policy)
         net_name = await self.create_isolated_network(session_id, instance_id)
@@ -198,7 +209,7 @@ class SandboxManager:
         iname = self.image_name(instance_id)
         limits = self.settings.get_resource_limits(stack.resource_profile)
         mem_limit_bytes = parse_mem_limit_bytes(limits.mem_limit)
-        domain = self.settings.branchbox_domain
+        domain = self.settings.preview_domain
         primary_port = stack.primary_web_port or 3000
 
         container_env: dict[str, str] = {
@@ -228,29 +239,30 @@ class SandboxManager:
             container_env["BRANCHBOX_WORKSPACE_COPY"] = "1"
 
         tmpfs_mounts: dict[str, str] = {
-            "/tmp": "rw,nosuid,nodev,size=128m",
-            "/run": "rw,noexec,nosuid,nodev,size=16m",
-            "/var/run": "rw,noexec,nosuid,nodev,size=16m",
-            "/var/log/supervisor": "rw,noexec,nosuid,nodev,size=32m",
-            "/var/lib/mosquitto": "rw,noexec,nosuid,nodev,size=16m",
-            "/root/.cache": "rw,noexec,nosuid,nodev,size=64m",
+            "/tmp": "rw,nosuid,nodev,mode=1777,size=128m",
+            "/run": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
+            "/var/run": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
+            "/var/log/supervisor": "rw,noexec,nosuid,nodev,mode=1777,size=32m",
+            "/var/lib/mosquitto": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
+            "/root/.cache": "rw,noexec,nosuid,nodev,mode=1777,size=64m",
         }
-        if stack.mode == "static_html":
-            tmpfs_mounts["/var/cache/nginx"] = "rw,noexec,nosuid,nodev,size=32m"
-        if stack.needs_writable_workspace:
-            tmpfs_mounts["/app/data"] = "rw,noexec,nosuid,nodev,size=64m"
-            tmpfs_mounts["/app/instance"] = "rw,noexec,nosuid,nodev,size=32m"
-            tmpfs_mounts["/app/uploads"] = "rw,noexec,nosuid,nodev,size=64m"
+        if stack.mode in {"static_html", "native_dockerfile"}:
+            tmpfs_mounts["/var/cache/nginx"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+        if stack.needs_writable_workspace or stack.mode == "native_dockerfile":
+            tmpfs_mounts["/app/data"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+            tmpfs_mounts["/app/instance"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+            tmpfs_mounts["/app/uploads"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
             for wdir in stack.writable_paths:
-                clean_dir = wdir.strip("/")
-                if clean_dir and clean_dir.isalnum() and f"/app/{clean_dir}" not in tmpfs_mounts:
-                    tmpfs_mounts[f"/app/{clean_dir}"] = "rw,noexec,nosuid,nodev,size=32m"
+                clean_rel = validate_writable_relative_path(wdir)
+                if clean_rel and f"/app/{clean_rel}" not in tmpfs_mounts:
+                    tmpfs_mounts[f"/app/{clean_rel}"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
         if stack.use_workspace_copy:
-            tmpfs_mounts["/workspace"] = "rw,noexec,nosuid,nodev,size=128m"
+            ws_size = "512m" if stack.resource_profile == "polyglot_ml" else "256m"
+            tmpfs_mounts["/workspace"] = f"rw,noexec,nosuid,nodev,mode=1777,size={ws_size}"
         if "Next.js" in stack.languages:
             node_subdir = stack.node_workdir.strip("/")
             next_base = f"/app/{node_subdir}" if node_subdir and node_subdir != "." else "/app"
-            tmpfs_mounts[f"{next_base}/.next/cache"] = "rw,noexec,nosuid,nodev,size=32m"
+            tmpfs_mounts[f"{next_base}/.next/cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
 
         ulimits = [
             Ulimit(
@@ -313,17 +325,23 @@ class SandboxManager:
         use_https = self.settings.public_scheme == "https"
         entrypoint_name = "websecure" if use_https else "web"
         mw_name = f"{cname}-iframe"
+        frame_ancestors = self.settings.parse_frame_ancestors()
+        edge_network_name = self.settings.branchbox_network
+        try:
+            self.docker.networks.get(self.settings.branchbox_tap_edge_network)
+            edge_network_name = self.settings.branchbox_tap_edge_network
+        except NotFound:
+            pass
+
         tap_labels: dict[str, str] = {
             "traefik.enable": "true",
-            "traefik.docker.network": self.settings.branchbox_network,
+            "traefik.docker.network": edge_network_name,
             f"traefik.http.middlewares.{mw_name}.headers.customresponseheaders.X-Frame-Options": "",
-            f"traefik.http.middlewares.{mw_name}.headers.customresponseheaders.Content-Security-Policy": (
-                f"frame-ancestors 'self' https://{domain} https://*.{domain} "
-                f"http://{domain} http://*.{domain} "
-                "http://localhost:3000 http://localhost:3001 http://localhost:3002 "
-                "http://127.0.0.1:3000 http://127.0.0.1:3001 http://127.0.0.1:3002 "
-                "http://localhost:* http://127.0.0.1:* http://*.localtest.me"
+            f"traefik.http.middlewares.{mw_name}.headers.customresponseheaders.Content-Security-Policy": frame_ancestors,
+            f"traefik.http.middlewares.{mw_name}.headers.customresponseheaders.Permissions-Policy": (
+                "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
             ),
+            f"traefik.http.middlewares.{mw_name}.headers.customresponseheaders.X-Content-Type-Options": "nosniff",
             f"traefik.http.routers.{cname}.rule": f"Host(`{branch_slug}.{domain}`)",
             f"traefik.http.routers.{cname}.entrypoints": entrypoint_name,
             f"traefik.http.routers.{cname}.middlewares": mw_name,
@@ -336,10 +354,15 @@ class SandboxManager:
             "branchbox.created_at": str(int(time.time())),
             "branchbox.branch": branch_name,
             "branchbox.slug": branch_slug,
+            "branchbox.runtime": effective_runtime,
         }
         if use_https:
             tap_labels[f"traefik.http.routers.{cname}.tls"] = "true"
             tap_labels[f"traefik.http.routers.{cname}.tls.certresolver"] = "letsencrypt"
+            tap_labels[f"traefik.http.routers.{cname}-probe.rule"] = f"Host(`{branch_slug}.{domain}`)"
+            tap_labels[f"traefik.http.routers.{cname}-probe.entrypoints"] = "internal_probe"
+            tap_labels[f"traefik.http.routers.{cname}-probe.middlewares"] = mw_name
+            tap_labels[f"traefik.http.routers.{cname}-probe.service"] = cname
 
         if "api" in tap_port_map and "api" in secondary_urls:
             api_host = urlparse(secondary_urls["api"]).netloc or secondary_urls["api"]
@@ -354,12 +377,17 @@ class SandboxManager:
             if use_https:
                 tap_labels[f"traefik.http.routers.{api_router}.tls"] = "true"
                 tap_labels[f"traefik.http.routers.{api_router}.tls.certresolver"] = "letsencrypt"
+                tap_labels[f"traefik.http.routers.{api_router}-probe.rule"] = f"Host(`{api_host}`)"
+                tap_labels[f"traefik.http.routers.{api_router}-probe.entrypoints"] = "internal_probe"
+                tap_labels[f"traefik.http.routers.{api_router}-probe.middlewares"] = mw_name
+                tap_labels[f"traefik.http.routers.{api_router}-probe.service"] = api_router
 
         if "ws" in tap_port_map and "ws" in secondary_urls:
             ws_host = urlparse(secondary_urls["ws"]).netloc or secondary_urls["ws"]
             ws_router = f"{cname}-ws"
             tap_labels[f"traefik.http.routers.{ws_router}.rule"] = f"Host(`{ws_host}`)"
             tap_labels[f"traefik.http.routers.{ws_router}.entrypoints"] = entrypoint_name
+            tap_labels[f"traefik.http.routers.{ws_router}.middlewares"] = mw_name
             tap_labels[f"traefik.http.routers.{ws_router}.service"] = ws_router
             tap_labels[f"traefik.http.services.{ws_router}.loadbalancer.server.port"] = str(
                 tap_port_map["ws"]
@@ -373,6 +401,7 @@ class SandboxManager:
             mqtt_router = f"{cname}-mqtt"
             tap_labels[f"traefik.http.routers.{mqtt_router}.rule"] = f"Host(`{mqtt_host}`)"
             tap_labels[f"traefik.http.routers.{mqtt_router}.entrypoints"] = entrypoint_name
+            tap_labels[f"traefik.http.routers.{mqtt_router}.middlewares"] = mw_name
             tap_labels[f"traefik.http.routers.{mqtt_router}.service"] = mqtt_router
             tap_labels[f"traefik.http.services.{mqtt_router}.loadbalancer.server.port"] = str(
                 tap_port_map["mqtt_ws"]
@@ -390,14 +419,15 @@ class SandboxManager:
             "SESSION_ID": session_id,
             "BRANCH_NAME": branch_name,
             "BRANCH_SLUG": branch_slug,
-            "REDIS_URL": self.settings.redis_url,
+            "REDIS_URL": self.settings.tap_redis_url,
+            "BRANCHBOX_FRAME_ANCESTORS": frame_ancestors,
             "MAX_CAPTURE_BYTES": str(self.settings.tap_max_capture_bytes),
             "STREAM_MAXLEN": str(self.settings.tap_stream_maxlen),
             "ACTIVITY_HEARTBEAT_SECONDS": str(self.settings.activity_heartbeat_seconds),
         }
 
-        def _run() -> tuple[str, str]:
-            for name in (tap_cname, cname):
+        def _run() -> tuple[str, str, list[str]]:
+            for name in (tap_cname, cname, pg_container_name(instance_id), redis_container_name(instance_id)):
                 try:
                     existing = self.docker.containers.get(name)
                     existing.remove(force=True)
@@ -411,6 +441,25 @@ class SandboxManager:
                     f"Tap sidecar image '{self.settings.tap_image}' not found. "
                     "Build it with: docker compose build tap-sidecar"
                 ) from exc
+
+            run_env = dict(container_env)
+            backing_notes: list[str] = []
+            if (
+                self.settings.enable_ephemeral_services
+                and backing_reqs is not None
+                and (backing_reqs.needs_postgres or backing_reqs.needs_redis)
+            ):
+                started_backing = start_backing_services(
+                    self.docker,
+                    session_id=session_id,
+                    instance_id=instance_id,
+                    net_name=net_name,
+                    effective_runtime=effective_runtime,
+                    requirements=backing_reqs,
+                    hydrated_env=hydrated_env,
+                )
+                run_env.update(started_backing.env_overrides)
+                backing_notes.extend(started_backing.notes)
 
             app_container = self.docker.containers.run(
                 image=iname,
@@ -429,7 +478,7 @@ class SandboxManager:
                 read_only=True,
                 tmpfs=tmpfs_mounts,
                 cap_drop=["ALL"],
-                environment=container_env,
+                environment=run_env,
                 security_opt=["no-new-privileges:true"],
                 labels=app_labels,
             )
@@ -439,7 +488,8 @@ class SandboxManager:
                     image=self.settings.tap_image,
                     name=tap_cname,
                     detach=True,
-                    network=self.settings.branchbox_network,
+                    runtime=effective_runtime,
+                    network=edge_network_name,
                     mem_limit=self.settings.tap_mem_limit,
                     memswap_limit=parse_mem_limit_bytes(self.settings.tap_mem_limit),
                     nano_cpus=self.settings.tap_nano_cpus,
@@ -453,21 +503,29 @@ class SandboxManager:
                 )
                 iso_net = self.docker.networks.get(net_name)
                 iso_net.connect(tap_container)
+                try:
+                    tap_redis_net = self.docker.networks.get(self.settings.branchbox_tap_redis_network)
+                    tap_redis_net.connect(tap_container)
+                except NotFound:
+                    pass
                 tap_container.start()
             except Exception:
                 try:
                     app_container.remove(force=True)
-                except Exception:
-                    pass
-                try:
-                    self.docker.containers.get(tap_cname).remove(force=True)
-                except Exception:
-                    pass
+                except Exception as cleanup_exc:
+                    logger.debug("App container cleanup failed: %s", cleanup_exc)
+                for aux_name in (tap_cname, pg_container_name(instance_id), redis_container_name(instance_id)):
+                    try:
+                        self.docker.containers.get(aux_name).remove(force=True)
+                    except Exception as cleanup_exc:
+                        logger.debug("Auxiliary container %s cleanup failed: %s", aux_name, cleanup_exc)
                 raise
 
-            return str(app_container.id), str(tap_container.id)
+            return str(app_container.id), str(tap_container.id), backing_notes
 
-        container_id, tap_container_id = await asyncio.to_thread(_run)
+        container_id, tap_container_id, backing_notes = await asyncio.to_thread(_run)
+        if backing_notes_out is not None:
+            backing_notes_out.extend(backing_notes)
         return container_id, net_name, tap_container_id, tap_port_map, posture
 
     async def wait_until_ready(
@@ -483,7 +541,7 @@ class SandboxManager:
     ) -> list[ServiceHealth]:
         cname = self.container_name(instance_id)
         tap_cname = self.tap_container_name(instance_id)
-        host_header = f"{branch_slug}.{self.settings.branchbox_domain}"
+        host_header = f"{branch_slug}.{self.settings.preview_domain}"
 
         if stack.mode == "polyglot_supervisor":
             return await wait_for_polyglot_ready(
@@ -538,7 +596,7 @@ class SandboxManager:
 
             return str(c.status), tail
 
-        async with httpx.AsyncClient(timeout=3.0, follow_redirects=False, verify=False) as client:
+        async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
             attempt = 0
             while time.monotonic() < deadline:
                 attempt += 1
@@ -594,8 +652,8 @@ class SandboxManager:
                                     raw_p = await redis_client.get(upstream_port_redis_key(instance_id))
                                     if raw_p and str(raw_p).isdigit():
                                         resolved_port = int(str(raw_p))
-                                except Exception:
-                                    pass
+                                except Exception as exc:
+                                    logger.debug("Could not read discovered upstream port for %s: %s", instance_id, exc)
                             await publish_discovered_upstream_port(redis_client, instance_id, resolved_port)
                             await log_cb(
                                 f"[branchbox] App listening on :{resolved_port} via tap sidecar & Traefik (HTTP {code})"
@@ -686,6 +744,24 @@ class SandboxManager:
     async def cleanup_instance_resources(self, instance_id: str) -> None:
         await self.remove_container_if_exists(self.tap_container_name(instance_id))
         await self.remove_container_if_exists(self.container_name(instance_id))
+        await self.remove_container_if_exists(pg_container_name(instance_id))
+        await self.remove_container_if_exists(redis_container_name(instance_id))
+
+        def _remove_labeled() -> None:
+            try:
+                tagged = self.docker.containers.list(
+                    all=True,
+                    filters={"label": f"branchbox.instance_id={instance_id}"},
+                )
+            except Exception:
+                return
+            for container in tagged:
+                try:
+                    container.remove(force=True)
+                except Exception as exc:
+                    logger.debug("Labeled container cleanup failed: %s", exc)
+
+        await asyncio.to_thread(_remove_labeled)
         await self.teardown_isolated_network(self.network_name(instance_id))
         await self.remove_image_if_exists(self.image_name(instance_id))
 
@@ -738,8 +814,8 @@ class SandboxManager:
             await websocket.send_text("\r\n\x1b[31m[BranchBox Terminal] Error: Unable to access container PTY socket.\x1b[0m\r\n")
             try:
                 sock.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not close PTY socket handle: %s", exc)
             return
 
         # Set initial dimensions
@@ -750,8 +826,8 @@ class SandboxManager:
                 height=initial_rows,
                 width=initial_cols,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Initial PTY resize failed: %s", exc)
 
         raw_sock.setblocking(False)
         loop = asyncio.get_running_loop()
@@ -779,8 +855,8 @@ class SandboxManager:
             last_activity_ts = now
             try:
                 await on_activity()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Terminal activity callback failed: %s", exc)
 
         async def writer() -> None:
             try:
@@ -811,8 +887,8 @@ class SandboxManager:
                                             raw_sock, inp.encode("utf-8", errors="replace")
                                         )
                                     continue
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.debug("Ignoring malformed terminal control message: %s", exc)
                         await _touch_activity()
                         await loop.sock_sendall(raw_sock, text_data.encode("utf-8", errors="replace"))
                     elif bytes_data is not None:
@@ -833,15 +909,15 @@ class SandboxManager:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
             for t in done:
-                exc = t.exception()
-                if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
-                    pass
+                task_exc = t.exception()
+                if task_exc and not isinstance(task_exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                    logger.debug("Terminal task ended with error: %s", task_exc)
         finally:
             try:
                 sock.close()
-            except Exception:
-                pass
+            except Exception as close_exc:
+                logger.debug("Could not close PTY socket on teardown: %s", close_exc)
             try:
                 await websocket.close()
-            except Exception:
-                pass
+            except Exception as ws_exc:
+                logger.debug("Could not close terminal WebSocket on teardown: %s", ws_exc)

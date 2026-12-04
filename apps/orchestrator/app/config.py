@@ -1,9 +1,28 @@
-from dataclasses import dataclass
+import ipaddress
 import json
+import re
+import secrets
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from pydantic import Field, model_validator
+
+from pydantic import Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+MEM_LIMIT_PATTERN = re.compile(r"^\s*(\d+)\s*([kmgKMG]?)\s*$")
+
+
+def validate_mem_limit_spec(raw: str, *, field_name: str) -> str:
+    match = MEM_LIMIT_PATTERN.match(raw or "")
+    if not match:
+        raise ValueError(f"{field_name} has invalid memory limit '{raw}' (expected e.g. '512m', '2g').")
+    num = int(match.group(1))
+    unit = match.group(2).lower()
+    mult = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}[unit]
+    total = num * mult
+    if total < 16 * 1024 * 1024:
+        raise ValueError(f"{field_name}='{raw}' must be at least 16m.")
+    return f"{num}{unit}"
 
 
 DEFAULT_DEMO_PRESETS: list[dict[str, Any]] = [
@@ -16,15 +35,15 @@ DEFAULT_DEMO_PRESETS: list[dict[str, Any]] = [
         ),
         "repo_url": "https://github.com/Lolimancer-07/UAV_Digital_Twin",
         "base_branch": "main",
-        "compare_branch": "feature/anomaly-detector",
+        "compare_branch": None,
         "tags": ["C", "MQTT", "Python ML", "Next.js"],
     },
     {
         "id": "express-confetti",
         "title": "Express Branch Diff Demo",
         "description": (
-            "Lightweight two-branch Node.js/Express demo for sub-10s cold starts, "
-            "side-by-side iframe preview, and live runtime delta inspection."
+            "Lightweight two-branch Node.js/Express showcase for sub-10s cold starts, "
+            "side-by-side iframe preview, and live runtime deltas."
         ),
         "repo_url": "https://github.com/render-examples/express-hello-world",
         "base_branch": "main",
@@ -54,7 +73,7 @@ class Settings(BaseSettings):
     max_concurrent_builds: int = Field(default=1, ge=1, alias="MAX_CONCURRENT_BUILDS")
     docker_buildkit: bool = Field(default=True, alias="DOCKER_BUILDKIT")
 
-    sandbox_ttl_minutes: int = Field(default=15, ge=1, alias="SANDBOX_TTL_MINUTES")
+    sandbox_ttl_minutes: int | None = Field(default=None, ge=1, alias="SANDBOX_TTL_MINUTES")
     sandbox_idle_ttl_minutes: int = Field(default=15, ge=1, alias="SANDBOX_IDLE_TTL_MINUTES")
     sandbox_max_lifetime_minutes: int = Field(default=60, ge=5, alias="SANDBOX_MAX_LIFETIME_MINUTES")
     sandbox_base_dir: Path = Field(
@@ -69,7 +88,7 @@ class Settings(BaseSettings):
     sandbox_nofile_hard: int = Field(default=2048, ge=128, alias="SANDBOX_NOFILE_HARD")
     max_repo_size_mb: int = Field(default=250, ge=10, alias="MAX_REPO_SIZE_MB")
     clone_timeout_seconds: int = Field(default=60, ge=10, alias="CLONE_TIMEOUT_SECONDS")
-    build_timeout_seconds: int = Field(default=600, ge=30, alias="BUILD_TIMEOUT_SECONDS")
+    build_timeout_seconds: int = Field(default=900, ge=30, alias="BUILD_TIMEOUT_SECONDS")
     disk_gc_threshold_percent: int = Field(default=75, ge=20, le=98, alias="DISK_GC_THRESHOLD_PERCENT")
     disk_monitor_path: str = Field(default="/", alias="DISK_MONITOR_PATH")
     disk_builder_keep_storage: str = Field(default="15GB", alias="DISK_BUILDER_KEEP_STORAGE")
@@ -93,26 +112,57 @@ class Settings(BaseSettings):
     polyglot_ml_pids_limit: int = Field(default=512, ge=64, alias="POLYGLOT_ML_PIDS_LIMIT")
 
     sandbox_readiness_timeout_seconds: int = Field(
-        default=30,
+        default=45,
         ge=5,
         alias="SANDBOX_READINESS_TIMEOUT_SECONDS",
     )
     sandbox_polyglot_readiness_timeout_seconds: int = Field(
-        default=60,
+        default=120,
         ge=10,
         alias="SANDBOX_POLYGLOT_READINESS_TIMEOUT_SECONDS",
     )
+    enable_ephemeral_services: bool = Field(
+        default=True,
+        alias="ENABLE_EPHEMERAL_SERVICES",
+    )
     reaper_interval_seconds: int = Field(default=60, ge=10, alias="REAPER_INTERVAL_SECONDS")
 
+    # Networking & preview origin isolation
     branchbox_network: str = Field(default="branchbox-net", alias="BRANCHBOX_NETWORK")
+    branchbox_tap_edge_network: str = Field(default="branchbox-tap-edge", alias="BRANCHBOX_TAP_EDGE_NETWORK")
+    branchbox_tap_redis_network: str = Field(default="branchbox-tap-redis", alias="BRANCHBOX_TAP_REDIS_NETWORK")
     branchbox_domain: str = Field(default="localtest.me", alias="BRANCHBOX_DOMAIN")
+    preview_domain: str = Field(default="", alias="PREVIEW_DOMAIN")
     public_scheme: Literal["http", "https"] = Field(default="http", alias="PUBLIC_SCHEME")
     base_domain: str = Field(default="", alias="BASE_DOMAIN")
     traefik_container_name: str = Field(default="branchbox-traefik", alias="TRAEFIK_CONTAINER_NAME")
     traefik_api_url: str = Field(default="http://traefik:8080", alias="TRAEFIK_API_URL")
     traefik_proxy_url: str = Field(default="http://traefik:80", alias="TRAEFIK_PROXY_URL")
+    internal_probe_use_http: bool = Field(default=True, alias="INTERNAL_PROBE_USE_HTTP")
 
-    # Phase 6: Public beta capacity, sliding-window rate limits, snapshots & demo presets
+    # Access control, host/origin allowlists & trust boundaries
+    auth_secret: str = Field(default="", alias="AUTH_SECRET")
+    auth_access_token: str = Field(default="", alias="AUTH_ACCESS_TOKEN")
+    allow_insecure_local: bool = Field(default=False, alias="ALLOW_INSECURE_LOCAL")
+    auth_cookie_ttl_seconds: int = Field(default=86400, ge=300, alias="AUTH_COOKIE_TTL_SECONDS")
+    ws_token_ttl_seconds: int = Field(default=300, ge=30, alias="WS_TOKEN_TTL_SECONDS")
+    expose_openapi_docs: bool = Field(default=False, alias="EXPOSE_OPENAPI_DOCS")
+    allowed_origins: str = Field(default="", alias="ALLOWED_ORIGINS")
+    allowed_hosts: str = Field(default="", alias="ALLOWED_HOSTS")
+    trusted_proxy_cidrs: str = Field(
+        default="127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8",
+        alias="TRUSTED_PROXY_CIDRS",
+    )
+    orchestrator_host: str = Field(default="127.0.0.1", alias="ORCHESTRATOR_HOST")
+    orchestrator_port: int = Field(default=8000, ge=1, le=65535, alias="ORCHESTRATOR_PORT")
+
+    # Build worker & Docker policy proxy isolation
+    docker_host: str = Field(default="", alias="DOCKER_HOST")
+    build_worker_url: str = Field(default="", alias="BUILD_WORKER_URL")
+    build_worker_token: str = Field(default="", alias="BUILD_WORKER_TOKEN")
+    require_build_worker: bool = Field(default=False, alias="REQUIRE_BUILD_WORKER")
+
+    # Public Beta capacity, sliding-window rate limits, snapshots & demo presets
     max_active_sessions: int = Field(default=8, ge=1, alias="MAX_ACTIVE_SESSIONS")
     rate_limit_sessions_per_hour: int = Field(
         default=5,
@@ -120,18 +170,27 @@ class Settings(BaseSettings):
         alias="RATE_LIMIT_SESSIONS_PER_HOUR",
     )
     admin_bypass_token: str = Field(default="", alias="ADMIN_BYPASS_TOKEN")
+    metrics_token: str = Field(default="", alias="METRICS_TOKEN")
     snapshot_db_path: Path = Field(
         default=Path("/data/branchbox.db"),
         alias="SNAPSHOT_DB_PATH",
     )
+    snapshot_max_ttl_days: int = Field(default=30, ge=1, alias="SNAPSHOT_MAX_TTL_DAYS")
+    snapshot_max_total: int = Field(default=500, ge=1, alias="SNAPSHOT_MAX_TOTAL")
+    snapshot_max_per_user: int = Field(default=50, ge=1, alias="SNAPSHOT_MAX_PER_USER")
     demo_presets_json: str = Field(default="", alias="DEMO_PRESETS_JSON")
 
+    # Redis (control-plane + restricted tap credentials)
     redis_url: str = Field(default="redis://redis:6379/0", alias="REDIS_URL")
+    tap_redis_url: str = Field(default="", alias="TAP_REDIS_URL")
     session_redis_ttl_seconds: int = Field(default=7200, ge=300, alias="SESSION_REDIS_TTL_SECONDS")
     diff_cache_ttl_seconds: int = Field(default=900, ge=60, alias="DIFF_CACHE_TTL_SECONDS")
+    branch_cache_ttl_seconds: int = Field(default=120, ge=10, alias="BRANCH_CACHE_TTL_SECONDS")
     stream_history_limit: int = Field(default=2000, ge=200, alias="STREAM_HISTORY_LIMIT")
+    stream_replay_limit: int = Field(default=500, ge=10, alias="STREAM_REPLAY_LIMIT")
+    max_replay_body_bytes: int = Field(default=65536, ge=1024, alias="MAX_REPLAY_BODY_BYTES")
 
-    # Phase 4: Tap sidecar & Live Runtime Diffing Engine
+    # Tap sidecar & Live Runtime Diffing Engine
     tap_image: str = Field(default="branchbox-tap:latest", alias="TAP_IMAGE")
     tap_mem_limit: str = Field(default="64m", alias="TAP_MEM_LIMIT")
     tap_nano_cpus: int = Field(default=200_000_000, ge=50_000_000, alias="TAP_NANO_CPUS")
@@ -140,6 +199,7 @@ class Settings(BaseSettings):
     tap_stream_maxlen: int = Field(default=500, ge=50, alias="TAP_STREAM_MAXLEN")
     correlation_window_ms: int = Field(default=2500, ge=100, alias="CORRELATION_WINDOW_MS")
     runtime_delta_history_limit: int = Field(default=200, ge=20, alias="RUNTIME_DELTA_HISTORY_LIMIT")
+    log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     default_volatile_keys: tuple[str, ...] = (
         "timestamp",
         "ts",
@@ -152,8 +212,10 @@ class Settings(BaseSettings):
         "uptime",
     )
 
+    _generated_ephemeral_secret: str = PrivateAttr(default="")
+
     @model_validator(mode="after")
-    def _sync_domain_and_scheme(self) -> "Settings":
+    def _validate_and_sync(self) -> "Settings":
         scheme = (self.public_scheme or "http").strip().lower()
         self.public_scheme = "https" if scheme == "https" else "http"
 
@@ -167,9 +229,57 @@ class Settings(BaseSettings):
         self.base_domain = clean_base
         self.branchbox_domain = clean_branchbox
 
+        clean_preview = self.preview_domain.strip().strip("/")
+        if not clean_preview:
+            clean_preview = f"preview.{clean_branchbox}" if clean_branchbox != "localtest.me" else "localtest.me"
+        self.preview_domain = clean_preview
+
+        if self.sandbox_ttl_minutes is not None and "sandbox_idle_ttl_minutes" not in self.model_fields_set:
+            self.sandbox_idle_ttl_minutes = self.sandbox_ttl_minutes
+        self.sandbox_ttl_minutes = self.sandbox_idle_ttl_minutes
+
+        if self.sandbox_idle_ttl_minutes > self.sandbox_max_lifetime_minutes:
+            raise ValueError("SANDBOX_IDLE_TTL_MINUTES cannot exceed SANDBOX_MAX_LIFETIME_MINUTES.")
+
+        if self.sandbox_nofile_soft > self.sandbox_nofile_hard:
+            raise ValueError("SANDBOX_NOFILE_SOFT cannot exceed SANDBOX_NOFILE_HARD.")
+
+        self.sandbox_mem_limit = validate_mem_limit_spec(self.sandbox_mem_limit, field_name="SANDBOX_MEM_LIMIT")
+        self.polyglot_ml_mem_limit = validate_mem_limit_spec(
+            self.polyglot_ml_mem_limit, field_name="POLYGLOT_ML_MEM_LIMIT"
+        )
+        self.tap_mem_limit = validate_mem_limit_spec(self.tap_mem_limit, field_name="TAP_MEM_LIMIT")
+
+        if self.sandbox_runtime not in {"runsc", "runc"}:
+            raise ValueError(f"Unsupported SANDBOX_RUNTIME '{self.sandbox_runtime}'. Expected 'runsc' or 'runc'.")
+        if self.require_gvisor and self.sandbox_runtime != "runsc":
+            raise ValueError("REQUIRE_GVISOR=true requires SANDBOX_RUNTIME=runsc.")
+
+        for cidr in (c.strip() for c in self.trusted_proxy_cidrs.split(",") if c.strip()):
+            ipaddress.ip_network(cidr, strict=False)
+
+        if self.public_scheme == "https":
+            if self.allow_insecure_local:
+                raise ValueError("ALLOW_INSECURE_LOCAL cannot be enabled when PUBLIC_SCHEME=https.")
+            if not self.auth_secret.strip():
+                raise ValueError("AUTH_SECRET is required when PUBLIC_SCHEME=https.")
+            if self.internal_probe_use_http and self.traefik_proxy_url.strip() == "https://traefik:443":
+                # Internal container-to-container probes use Traefik's internal HTTP health or verified endpoint
+                pass
+        else:
+            if not self.auth_secret.strip():
+                self._generated_ephemeral_secret = secrets.token_urlsafe(32)
+
+        if not self.tap_redis_url.strip():
+            self.tap_redis_url = self.redis_url
+
         if self.public_scheme == "https" and self.traefik_proxy_url.strip() == "http://traefik:80":
             self.traefik_proxy_url = "https://traefik:443"
         return self
+
+    @property
+    def effective_auth_secret(self) -> str:
+        return self.auth_secret.strip() or self._generated_ephemeral_secret
 
     @property
     def ws_scheme(self) -> str:
@@ -178,6 +288,81 @@ class Settings(BaseSettings):
     @property
     def public_origin(self) -> str:
         return f"{self.public_scheme}://{self.base_domain or self.branchbox_domain}"
+
+    def parse_allowed_origins(self) -> list[str]:
+        origins: list[str] = []
+        if self.allowed_origins.strip():
+            origins.extend(o.strip().rstrip("/") for o in self.allowed_origins.split(",") if o.strip())
+        origins.append(self.public_origin)
+        if self.base_domain:
+            origins.append(f"{self.public_scheme}://{self.base_domain}")
+        if self.branchbox_domain and self.branchbox_domain != self.base_domain:
+            origins.append(f"{self.public_scheme}://{self.branchbox_domain}")
+        if self.public_scheme == "http":
+            origins.extend(
+                [
+                    "http://branchbox.localtest.me",
+                    "http://localhost",
+                    "http://localhost:3000",
+                    "http://localhost:3001",
+                    "http://localhost:3002",
+                    "http://127.0.0.1",
+                    "http://127.0.0.1:3000",
+                    "http://127.0.0.1:3001",
+                    "http://127.0.0.1:3002",
+                ]
+            )
+        deduped: list[str] = []
+        for o in origins:
+            if o not in deduped:
+                deduped.append(o)
+        return deduped
+
+    def parse_allowed_hosts(self) -> list[str]:
+        hosts: list[str] = []
+        if self.allowed_hosts.strip():
+            hosts.extend(h.strip().lower() for h in self.allowed_hosts.split(",") if h.strip())
+        for h in (self.base_domain, self.branchbox_domain):
+            clean = h.strip().lower()
+            if clean:
+                hosts.append(clean)
+        hosts.extend(["orchestrator", "orchestrator:8000", "localhost", "127.0.0.1", "testserver"])
+        if self.public_scheme == "http":
+            hosts.extend(["branchbox.localtest.me", "localhost:8000", "127.0.0.1:8000", "localhost:3002", "127.0.0.1:3002"])
+        deduped: list[str] = []
+        for h in hosts:
+            if h not in deduped:
+                deduped.append(h)
+        return deduped
+
+    def parse_frame_ancestors(self) -> str:
+        ancestors: list[str] = ["'self'", self.public_origin]
+        if self.base_domain:
+            ancestors.append(f"{self.public_scheme}://{self.base_domain}")
+        if self.public_scheme == "http":
+            ancestors.extend(
+                [
+                    "http://branchbox.localtest.me",
+                    "http://localhost:3000",
+                    "http://localhost:3001",
+                    "http://localhost:3002",
+                    "http://127.0.0.1:3000",
+                    "http://127.0.0.1:3001",
+                    "http://127.0.0.1:3002",
+                ]
+            )
+        deduped: list[str] = []
+        for a in ancestors:
+            if a not in deduped:
+                deduped.append(a)
+        return "frame-ancestors " + " ".join(deduped)
+
+    def parse_trusted_proxy_networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        return [
+            ipaddress.ip_network(c.strip(), strict=False)
+            for c in self.trusted_proxy_cidrs.split(",")
+            if c.strip()
+        ]
 
     def parse_demo_presets(self) -> list[dict[str, Any]]:
         raw = self.demo_presets_json.strip()

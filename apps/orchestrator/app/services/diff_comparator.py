@@ -1,9 +1,10 @@
 import asyncio
+import json
+import logging
+import secrets
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
-import json
-import secrets
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -11,6 +12,8 @@ from redis.asyncio import Redis
 
 from app.config import Settings
 from app.schemas import FieldDiff, RuntimeDeltaEvent, TapEvent
+
+logger = logging.getLogger(__name__)
 
 
 def tap_stream_key(session_id: str, branch_slug: str) -> str:
@@ -80,7 +83,7 @@ def _parse_event_epoch(ts_iso: str) -> float:
     try:
         return datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).timestamp()
     except ValueError:
-        return datetime.now(timezone.utc).timestamp()
+        return datetime.now(UTC).timestamp()
 
 
 def strip_volatile_keys(value: Any, ignore_keys_lower: set[str]) -> Any:
@@ -279,7 +282,7 @@ def compare_tap_events(
         base_payload=filtered_base_json,
         compare_payload=filtered_compare_json,
         ignored_keys=list(ignore_keys),
-        timestamp=datetime.now(timezone.utc).isoformat(),
+        timestamp=datetime.now(UTC).isoformat(),
     )
 
 
@@ -386,13 +389,14 @@ class DiffComparator:
                             continue
                         try:
                             tap_event = TapEvent.model_validate_json(raw_json)
-                        except Exception:
+                        except Exception as exc:
+                            logger.debug("Skipping malformed tap event JSON: %s", exc)
                             continue
                         await self._handle_tap_event(side, tap_event)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Tap comparator stream loop ended: %s", exc)
 
     async def _handle_tap_event(self, side: str, event: TapEvent) -> None:
         other_side = "compare" if side == "base" else "base"

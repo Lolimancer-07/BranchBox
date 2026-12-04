@@ -1,0 +1,3 @@
+user default off
+user orchestrator on >${REDIS_ORCHESTRATOR_PASSWORD} ~* &* +@all
+user tap on >${REDIS_TAP_PASSWORD} ~branchbox:tap:* ~branchbox:upstream_port:* ~branchbox:activity:* -@all +ping +info +auth +hello +client +select +quit +reset +xadd +get +set +expire

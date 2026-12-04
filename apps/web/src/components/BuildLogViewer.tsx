@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { requestWsToken } from "../lib/auth-client";
 import {
   BuildMode,
   DetectedStack,
@@ -52,18 +53,17 @@ export function BuildLogViewer({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const onStatusUpdateRef = useRef(onStatusUpdate);
   const onServicesUpdateRef = useRef(onServicesUpdate);
-  onStatusUpdateRef.current = onStatusUpdate;
-  onServicesUpdateRef.current = onServicesUpdate;
+  useEffect(() => {
+    onStatusUpdateRef.current = onStatusUpdate;
+    onServicesUpdateRef.current = onServicesUpdate;
+  }, [onStatusUpdate, onServicesUpdate]);
 
   const sessionId = session?.session_id ?? null;
 
   useEffect(() => {
-    setLogs([]);
-    setSelectedService("all");
     seenSeqRef.current = new Set();
 
     if (!sessionId) {
-      setWsState("idle");
       return;
     }
 
@@ -71,10 +71,15 @@ export function BuildLogViewer({
     let socket: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const connect = () => {
+    const connect = async () => {
       if (closedByEffect) return;
+      setLogs((prev) => (prev.length === 0 ? prev : []));
       setWsState("connecting");
-      const url = `${getApiWsBase()}/ws/sessions/${sessionId}/logs`;
+      const token = await requestWsToken(sessionId, ["stream"]);
+      if (closedByEffect) return;
+      const params = new URLSearchParams({ after_seq: "0" });
+      if (token) params.set("token", token);
+      const url = `${getApiWsBase()}/ws/sessions/${sessionId}/logs?${params.toString()}`;
       socket = new WebSocket(url);
 
       socket.onopen = () => {
@@ -123,7 +128,9 @@ export function BuildLogViewer({
       socket.onclose = () => {
         if (closedByEffect) return;
         setWsState("closed");
-        reconnectTimer = setTimeout(connect, 2000);
+        reconnectTimer = setTimeout(() => {
+          void connect();
+        }, 2000);
       };
 
       socket.onerror = () => {
@@ -131,7 +138,7 @@ export function BuildLogViewer({
       };
     };
 
-    connect();
+    void connect();
 
     return () => {
       closedByEffect = true;
@@ -149,22 +156,21 @@ export function BuildLogViewer({
     return Array.from(unique);
   }, [serviceNames]);
 
-  useEffect(() => {
-    if (selectedService !== "all" && !filterChips.includes(selectedService)) {
-      setSelectedService("all");
-    }
-  }, [filterChips, selectedService]);
+  const activeService =
+    selectedService === "all" || filterChips.includes(selectedService)
+      ? selectedService
+      : "all";
 
   const filteredLogs = useMemo(() => {
-    if (selectedService === "all") {
+    if (activeService === "all") {
       return logs;
     }
-    const target = selectedService.toLowerCase();
+    const target = activeService.toLowerCase();
     return logs.filter((entry) => {
       const match = entry.line.match(SERVICE_PREFIX_RE);
       return match !== null && match[1].toLowerCase() === target;
     });
-  }, [logs, selectedService]);
+  }, [logs, activeService]);
 
   useEffect(() => {
     if (!autoScroll || isCollapsed || !scrollContainerRef.current) return;

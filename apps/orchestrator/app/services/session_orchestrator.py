@@ -1,14 +1,18 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+import base64
 import json
-from pathlib import Path
-import re
+import logging
 import secrets
 import shutil
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import cast
+from urllib.parse import urlparse
 
 import docker
-from docker.errors import APIError
 import httpx
+from docker.errors import APIError
 from redis.asyncio import Redis
 
 from app.config import Settings
@@ -29,10 +33,12 @@ from app.schemas import (
     SandboxSession,
     SecurityPosture,
     ServiceHealth,
+    ServiceSpec,
     SessionAggregateStatus,
     SessionServicesResponse,
     TapEvent,
 )
+from app.services.backing_services import detect_backing_requirements
 from app.services.builder import (
     BuildError,
     build_fast_standard_image,
@@ -44,9 +50,10 @@ from app.services.builder import (
     build_with_nixpacks,
     can_use_fast_standard,
     inspect_nixpacks_plan,
+    select_prewarmed_base_image,
     shallow_clone_repo,
 )
-from app.services.detector import detect_stack
+from app.services.detector import BranchboxConfigError, detect_stack
 from app.services.diff_comparator import (
     DiffComparator,
     compare_tap_events,
@@ -58,15 +65,35 @@ from app.services.diff_comparator import (
 )
 from app.services.diff_service import get_branch_diff_summary, get_file_diff_contents
 from app.services.env_hydrator import hydrate_env_file, mask_secrets
-from app.services.github_service import check_repo_preflight, validate_branch_name
+from app.services.github_service import (
+    check_repo_preflight,
+    resolve_clone_source,
+    validate_branch_name,
+    verify_branches_exist,
+)
 from app.services.health_prober import (
     PolyglotStartupError,
     inspect_polyglot_health,
     upstream_port_redis_key,
 )
+from app.services.rate_limiter import ACTIVE_INSTANCES_SET_KEY
 from app.services.sandbox_manager import SandboxManager, SandboxStartupError
+from app.services.stream_service import (
+    StreamService,
+    stream_channel_name,
+    stream_history_redis_key,
+    stream_seq_redis_key,
+)
 
-TAG_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_-]+)\]\s*")
+logger = logging.getLogger("branchbox.orchestrator")
+
+
+class BranchRestartConflictError(RuntimeError):
+    """Raised when a branch restart is already in progress or invalid for current state."""
+
+
+class BranchRestartFailedError(RuntimeError):
+    """Raised when restarting a branch fails cleanly after marking state failed."""
 
 
 class SessionOrchestrator:
@@ -83,14 +110,32 @@ class SessionOrchestrator:
         self.redis = redis_client
         self.docker = docker_client
         self.sandbox_manager = sandbox_manager
+        self.stream_service = StreamService(settings=settings, redis_client=redis_client)
         self._build_semaphore = asyncio.Semaphore(settings.max_concurrent_builds)
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._session_tasks: dict[str, asyncio.Task[None]] = {}
         self._branch_tasks: dict[str, asyncio.Task[None]] = {}
         self._log_tasks: dict[str, asyncio.Task[None]] = {}
         self._health_tasks: dict[str, asyncio.Task[None]] = {}
+        self._restarting_instances: set[str] = set()
         self._comparators: dict[str, DiffComparator] = {}
         self._instance_secrets: dict[str, list[str]] = {}
+        self._metrics: dict[str, int] = {
+            "sessions_created": 0,
+            "builds_started": 0,
+            "builds_succeeded": 0,
+            "builds_failed": 0,
+            "restarts_succeeded": 0,
+            "restarts_failed": 0,
+            "sessions_deleted": 0,
+        }
+
+    def metrics_snapshot(self) -> dict[str, int]:
+        return {
+            **self._metrics,
+            "active_branch_tasks": len(self._branch_tasks),
+            "active_comparators": len(self._comparators),
+        }
 
     @staticmethod
     def session_key(session_id: str) -> str:
@@ -98,15 +143,15 @@ class SessionOrchestrator:
 
     @staticmethod
     def stream_channel(session_id: str) -> str:
-        return f"branchbox:stream:{session_id}"
+        return stream_channel_name(session_id)
 
     @staticmethod
     def stream_history_key(session_id: str) -> str:
-        return f"branchbox:stream_history:{session_id}"
+        return stream_history_redis_key(session_id)
 
     @staticmethod
     def stream_seq_key(session_id: str) -> str:
-        return f"branchbox:stream_seq:{session_id}"
+        return stream_seq_redis_key(session_id)
 
     @staticmethod
     def activity_key(session_id: str) -> str:
@@ -261,10 +306,11 @@ class SessionOrchestrator:
 
     async def _generate_unique_session_id(self) -> str:
         for _ in range(10):
-            candidate = secrets.token_hex(4)
+            # 128-bit cryptographic ID encoded as 26-char lowercase DNS-safe base32
+            candidate = base64.b32encode(secrets.token_bytes(16)).decode("ascii").rstrip("=").lower()
             if not await self.redis.exists(self.session_key(candidate)):
                 return candidate
-        return secrets.token_hex(4)
+        return base64.b32encode(secrets.token_bytes(16)).decode("ascii").rstrip("=").lower()
 
     @staticmethod
     def _compute_aggregate_status(instances: list[BranchInstance]) -> SessionAggregateStatus:
@@ -281,13 +327,6 @@ class SessionOrchestrator:
             return "partial"
         return "initializing"
 
-    @staticmethod
-    def _extract_service_tag(line: str, default: str = "system") -> str:
-        match = TAG_PREFIX_RE.match(line)
-        if match:
-            return match.group(1).lower()
-        return default
-
     async def publish_stream_event(
         self,
         session_id: str,
@@ -298,28 +337,14 @@ class SessionOrchestrator:
         payload: object,
         persist_history: bool = True,
     ) -> None:
-        seq = await self.redis.incr(self.stream_seq_key(session_id))
-        envelope = {
-            "type": event_type,
-            "branch": branch,
-            "service": service,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "payload": payload,
-            "seq": seq,
-        }
-        raw = json.dumps(envelope)
-        ttl = self.settings.session_redis_ttl_seconds
-        hist_key = self.stream_history_key(session_id)
-        max_items = self.settings.stream_history_limit
-
-        async with self.redis.pipeline(transaction=False) as pipe:
-            pipe.expire(self.stream_seq_key(session_id), ttl)
-            if persist_history:
-                pipe.rpush(hist_key, raw)
-                pipe.ltrim(hist_key, -max_items, -1)
-                pipe.expire(hist_key, ttl)
-            pipe.publish(self.stream_channel(session_id), raw)
-            await pipe.execute()
+        await self.stream_service.publish_stream_event(
+            session_id,
+            event_type=event_type,
+            branch=branch,
+            service=service,
+            payload=payload,
+            persist_history=persist_history,
+        )
 
     async def publish_log(
         self,
@@ -329,17 +354,15 @@ class SessionOrchestrator:
         *,
         default_service: str = "build",
     ) -> None:
-        service = self._extract_service_tag(line, default=default_service)
-        await self.publish_stream_event(
+        await self.stream_service.publish_log(
             session_id,
-            event_type="log",
-            branch=branch,
-            service=service,
-            payload=line,
+            branch,
+            line,
+            default_service=default_service,
         )
 
     async def _save_session(self, session: SandboxSession) -> None:
-        session.updated_at = datetime.now(timezone.utc).isoformat()
+        session.updated_at = datetime.now(UTC).isoformat()
         session.status = self._compute_aggregate_status(session.instances)
         key = self.session_key(session.session_id)
         async with self.redis.pipeline(transaction=False) as pipe:
@@ -367,6 +390,7 @@ class SessionOrchestrator:
         security_posture: SecurityPosture | None = None,
         resource_metrics: ResourceMetrics | None = None,
         error: str | None = None,
+        error_code: str | None = None,
     ) -> tuple[SandboxSession | None, BranchInstance | None]:
         lock = self._get_session_lock(session_id)
         async with lock:
@@ -409,6 +433,11 @@ class SessionOrchestrator:
                         updates["resource_metrics"] = resource_metrics
                     if error is not None:
                         updates["error"] = error
+                    if error_code is not None:
+                        updates["error_code"] = error_code
+                    eff_status = str(updates.get("status", inst.status))
+                    eff_cid = updates.get("container_id", inst.container_id)
+                    updates["terminal_available"] = (eff_status == "running" and bool(eff_cid))
                     target = inst.model_copy(update=updates)
                     session.instances[idx] = target
                     break
@@ -430,8 +459,9 @@ class SessionOrchestrator:
                     "branch_slug": target.branch_slug,
                     "status": target.status,
                     "commit_sha": target.commit_sha,
-                    "container_id": target.container_id,
-                    "network_name": target.network_name,
+                    "container_id": None,
+                    "network_name": "isolated",
+                    "terminal_available": target.terminal_available,
                     "preview_url": target.preview_url,
                     "ws_url": target.ws_url,
                     "secondary_urls": target.secondary_urls,
@@ -443,6 +473,7 @@ class SessionOrchestrator:
                     "max_expires_at": session.max_expires_at,
                     "extended_count": session.extended_count,
                     "error": target.error,
+                    "error_code": target.error_code,
                 },
             )
 
@@ -465,7 +496,14 @@ class SessionOrchestrator:
 
         return session, target
 
-    async def create_session(self, repo_url: str, branches: list[str], token: str | None = None) -> SandboxSession:
+    async def create_session(
+        self,
+        repo_url: str,
+        branches: list[str],
+        token: str | None = None,
+        *,
+        owner_id: str = "local",
+    ) -> SandboxSession:
         parsed = await check_repo_preflight(
             repo_url,
             sandbox_base_dir=self.settings.sandbox_base_dir,
@@ -475,9 +513,15 @@ class SessionOrchestrator:
             redis_client=self.redis,
         )
         clean_branches = [validate_branch_name(b) for b in branches]
+        await verify_branches_exist(
+            parsed,
+            clean_branches,
+            token=token or self.settings.github_token,
+            redis_client=self.redis,
+        )
 
         session_id = await self._generate_unique_session_id()
-        now_dt = datetime.now(timezone.utc)
+        now_dt = datetime.now(UTC)
         expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_idle_ttl_minutes)
         max_expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_max_lifetime_minutes)
         now_iso = now_dt.isoformat()
@@ -495,7 +539,7 @@ class SessionOrchestrator:
                 slug = f"{head[:-1]}{idx}-{sid}"
             used_slugs.add(slug)
             net_name = self.sandbox_manager.network_name(instance_id)
-            preview_url = f"{self.settings.public_scheme}://{slug}.{self.settings.branchbox_domain}"
+            preview_url = f"{self.settings.public_scheme}://{slug}.{self.settings.preview_domain}"
             instances.append(
                 BranchInstance(
                     instance_id=instance_id,
@@ -509,6 +553,7 @@ class SessionOrchestrator:
 
         session = SandboxSession(
             session_id=session_id,
+            owner_id=owner_id,
             repo_url=parsed.canonical_url,
             owner=parsed.owner,
             repo_name=parsed.repo,
@@ -526,6 +571,12 @@ class SessionOrchestrator:
         )
 
         await self._save_session(session)
+        if instances:
+            await cast(
+                Awaitable[int],
+                self.redis.sadd(ACTIVE_INSTANCES_SET_KEY, *(inst.instance_id for inst in instances)),
+            )
+        self._metrics["sessions_created"] += 1
         await self.redis.set(
             self.activity_key(session_id),
             now_iso,
@@ -574,8 +625,8 @@ class SessionOrchestrator:
                 diff.model_dump_json(),
                 ex=self.settings.diff_cache_ttl_seconds,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Background diff prefetch skipped for %s: %s", session.session_id, exc)
 
     async def add_branch_to_session(
         self,
@@ -585,6 +636,20 @@ class SessionOrchestrator:
         token: str | None = None,
     ) -> SandboxSession | None:
         clean_branch = validate_branch_name(branch)
+        existing_session = await self.get_session(session_id)
+        if existing_session is None:
+            return None
+        parsed_repo = resolve_clone_source(
+            existing_session.repo_url,
+            self.settings.sandbox_base_dir,
+            allow_local_fixtures=self.settings.allow_local_fixtures,
+        )
+        await verify_branches_exist(
+            parsed_repo,
+            [clean_branch],
+            token=token or self.settings.github_token,
+            redis_client=self.redis,
+        )
         lock = self._get_session_lock(session_id)
         new_inst: BranchInstance | None = None
 
@@ -612,7 +677,7 @@ class SessionOrchestrator:
                 slug = f"{head[:-1]}{idx}-{sid}"
 
             net_name = self.sandbox_manager.network_name(instance_id)
-            preview_url = f"{self.settings.public_scheme}://{slug}.{self.settings.branchbox_domain}"
+            preview_url = f"{self.settings.public_scheme}://{slug}.{self.settings.preview_domain}"
             new_inst = BranchInstance(
                 instance_id=instance_id,
                 branch_name=clean_branch,
@@ -625,6 +690,7 @@ class SessionOrchestrator:
             if session.compare_branch is None:
                 session.compare_branch = clean_branch
             await self._save_session(session)
+            await cast(Awaitable[int], self.redis.sadd(ACTIVE_INSTANCES_SET_KEY, new_inst.instance_id))
 
         assert new_inst is not None
         await self.publish_log(
@@ -644,8 +710,9 @@ class SessionOrchestrator:
                 "branch_slug": new_inst.branch_slug,
                 "status": new_inst.status,
                 "commit_sha": new_inst.commit_sha,
-                "container_id": new_inst.container_id,
-                "network_name": new_inst.network_name,
+                "container_id": None,
+                "network_name": "isolated",
+                "terminal_available": False,
                 "preview_url": new_inst.preview_url,
                 "ws_url": new_inst.ws_url,
                 "secondary_urls": new_inst.secondary_urls,
@@ -653,6 +720,7 @@ class SessionOrchestrator:
                 "resource_profile": new_inst.resource_profile,
                 "detected_stack": None,
                 "error": None,
+                "error_code": None,
             },
         )
 
@@ -670,14 +738,404 @@ class SessionOrchestrator:
         self._branch_tasks[new_inst.instance_id] = branch_task
         return session
 
+    async def _build_nixpacks_or_fast(
+        self,
+        *,
+        clone_dir: Path,
+        img_name: str,
+        stack: DetectedStack,
+        build_log: Callable[[str], Awaitable[None]],
+        sys_log: Callable[[str], Awaitable[None]],
+    ) -> None:
+        nix_start_cmd: str | None = None
+        nix_build_cmd: str | None = None
+        nix_pkgs: list[str] | None = None
+        primary_svc = stack.services[0] if len(stack.services) == 1 else None
+        if (
+            stack.source == "heuristic"
+            and not (clone_dir / "Procfile").is_file()
+            and primary_svc is not None
+        ):
+            if primary_svc.build_cmd and stack.has_go:
+                nix_build_cmd = primary_svc.build_cmd
+                nix_start_cmd = primary_svc.cmd
+            elif stack.has_python:
+                nix_start_cmd = primary_svc.cmd
+
+        built_fast = False
+        if can_use_fast_standard(clone_dir, stack):
+            fast_cmd = nix_start_cmd or (stack.services[0].cmd if stack.services else "")
+            if fast_cmd:
+                try:
+                    await build_fast_standard_image(
+                        clone_dir=clone_dir,
+                        image_name=img_name,
+                        stack=stack,
+                        start_cmd=fast_cmd,
+                        docker_buildkit=self.settings.docker_buildkit,
+                        log_cb=build_log,
+                        timeout_seconds=self.settings.build_timeout_seconds,
+                        docker_client=self.docker,
+                        build_worker_url=self.settings.build_worker_url,
+                        build_worker_token=self.settings.build_worker_token,
+                        require_build_worker=self.settings.require_build_worker,
+                    )
+                    built_fast = True
+                except BuildError as fast_exc:
+                    await sys_log(
+                        f"[fast-build] Slim build fell back to Nixpacks ({fast_exc})"
+                    )
+
+        if not built_fast:
+            plan = await inspect_nixpacks_plan(clone_dir)
+            nix_provider = str(
+                (plan.get("variables") or {}).get("NIXPACKS_METADATA", "")
+            ).strip().lower()
+            if (
+                nix_start_cmd
+                and any(tok in nix_start_cmd for tok in ("python", "uvicorn", "gunicorn"))
+                and nix_provider not in {"", "python"}
+            ):
+                await sys_log(
+                    f"[nixpacks] Ignoring Python start_cmd '{nix_start_cmd}' because Nixpacks detected provider '{nix_provider}'"
+                )
+                nix_start_cmd = None
+            elif (
+                nix_start_cmd
+                and not nix_provider
+                and any(tok in nix_start_cmd for tok in ("python", "uvicorn", "gunicorn"))
+            ):
+                nix_pkgs = ["python3"]
+
+            await build_with_nixpacks(
+                clone_dir=clone_dir,
+                image_name=img_name,
+                docker_buildkit=self.settings.docker_buildkit,
+                log_cb=build_log,
+                start_cmd=nix_start_cmd,
+                build_cmd=nix_build_cmd,
+                pkgs=nix_pkgs,
+                timeout_seconds=self.settings.build_timeout_seconds,
+                build_worker_url=self.settings.build_worker_url,
+                build_worker_token=self.settings.build_worker_token,
+                require_build_worker=self.settings.require_build_worker,
+            )
+
+    @staticmethod
+    def _find_static_fallback_root(clone_dir: Path) -> str | None:
+        for candidate in (".", "public", "dist", "build", "out", "docs", "www", "web"):
+            target = clone_dir / candidate / "index.html" if candidate != "." else clone_dir / "index.html"
+            if target.is_file():
+                return candidate
+        return None
+
+    async def _sync_stack_state(
+        self,
+        *,
+        session_id: str,
+        instance_id: str,
+        branch_slug: str,
+        stack: DetectedStack,
+        hydrated_vars: dict[str, str],
+    ) -> tuple[DetectedStack, dict[str, str], dict[str, str], str | None]:
+        if hydrated_vars:
+            stack = stack.model_copy(
+                update={
+                    "has_env_example": True,
+                    "hydrated_env_keys": sorted(hydrated_vars.keys()),
+                }
+            )
+        secondary_urls, public_env = self.sandbox_manager.compute_secondary_routes(branch_slug, stack)
+        ws_url = secondary_urls.get("ws") or secondary_urls.get("mqtt_ws")
+        initial_services = [
+            ServiceHealth(
+                name=svc.name,
+                state="STARTING",
+                port=svc.port,
+                is_primary_web=svc.is_primary_web,
+            )
+            for svc in stack.services
+        ]
+        await self._mutate_instance(
+            session_id,
+            instance_id,
+            mode=stack.mode,
+            resource_profile=stack.resource_profile,
+            detected_stack=stack,
+            secondary_urls=secondary_urls,
+            ws_url=ws_url,
+            services=initial_services,
+        )
+        return stack, secondary_urls, public_env, ws_url
+
+    async def _build_single_stack(
+        self,
+        *,
+        clone_dir: Path,
+        img_name: str,
+        stack: DetectedStack,
+        public_env: dict[str, str],
+        build_log: Callable[[str], Awaitable[None]],
+        sys_log: Callable[[str], Awaitable[None]],
+    ) -> None:
+        await sys_log(f"[branchbox] Stage: building {stack.mode} image {img_name}")
+
+        if stack.mode == "polyglot_supervisor":
+            try:
+                await build_polyglot_image(
+                    clone_dir=clone_dir,
+                    image_name=img_name,
+                    stack=stack,
+                    build_args=public_env,
+                    docker_buildkit=self.settings.docker_buildkit,
+                    log_cb=build_log,
+                    timeout_seconds=self.settings.build_timeout_seconds,
+                    docker_client=self.docker,
+                    build_worker_url=self.settings.build_worker_url,
+                    build_worker_token=self.settings.build_worker_token,
+                    require_build_worker=self.settings.require_build_worker,
+                )
+            except BuildError as exc:
+                prewarmed = await asyncio.to_thread(select_prewarmed_base_image, stack, self.docker)
+                if prewarmed is None:
+                    raise
+                await sys_log(
+                    f"[polyglot] Pre-warmed build failed ({exc}); retrying cold Python {stack.python_version_hint} build..."
+                )
+                await build_polyglot_image(
+                    clone_dir=clone_dir,
+                    image_name=img_name,
+                    stack=stack,
+                    build_args=public_env,
+                    docker_buildkit=self.settings.docker_buildkit,
+                    log_cb=build_log,
+                    timeout_seconds=self.settings.build_timeout_seconds,
+                    docker_client=self.docker,
+                    force_cold=True,
+                    build_worker_url=self.settings.build_worker_url,
+                    build_worker_token=self.settings.build_worker_token,
+                    require_build_worker=self.settings.require_build_worker,
+                )
+        elif stack.mode == "static_html":
+            await build_static_html_image(
+                clone_dir=clone_dir,
+                image_name=img_name,
+                stack=stack,
+                docker_buildkit=self.settings.docker_buildkit,
+                log_cb=build_log,
+                timeout_seconds=self.settings.build_timeout_seconds,
+                build_worker_url=self.settings.build_worker_url,
+                build_worker_token=self.settings.build_worker_token,
+                require_build_worker=self.settings.require_build_worker,
+            )
+        elif stack.mode == "native_dockerfile":
+            await build_native_dockerfile_image(
+                clone_dir=clone_dir,
+                image_name=img_name,
+                stack=stack,
+                build_args=public_env,
+                docker_buildkit=self.settings.docker_buildkit,
+                log_cb=build_log,
+                timeout_seconds=self.settings.build_timeout_seconds,
+                build_worker_url=self.settings.build_worker_url,
+                build_worker_token=self.settings.build_worker_token,
+                require_build_worker=self.settings.require_build_worker,
+            )
+        elif stack.mode == "recipe":
+            await build_recipe_image(
+                clone_dir=clone_dir,
+                image_name=img_name,
+                stack=stack,
+                docker_buildkit=self.settings.docker_buildkit,
+                log_cb=build_log,
+                timeout_seconds=self.settings.build_timeout_seconds,
+                docker_client=self.docker,
+                build_worker_url=self.settings.build_worker_url,
+                build_worker_token=self.settings.build_worker_token,
+                require_build_worker=self.settings.require_build_worker,
+            )
+        else:
+            await self._build_nixpacks_or_fast(
+                clone_dir=clone_dir,
+                img_name=img_name,
+                stack=stack,
+                build_log=build_log,
+                sys_log=sys_log,
+            )
+
+    async def _build_with_fallbacks(
+        self,
+        *,
+        session_id: str,
+        instance_id: str,
+        branch_name: str,
+        branch_slug: str,
+        clone_dir: Path,
+        img_name: str,
+        stack: DetectedStack,
+        secondary_urls: dict[str, str],
+        public_env: dict[str, str],
+        ws_url: str | None,
+        hydrated_vars: dict[str, str],
+        build_log: Callable[[str], Awaitable[None]],
+        sys_log: Callable[[str], Awaitable[None]],
+    ) -> tuple[DetectedStack, dict[str, str], dict[str, str], str | None]:
+        try:
+            await self._build_single_stack(
+                clone_dir=clone_dir,
+                img_name=img_name,
+                stack=stack,
+                public_env=public_env,
+                build_log=build_log,
+                sys_log=sys_log,
+            )
+            return stack, secondary_urls, public_env, ws_url
+        except BuildError as primary_exc:
+            # 1. If native Dockerfile failed, re-detect without root Dockerfile and build via auto-stack
+            if stack.mode == "native_dockerfile":
+                await sys_log(
+                    f"[dockerfile] Native Dockerfile build failed ({primary_exc}); "
+                    "falling back to BranchBox auto-detected runtime..."
+                )
+                fb_stack = await asyncio.to_thread(
+                    detect_stack,
+                    clone_dir,
+                    allow_native_dockerfile=False,
+                )
+                fb_stack, secondary_urls, public_env, ws_url = await self._sync_stack_state(
+                    session_id=session_id,
+                    instance_id=instance_id,
+                    branch_slug=branch_slug,
+                    stack=fb_stack,
+                    hydrated_vars=hydrated_vars,
+                )
+                return await self._build_with_fallbacks(
+                    session_id=session_id,
+                    instance_id=instance_id,
+                    branch_name=branch_name,
+                    branch_slug=branch_slug,
+                    clone_dir=clone_dir,
+                    img_name=img_name,
+                    stack=fb_stack,
+                    secondary_urls=secondary_urls,
+                    public_env=public_env,
+                    ws_url=ws_url,
+                    hydrated_vars=hydrated_vars,
+                    build_log=build_log,
+                    sys_log=sys_log,
+                )
+
+            # 2. If recipe or polyglot failed, fall back to Nixpacks (primary web dir or repo root)
+            if stack.mode in {"recipe", "polyglot_supervisor"}:
+                await sys_log(
+                    f"[{stack.mode}] Build failed ({primary_exc}); falling back to Nixpacks..."
+                )
+                nix_target = clone_dir
+                if stack.mode == "polyglot_supervisor" and stack.has_node and stack.node_workdir not in {"", "."}:
+                    cand_dir = clone_dir / stack.node_workdir
+                    if cand_dir.is_dir():
+                        nix_target = cand_dir
+                nix_stack = stack.model_copy(
+                    update={
+                        "mode": "nixpacks",
+                        "primary_web_port": 3000,
+                        "secondary_http_port": None,
+                        "secondary_ws_port": None,
+                        "mqtt_ws_port": None,
+                        "services": [
+                            ServiceSpec(
+                                name="app",
+                                cmd="nixpacks-start",
+                                cwd="/app",
+                                port=3000,
+                                priority=40,
+                                is_primary_web=True,
+                                kind="custom",
+                            )
+                        ],
+                    }
+                )
+                nix_stack, secondary_urls, public_env, ws_url = await self._sync_stack_state(
+                    session_id=session_id,
+                    instance_id=instance_id,
+                    branch_slug=branch_slug,
+                    stack=nix_stack,
+                    hydrated_vars=hydrated_vars,
+                )
+                try:
+                    await build_with_nixpacks(
+                        clone_dir=nix_target,
+                        image_name=img_name,
+                        docker_buildkit=self.settings.docker_buildkit,
+                        log_cb=build_log,
+                        timeout_seconds=self.settings.build_timeout_seconds,
+                        build_worker_url=self.settings.build_worker_url,
+                        build_worker_token=self.settings.build_worker_token,
+                        require_build_worker=self.settings.require_build_worker,
+                    )
+                    return nix_stack, secondary_urls, public_env, ws_url
+                except BuildError as nix_exc:
+                    primary_exc = nix_exc
+
+            # 3. Last-resort static HTML fallback if index.html exists
+            if stack.mode != "static_html":
+                static_root = self._find_static_fallback_root(clone_dir)
+                if static_root is not None:
+                    await sys_log(
+                        f"[fallback] Build failed ({primary_exc}); falling back to static nginx serve (root={static_root})..."
+                    )
+                    static_stack = stack.model_copy(
+                        update={
+                            "mode": "static_html",
+                            "source": "static_html",
+                            "static_root": static_root,
+                            "primary_web_port": 3000,
+                            "secondary_http_port": None,
+                            "secondary_ws_port": None,
+                            "mqtt_ws_port": None,
+                            "services": [
+                                ServiceSpec(
+                                    name="nginx",
+                                    cmd="nginx -g 'daemon off;'",
+                                    cwd="/app",
+                                    port=3000,
+                                    priority=40,
+                                    is_primary_web=True,
+                                    kind="static_web",
+                                )
+                            ],
+                        }
+                    )
+                    static_stack, secondary_urls, public_env, ws_url = await self._sync_stack_state(
+                        session_id=session_id,
+                        instance_id=instance_id,
+                        branch_slug=branch_slug,
+                        stack=static_stack,
+                        hydrated_vars=hydrated_vars,
+                    )
+                    await build_static_html_image(
+                        clone_dir=clone_dir,
+                        image_name=img_name,
+                        stack=static_stack,
+                        docker_buildkit=self.settings.docker_buildkit,
+                        log_cb=build_log,
+                        timeout_seconds=self.settings.build_timeout_seconds,
+                        build_worker_url=self.settings.build_worker_url,
+                        build_worker_token=self.settings.build_worker_token,
+                        require_build_worker=self.settings.require_build_worker,
+                    )
+                    return static_stack, secondary_urls, public_env, ws_url
+
+            raise primary_exc
+
     async def _run_session(self, session: SandboxSession) -> None:
         try:
             coros = [self._provision_branch(session, inst) for inst in session.instances]
             tasks = [
                 asyncio.create_task(coro, name=f"branchbox-branch-{inst.instance_id}")
-                for coro, inst in zip(coros, session.instances)
+                for coro, inst in zip(coros, session.instances, strict=True)
             ]
-            for task, inst in zip(tasks, session.instances):
+            for task, inst in zip(tasks, session.instances, strict=True):
                 self._branch_tasks[inst.instance_id] = task
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
@@ -702,6 +1160,7 @@ class SessionOrchestrator:
             await self.publish_log(session_id, branch_name, safe_line, default_service="branchbox")
 
         try:
+            self._metrics["builds_started"] += 1
             # Clone & detect concurrently before acquiring the build slot semaphore
             await self._mutate_instance(session_id, instance_id, status="cloning")
             await sys_log(f"[branchbox] Stage: cloning {session.owner}/{session.repo_name} ({branch_name})")
@@ -714,16 +1173,21 @@ class SessionOrchestrator:
             )
             await self._mutate_instance(session_id, instance_id, commit_sha=commit_sha)
 
-            hydration = await asyncio.to_thread(hydrate_env_file, clone_dir)
+            hydration = await asyncio.to_thread(hydrate_env_file, clone_dir, write_file=False)
             if hydration.secret_values:
                 self._instance_secrets[instance_id] = hydration.secret_values
-            if hydration.created_env_file:
+            if hydration.hydrated_vars:
                 await sys_log(
-                    f"[env] Hydrated .env from {hydration.source_file}: "
-                    f"{', '.join(hydration.masked_summary)}"
+                    f"[env] Prepared {len(hydration.hydrated_vars)} runtime env keys from {hydration.source_file} "
+                    f"(injected at container start, excluded from image build): {', '.join(hydration.masked_summary)}"
                 )
 
             stack = await asyncio.to_thread(detect_stack, clone_dir)
+            backing_reqs = await asyncio.to_thread(
+                detect_backing_requirements,
+                clone_dir,
+                hydration.hydrated_vars,
+            )
             if hydration.hydrated_vars:
                 stack = stack.model_copy(
                     update={
@@ -769,116 +1233,21 @@ class SessionOrchestrator:
 
             async with self._build_semaphore:
                 await self._mutate_instance(session_id, instance_id, status="building")
-                await sys_log(f"[branchbox] Stage: building {stack.mode} image {img_name}")
-
-                if stack.mode == "polyglot_supervisor":
-                    await build_polyglot_image(
-                        clone_dir=clone_dir,
-                        image_name=img_name,
-                        stack=stack,
-                        build_args=public_env,
-                        docker_buildkit=self.settings.docker_buildkit,
-                        log_cb=build_log,
-                        timeout_seconds=self.settings.build_timeout_seconds,
-                        docker_client=self.docker,
-                    )
-                elif stack.mode == "static_html":
-                    await build_static_html_image(
-                        clone_dir=clone_dir,
-                        image_name=img_name,
-                        stack=stack,
-                        docker_buildkit=self.settings.docker_buildkit,
-                        log_cb=build_log,
-                        timeout_seconds=self.settings.build_timeout_seconds,
-                    )
-                elif stack.mode == "native_dockerfile":
-                    await build_native_dockerfile_image(
-                        clone_dir=clone_dir,
-                        image_name=img_name,
-                        stack=stack,
-                        build_args=public_env,
-                        docker_buildkit=self.settings.docker_buildkit,
-                        log_cb=build_log,
-                        timeout_seconds=self.settings.build_timeout_seconds,
-                    )
-                elif stack.mode == "recipe":
-                    await build_recipe_image(
-                        clone_dir=clone_dir,
-                        image_name=img_name,
-                        stack=stack,
-                        docker_buildkit=self.settings.docker_buildkit,
-                        log_cb=build_log,
-                        timeout_seconds=self.settings.build_timeout_seconds,
-                        docker_client=self.docker,
-                    )
-                else:
-                    nix_start_cmd: str | None = None
-                    nix_build_cmd: str | None = None
-                    nix_pkgs: list[str] | None = None
-                    primary_svc = stack.services[0] if len(stack.services) == 1 else None
-                    if (
-                        stack.source == "heuristic"
-                        and not (clone_dir / "Procfile").is_file()
-                        and primary_svc is not None
-                    ):
-                        if primary_svc.build_cmd and stack.has_go:
-                            nix_build_cmd = primary_svc.build_cmd
-                            nix_start_cmd = primary_svc.cmd
-                        elif stack.has_python:
-                            nix_start_cmd = primary_svc.cmd
-
-                    built_fast = False
-                    if can_use_fast_standard(clone_dir, stack):
-                        fast_cmd = nix_start_cmd or (stack.services[0].cmd if stack.services else "")
-                        if fast_cmd:
-                            try:
-                                await build_fast_standard_image(
-                                    clone_dir=clone_dir,
-                                    image_name=img_name,
-                                    stack=stack,
-                                    start_cmd=fast_cmd,
-                                    docker_buildkit=self.settings.docker_buildkit,
-                                    log_cb=build_log,
-                                    timeout_seconds=self.settings.build_timeout_seconds,
-                                    docker_client=self.docker,
-                                )
-                                built_fast = True
-                            except BuildError as fast_exc:
-                                await sys_log(
-                                    f"[fast-build] Slim build fell back to Nixpacks ({fast_exc})"
-                                )
-
-                    if not built_fast:
-                        plan = await inspect_nixpacks_plan(clone_dir)
-                        nix_provider = str(
-                            (plan.get("variables") or {}).get("NIXPACKS_METADATA", "")
-                        ).strip().lower()
-                        if (
-                            nix_start_cmd
-                            and any(tok in nix_start_cmd for tok in ("python", "uvicorn", "gunicorn"))
-                            and nix_provider not in {"", "python"}
-                        ):
-                            await sys_log(
-                                f"[nixpacks] Ignoring Python start_cmd '{nix_start_cmd}' because Nixpacks detected provider '{nix_provider}'"
-                            )
-                            nix_start_cmd = None
-                        elif (
-                            nix_start_cmd
-                            and not nix_provider
-                            and any(tok in nix_start_cmd for tok in ("python", "uvicorn", "gunicorn"))
-                        ):
-                            nix_pkgs = ["python3"]
-
-                        await build_with_nixpacks(
-                            clone_dir=clone_dir,
-                            image_name=img_name,
-                            docker_buildkit=self.settings.docker_buildkit,
-                            log_cb=build_log,
-                            start_cmd=nix_start_cmd,
-                            build_cmd=nix_build_cmd,
-                            pkgs=nix_pkgs,
-                            timeout_seconds=self.settings.build_timeout_seconds,
-                        )
+                stack, secondary_urls, public_env, ws_url = await self._build_with_fallbacks(
+                    session_id=session_id,
+                    instance_id=instance_id,
+                    branch_name=branch_name,
+                    branch_slug=branch_slug,
+                    clone_dir=clone_dir,
+                    img_name=img_name,
+                    stack=stack,
+                    secondary_urls=secondary_urls,
+                    public_env=public_env,
+                    ws_url=ws_url,
+                    hydrated_vars=hydration.hydrated_vars,
+                    build_log=build_log,
+                    sys_log=sys_log,
+                )
 
             # Build semaphore released; start container, probe health, and stream logs in parallel!
             await self._mutate_instance(session_id, instance_id, status="starting")
@@ -886,6 +1255,7 @@ class SessionOrchestrator:
                 f"[branchbox] Stage: starting isolated container on {instance.network_name} (internal=True) -> {instance.preview_url}"
             )
 
+            backing_notes: list[str] = []
             container_id, net_name, tap_container_id, tap_port_map, posture = (
                 await self.sandbox_manager.start_branch_container(
                     session_id=session_id,
@@ -898,9 +1268,13 @@ class SessionOrchestrator:
                     secondary_urls=secondary_urls,
                     public_env=public_env,
                     hydrated_env=hydration.hydrated_vars,
+                    backing_reqs=backing_reqs,
+                    backing_notes_out=backing_notes,
                 )
             )
             started_container_id = container_id
+            for note in backing_notes:
+                await sys_log(f"[backing] {note}")
             await sys_log(
                 f"[security] runtime={posture.runtime} gvisor={posture.gvisor_enforced} "
                 f"internal_net=true egress_blocked=true ro_rootfs=true cap_drop=ALL "
@@ -942,12 +1316,14 @@ class SessionOrchestrator:
                 services=final_services,
                 detected_upstream_port=detected_port,
             )
+            self._metrics["builds_succeeded"] += 1
             if stack.mode == "polyglot_supervisor":
                 self._start_health_watcher(session_id, instance_id, branch_name, branch_slug, container_id, stack)
 
             await sys_log(f"[branchbox] Branch '{branch_name}' running at {instance.preview_url}")
 
         except asyncio.CancelledError:
+            await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
             try:
                 current = await self.get_session(session_id)
                 if current is not None and current.status != "stopped":
@@ -956,15 +1332,41 @@ class SessionOrchestrator:
                         instance_id,
                         status="failed",
                         error="Branch provisioning cancelled while orchestrator shut down. Click Relaunch Repo to retry.",
+                        error_code="cancelled",
                         container_id="",
                         tap_container_id="",
                     )
                 await sys_log(f"[branchbox] Branch '{branch_name}' provisioning cancelled.")
-            except Exception:
-                pass
+            except Exception as cancel_exc:
+                logger.debug("Ignoring cancellation cleanup error for %s: %s", instance_id, cancel_exc)
             raise
+        except BranchboxConfigError as cfg_exc:
+            self._metrics["builds_failed"] += 1
+            await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
+            err_msg = str(cfg_exc)
+            await self._mutate_instance(
+                session_id,
+                instance_id,
+                status="failed",
+                error=err_msg,
+                error_code="invalid_config",
+                container_id="",
+                tap_container_id="",
+            )
+            await sys_log(f"[branchbox] CONFIG ERROR: {err_msg}")
+            self._instance_secrets.pop(instance_id, None)
         except (BuildError, SandboxStartupError, PolyglotStartupError, APIError, Exception) as exc:
+            self._metrics["builds_failed"] += 1
+            await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
             err_msg = str(exc) or exc.__class__.__name__
+            if isinstance(exc, BuildError):
+                err_code = "build_failed"
+            elif isinstance(exc, (SandboxStartupError, PolyglotStartupError)):
+                err_code = "startup_failed"
+            elif isinstance(exc, APIError):
+                err_code = "docker_error"
+            else:
+                err_code = "provision_failed"
             if started_container_id:
                 await self.sandbox_manager.remove_container_if_exists(
                     self.sandbox_manager.tap_container_name(instance_id)
@@ -976,6 +1378,7 @@ class SessionOrchestrator:
                 instance_id,
                 status="failed",
                 error=err_msg,
+                error_code=err_code,
                 container_id="",
                 tap_container_id="",
             )
@@ -1008,45 +1411,15 @@ class SessionOrchestrator:
         branch_name: str,
         container_id: str,
     ) -> None:
-        proc: asyncio.subprocess.Process | None = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "docker",
-                "logs",
-                "-f",
-                "--tail",
-                "100",
-                container_id,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=1024 * 1024,
+            await self.stream_service.stream_container_logs(
+                docker_client=self.docker,
+                session_id=session_id,
+                instance_id=instance_id,
+                branch_name=branch_name,
+                container_id=container_id,
+                secrets_getter=lambda iid: self._instance_secrets.get(iid, ()),
             )
-
-            async def forward(stream: asyncio.StreamReader | None) -> None:
-                if stream is None:
-                    return
-                while True:
-                    chunk = await stream.readline()
-                    if not chunk:
-                        break
-                    line = chunk.decode("utf-8", errors="replace").rstrip("\r\n")
-                    if line:
-                        safe_line = mask_secrets(line, self._instance_secrets.get(instance_id, ()))
-                        await self.publish_log(session_id, branch_name, safe_line, default_service="runtime")
-
-            await asyncio.gather(forward(proc.stdout), forward(proc.stderr))
-            await proc.wait()
-        except asyncio.CancelledError:
-            if proc is not None and proc.returncode is None:
-                proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-            raise
-        except Exception:
-            pass
         finally:
             self._log_tasks.pop(instance_id, None)
 
@@ -1064,7 +1437,7 @@ class SessionOrchestrator:
             existing.cancel()
 
         cname = self.sandbox_manager.container_name(instance_id)
-        host_header = f"{branch_slug}.{self.settings.branchbox_domain}"
+        host_header = f"{branch_slug}.{self.settings.preview_domain}"
 
         async def _watch() -> None:
             last_key = ""
@@ -1085,9 +1458,27 @@ class SessionOrchestrator:
                                 redis_client=self.redis,
                                 instance_id=instance_id,
                             )
-                        except PolyglotStartupError:
+                        except PolyglotStartupError as exc:
+                            await self.record_container_exit(
+                                session_id,
+                                instance_id,
+                                branch_name,
+                                branch_slug,
+                                role="app",
+                                exit_code=None,
+                                reason=str(exc),
+                            )
                             break
                         if c_status != "running":
+                            await self.record_container_exit(
+                                session_id,
+                                instance_id,
+                                branch_name,
+                                branch_slug,
+                                role="app",
+                                exit_code=None,
+                                reason=f"Container transitioned to '{c_status}'",
+                            )
                             break
                         snap = "|".join(f"{h.name}:{h.state}:{h.port_open}:{h.http_ok}" for h in health)
                         if snap != last_key:
@@ -1095,12 +1486,73 @@ class SessionOrchestrator:
                             await self._mutate_instance(session_id, instance_id, services=health)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Health watcher error for %s: %s", instance_id, exc)
             finally:
                 self._health_tasks.pop(instance_id, None)
 
         self._health_tasks[instance_id] = asyncio.create_task(_watch(), name=f"branchbox-health-{instance_id}")
+
+    async def record_container_exit(
+        self,
+        session_id: str,
+        instance_id: str,
+        branch_name: str,
+        branch_slug: str,
+        *,
+        role: str = "app",
+        exit_code: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        if instance_id in self._restarting_instances:
+            return
+        detail = reason or (
+            f"Sandbox {role} container exited unexpectedly"
+            + (f" (exit code {exit_code})" if exit_code is not None else "")
+            + "."
+        )
+        lock = self._get_session_lock(session_id)
+        async with lock:
+            session = await self.get_session(session_id)
+            if session is None or session.status == "stopped":
+                return
+            changed = False
+            for idx, inst in enumerate(session.instances):
+                if inst.instance_id == instance_id and inst.status in {"starting", "running"}:
+                    updates: dict[str, object] = {
+                        "status": "failed",
+                        "error": detail,
+                        "error_code": "container_exited",
+                        "terminal_available": False,
+                    }
+                    if role == "app":
+                        updates["container_id"] = None
+                    else:
+                        updates["tap_container_id"] = None
+                    session.instances[idx] = inst.model_copy(update=updates)
+                    changed = True
+                    break
+            if changed:
+                await self._save_session(session)
+
+        if changed:
+            await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
+            await self.publish_log(session_id, branch_name, f"[branchbox] ERROR: {detail}", default_service="runtime")
+            await self.publish_stream_event(
+                session_id,
+                event_type="status",
+                branch=branch_name,
+                service=None,
+                payload={
+                    "session_status": session.status if session else "failed",
+                    "instance_id": instance_id,
+                    "branch_slug": branch_slug,
+                    "status": "failed",
+                    "terminal_available": False,
+                    "error": detail,
+                    "error_code": "container_exited",
+                },
+            )
 
     async def get_session(self, session_id: str) -> SandboxSession | None:
         raw = await self.redis.get(self.session_key(session_id))
@@ -1108,16 +1560,25 @@ class SessionOrchestrator:
             return None
         return SandboxSession.model_validate_json(raw)
 
-    async def list_sessions(self) -> list[SandboxSession]:
+    async def list_sessions(
+        self,
+        *,
+        owner_id: str | None = None,
+        is_admin: bool = False,
+    ) -> list[SandboxSession]:
         sessions: list[SandboxSession] = []
         async for key in self.redis.scan_iter(match="branchbox:session:*"):
             raw = await self.redis.get(key)
             if not raw:
                 continue
             try:
-                sessions.append(SandboxSession.model_validate_json(raw))
-            except Exception:
+                session = SandboxSession.model_validate_json(raw)
+            except Exception as exc:
+                logger.warning("Skipping corrupt session record %s: %s", key, exc)
                 continue
+            if owner_id is not None and not is_admin and session.owner_id != owner_id:
+                continue
+            sessions.append(session)
         active = sorted(
             (s for s in sessions if s.status != "stopped"),
             key=lambda s: s.created_at,
@@ -1144,7 +1605,7 @@ class SessionOrchestrator:
                 and inst.detected_stack
             ):
                 try:
-                    async with httpx.AsyncClient(timeout=2.0, follow_redirects=False, verify=False) as client:
+                    async with httpx.AsyncClient(timeout=2.0, follow_redirects=False) as client:
                         _, live_svcs, _, _, _ = await inspect_polyglot_health(
                             docker_client=self.docker,
                             container_id=inst.container_id,
@@ -1153,14 +1614,14 @@ class SessionOrchestrator:
                             traefik_api_url=self.settings.traefik_api_url,
                             traefik_proxy_url=self.settings.traefik_proxy_url,
                             router_name=self.sandbox_manager.container_name(inst.instance_id),
-                            host_header=f"{inst.branch_slug}.{self.settings.branchbox_domain}",
+                            host_header=f"{inst.branch_slug}.{self.settings.preview_domain}",
                             redis_client=self.redis,
                             instance_id=inst.instance_id,
                         )
                     await self._mutate_instance(session_id, inst.instance_id, services=live_svcs)
                     inst = inst.model_copy(update={"services": live_svcs})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Live polyglot inspection failed for %s: %s", inst.instance_id, exc)
             updated_instances.append(inst)
 
         primary = updated_instances[0]
@@ -1181,12 +1642,21 @@ class SessionOrchestrator:
         session = await self.get_session(session_id)
         if session is None:
             return None
+        if session.status == "stopped":
+            raise BranchRestartConflictError("Cannot restart a branch in a stopped session.")
 
         target = next((i for i in session.instances if i.branch_slug == branch_slug), None)
         if target is None or not target.container_id:
             return None
+        if target.instance_id in self._restarting_instances:
+            raise BranchRestartConflictError(f"Restart already in progress for branch '{target.branch_name}'.")
+        if target.status not in {"running", "failed"}:
+            raise BranchRestartConflictError(
+                f"Cannot restart branch '{target.branch_name}' while status is '{target.status}'."
+            )
 
         stack = target.detected_stack or DetectedStack()
+        self._restarting_instances.add(target.instance_id)
 
         async def sys_log(line: str) -> None:
             await self.publish_log(session_id, target.branch_name, line, default_service="branchbox")
@@ -1194,31 +1664,51 @@ class SessionOrchestrator:
         async def _on_svc_update(svc_list: list[ServiceHealth]) -> None:
             await self._mutate_instance(session_id, target.instance_id, services=svc_list)
 
-        await self._mutate_instance(session_id, target.instance_id, status="starting", error="")
-        services = await self.sandbox_manager.restart_branch_container(
-            instance_id=target.instance_id,
-            container_id=target.container_id,
-            branch_slug=target.branch_slug,
-            stack=stack,
-            on_services_update=_on_svc_update,
-            log_cb=sys_log,
-            redis_client=self.redis,
-        )
-        await self._mutate_instance(
-            session_id,
-            target.instance_id,
-            status="running",
-            services=services,
-        )
-        return RestartBranchResponse(
-            session_id=session_id,
-            instance_id=target.instance_id,
-            branch_name=target.branch_name,
-            branch_slug=target.branch_slug,
-            status="running",
-            services=services,
-            message=f"Branch '{target.branch_name}' restarted cleanly.",
-        )
+        try:
+            await self._mutate_instance(session_id, target.instance_id, status="starting", error="", error_code="")
+            services = await self.sandbox_manager.restart_branch_container(
+                instance_id=target.instance_id,
+                container_id=target.container_id,
+                branch_slug=target.branch_slug,
+                stack=stack,
+                on_services_update=_on_svc_update,
+                log_cb=sys_log,
+                redis_client=self.redis,
+            )
+            await cast(Awaitable[int], self.redis.sadd(ACTIVE_INSTANCES_SET_KEY, target.instance_id))
+            await self._mutate_instance(
+                session_id,
+                target.instance_id,
+                status="running",
+                services=services,
+                error="",
+                error_code="",
+            )
+            self._metrics["restarts_succeeded"] += 1
+            return RestartBranchResponse(
+                session_id=session_id,
+                instance_id=target.instance_id,
+                branch_name=target.branch_name,
+                branch_slug=target.branch_slug,
+                status="running",
+                services=services,
+                message=f"Branch '{target.branch_name}' restarted cleanly.",
+            )
+        except Exception as exc:
+            self._metrics["restarts_failed"] += 1
+            err_msg = str(exc) or exc.__class__.__name__
+            await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, target.instance_id))
+            await self._mutate_instance(
+                session_id,
+                target.instance_id,
+                status="failed",
+                error=err_msg,
+                error_code="restart_failed",
+            )
+            await sys_log(f"[branchbox] ERROR: Restart failed: {err_msg}")
+            raise BranchRestartFailedError(err_msg) from exc
+        finally:
+            self._restarting_instances.discard(target.instance_id)
 
     async def get_diff_summary(
         self,
@@ -1302,21 +1792,19 @@ class SessionOrchestrator:
         )
 
     async def get_stream_history(self, session_id: str) -> list[str]:
-        return await self.redis.lrange(self.stream_history_key(session_id), 0, -1)
+        return await cast(Awaitable[list[str]], self.redis.lrange(self.stream_history_key(session_id), 0, -1))
 
-    async def get_stream_logs_after(self, session_id: str, after_seq: int = 0) -> list[dict[str, object]]:
-        raw_items = await self.get_stream_history(session_id)
-        events: list[dict[str, object]] = []
-        for raw in raw_items:
-            try:
-                parsed = json.loads(raw)
-            except (ValueError, TypeError):
-                continue
-            seq = parsed.get("seq")
-            if isinstance(seq, int) and seq <= after_seq:
-                continue
-            events.append(parsed)
-        return events
+    async def get_stream_logs_after(
+        self,
+        session_id: str,
+        after_seq: int = 0,
+        limit: int = 200,
+    ) -> tuple[list[dict[str, object]], bool, int]:
+        return await self.stream_service.get_stream_logs_after(
+            session_id,
+            after_seq=after_seq,
+            limit=limit,
+        )
 
     async def get_ignore_keys(self, session_id: str) -> list[str] | None:
         session = await self.get_session(session_id)
@@ -1348,12 +1836,13 @@ class SessionOrchestrator:
         session = await self.get_session(session_id)
         if session is None:
             return None
-        raw_items = await self.redis.lrange(deltas_list_key(session_id), 0, -1)
+        raw_items = await cast(Awaitable[list[str]], self.redis.lrange(deltas_list_key(session_id), 0, -1))
         deltas: list[RuntimeDeltaEvent] = []
         for raw in raw_items:
             try:
                 ev = RuntimeDeltaEvent.model_validate_json(raw)
-            except Exception:
+            except Exception as exc:
+                logger.debug("Skipping invalid delta event JSON in %s: %s", session_id, exc)
                 continue
             if diverged_only and not ev.has_divergence:
                 continue
@@ -1383,19 +1872,22 @@ class SessionOrchestrator:
         if not req_path.startswith("/"):
             req_path = f"/{req_path}"
 
-        base_port = (
-            base_inst.tap_port_map.get(payload.target, 8081)
-            if payload.target != "primary"
-            else base_inst.tap_port_map.get("primary", 8081)
-        )
-        cmp_port = (
-            cmp_inst.tap_port_map.get(payload.target, 8081)
-            if payload.target != "primary"
-            else cmp_inst.tap_port_map.get("primary", 8081)
-        )
+        def _target_host(inst: BranchInstance) -> str:
+            raw_url = (
+                inst.preview_url
+                if payload.target == "primary"
+                else (inst.secondary_urls.get(payload.target) or inst.preview_url)
+            )
+            host = urlparse(raw_url).netloc
+            if host:
+                return host
+            if payload.target != "primary":
+                return f"{payload.target}--{inst.branch_slug}.{self.settings.preview_domain}"
+            return f"{inst.branch_slug}.{self.settings.preview_domain}"
 
-        base_url = f"http://{self.sandbox_manager.tap_container_name(base_inst.instance_id)}:{base_port}{req_path}"
-        cmp_url = f"http://{self.sandbox_manager.tap_container_name(cmp_inst.instance_id)}:{cmp_port}{req_path}"
+        replay_url = f"{self.settings.traefik_proxy_url.rstrip('/')}{req_path}"
+        base_host = _target_host(base_inst)
+        cmp_host = _target_host(cmp_inst)
 
         correlation_id = f"replay-{secrets.token_hex(6)}"
         fwd_headers: dict[str, str] = {}
@@ -1415,17 +1907,18 @@ class SessionOrchestrator:
         comparator = self._ensure_comparator(session)
         waiter = comparator.prepare_correlation_waiter(correlation_id) if comparator else None
 
-        async def _fire(client: httpx.AsyncClient, url: str) -> tuple[int, float, str, bytes]:
+        async def _fire(client: httpx.AsyncClient, host_header: str) -> tuple[int, float, str, bytes]:
             t0 = asyncio.get_running_loop().time()
-            resp = await client.request(payload.method, url, headers=fwd_headers, **req_kwargs)  # type: ignore[arg-type]
+            req_headers = {**fwd_headers, "Host": host_header}
+            resp = await client.request(payload.method, replay_url, headers=req_headers, **req_kwargs)  # type: ignore[arg-type]
             lat_ms = round((asyncio.get_running_loop().time() - t0) * 1000.0, 2)
             return resp.status_code, lat_ms, resp.headers.get("Content-Type", ""), resp.content
 
         try:
             async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
                 base_res, cmp_res = await asyncio.gather(
-                    _fire(client, base_url),
-                    _fire(client, cmp_url),
+                    _fire(client, base_host),
+                    _fire(client, cmp_host),
                 )
 
             if waiter is not None:
@@ -1469,7 +1962,7 @@ class SessionOrchestrator:
                     payload_json=p_json,
                     payload_text=p_text,
                     truncated=truncated,
-                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    timestamp=datetime.now(UTC).isoformat(),
                 )
 
             ignore_keys = await get_session_ignore_keys(
@@ -1527,6 +2020,7 @@ class SessionOrchestrator:
                     await asyncio.gather(t, return_exceptions=True)
 
         if instance_ids:
+            await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, *instance_ids))
             await asyncio.gather(
                 *(self.sandbox_manager.cleanup_instance_resources(iid) for iid in instance_ids),
                 return_exceptions=True,
@@ -1565,12 +2059,16 @@ class SessionOrchestrator:
                         "status": "stopped",
                         "container_id": None,
                         "tap_container_id": None,
+                        "terminal_available": False,
                         "error": reason or inst.error,
                     }
                 )
                 for inst in fresh.instances
             ]
             await self._save_session(fresh)
+
+        self._session_locks.pop(session_id, None)
+        self._metrics["sessions_deleted"] += 1
 
         for inst in session.instances:
             await self.publish_stream_event(
@@ -1584,6 +2082,8 @@ class SessionOrchestrator:
                     "branch_slug": inst.branch_slug,
                     "status": "stopped",
                     "container_id": None,
+                    "network_name": "isolated",
+                    "terminal_available": False,
                     "error": reason,
                 },
             )
@@ -1625,12 +2125,17 @@ class SessionOrchestrator:
                     if crashed_oom and inst.status == "running":
                         updates["status"] = "failed"
                         updates["error"] = "Sandbox terminated by cgroup OOM killer (memory limit exceeded)."
+                        updates["error_code"] = "oom_killed"
+                        updates["terminal_available"] = False
                         crashed_now = True
                     session.instances[idx] = inst.model_copy(update=updates)
                     changed = True
                     break
             if changed:
                 await self._save_session(session)
+
+        if crashed_now:
+            await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
 
         await self.publish_stream_event(
             session_id,
@@ -1663,7 +2168,9 @@ class SessionOrchestrator:
                     "instance_id": instance_id,
                     "branch_slug": branch_slug,
                     "status": "failed",
+                    "terminal_available": False,
                     "error": "Sandbox terminated by cgroup OOM killer (memory limit exceeded).",
+                    "error_code": "oom_killed",
                 },
             )
 
@@ -1676,7 +2183,7 @@ class SessionOrchestrator:
             if session.status == "stopped":
                 raise ValueError("Cannot extend a stopped sandbox session.")
 
-            now_dt = datetime.now(timezone.utc)
+            now_dt = datetime.now(UTC)
             now_iso = now_dt.isoformat()
             try:
                 created_dt = datetime.fromisoformat(session.created_at.replace("Z", "+00:00"))

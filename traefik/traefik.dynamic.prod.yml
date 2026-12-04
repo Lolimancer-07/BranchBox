@@ -11,9 +11,19 @@ tls:
         - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
 
 http:
+  middlewares:
+    internal-only:
+      ipAllowList:
+        sourceRange:
+          - "127.0.0.1/32"
+          - "172.16.0.0/12"
+          - "10.0.0.0/8"
+
   routers:
     traefik-internal-api:
       entryPoints:
         - internal_api
-      rule: "PathPrefix(`/`)"
+      rule: "PathPrefix(`/api`) || PathPrefix(`/ping`)"
+      middlewares:
+        - internal-only
       service: "api@internal"

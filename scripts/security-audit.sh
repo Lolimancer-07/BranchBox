@@ -1,12 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ORCHESTRATOR_URL="${ORCHESTRATOR_URL:-http://localhost:8000}"
-TRAEFIK_URL="${TRAEFIK_URL:-http://localhost:80}"
+ORCHESTRATOR_URL="${ORCHESTRATOR_URL:-http://127.0.0.1:8000}"
+TRAEFIK_URL="${TRAEFIK_URL:-http://127.0.0.1:80}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-420}"
 USE_FIXTURE=0
 TEST_REPO_URL="${TEST_REPO_URL:-https://github.com/render-examples/express-hello-world}"
 TEST_BRANCH="${TEST_BRANCH:-main}"
+AUDIT_COOKIE_JAR=""
+
+cleanup() {
+  if [[ -n "${SESSION_ID}" ]]; then
+    curl -fsS "${AUTH_ARGS[@]}" -X DELETE "${ORCHESTRATOR_URL}/api/sessions/${SESSION_ID}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${AUDIT_COOKIE_JAR}" && -f "${AUDIT_COOKIE_JAR}" ]]; then
+    rm -f "${AUDIT_COOKIE_JAR}"
+  fi
+  if [[ -n "${FIXTURE_DIR}" && -d "${FIXTURE_DIR}" ]]; then
+    rm -rf "${FIXTURE_DIR}"
+  fi
+}
+trap cleanup EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -55,19 +69,41 @@ fail() {
   FAIL_COUNT=$((FAIL_COUNT + 1))
 }
 
-cleanup() {
-  if [[ -n "${SESSION_ID}" ]]; then
-    curl -fsS -X DELETE "${ORCHESTRATOR_URL}/api/sessions/${SESSION_ID}" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${FIXTURE_DIR}" && -d "${FIXTURE_DIR}" ]]; then
-    rm -rf "${FIXTURE_DIR}"
-  fi
-}
-trap cleanup EXIT
+AUTH_ARGS=()
+CSRF_TOKEN=""
 
-echo "=== BranchBox Phase 5 Hostile Security Audit ==="
-SYS_HEALTH="$(curl -fsS "${ORCHESTRATOR_URL}/api/system/health")"
+echo "=== BranchBox Hardened Security Audit ==="
+# Check unauthenticated fail-closed behavior first
+UNAUTH_STATUS="$(curl -s -o /dev/null -w '%{http_code}' "${ORCHESTRATOR_URL}/api/sessions" || echo "000")"
+if [[ "${UNAUTH_STATUS}" == "401" || "${UNAUTH_STATUS}" == "403" ]]; then
+  pass "0a. Unauthenticated /api/sessions rejected fail-closed (HTTP ${UNAUTH_STATUS})"
+else
+  fail "0a. Expected 401/403 for unauthenticated /api/sessions, got ${UNAUTH_STATUS}"
+fi
+
+if [[ -n "${ADMIN_BYPASS_TOKEN:-}" ]]; then
+  AUTH_ARGS=(-H "X-BranchBox-Admin-Key: ${ADMIN_BYPASS_TOKEN}")
+elif [[ -n "${AUTH_ACCESS_TOKEN:-}" ]]; then
+  AUDIT_COOKIE_JAR="$(mktemp)"
+  LOGIN_RESP="$(curl -fsS -c "${AUDIT_COOKIE_JAR}" -X POST "${ORCHESTRATOR_URL}/api/auth/login" -H 'Content-Type: application/json' -d "{\"access_key\":\"${AUTH_ACCESS_TOKEN}\",\"mode\":\"passcode\"}")"
+  CSRF_TOKEN="$(JSON_INPUT="${LOGIN_RESP}" python3 -c 'import json,os; print(json.loads(os.environ["JSON_INPUT"]).get("csrf_token",""))')"
+  AUTH_ARGS=(-b "${AUDIT_COOKIE_JAR}" -H "X-CSRF-Token: ${CSRF_TOKEN}")
+else
+  AUDIT_COOKIE_JAR="$(mktemp)"
+  LOGIN_RESP="$(curl -fsS -c "${AUDIT_COOKIE_JAR}" -X POST "${ORCHESTRATOR_URL}/api/auth/login" -H 'Content-Type: application/json' -d '{"mode":"local_dev","username":"audit"}')"
+  CSRF_TOKEN="$(JSON_INPUT="${LOGIN_RESP}" python3 -c 'import json,os; print(json.loads(os.environ["JSON_INPUT"]).get("csrf_token",""))')"
+  AUTH_ARGS=(-b "${AUDIT_COOKIE_JAR}" -H "X-CSRF-Token: ${CSRF_TOKEN}")
+fi
+
+SYS_HEALTH="$(curl -fsS "${AUTH_ARGS[@]}" "${ORCHESTRATOR_URL}/api/system/health")"
 echo "[audit] /api/system/health -> ${SYS_HEALTH}"
+
+# Check orchestrator container isolation (no Docker socket mounted)
+if docker inspect -f '{{json .Mounts}}' branchbox-orchestrator 2>/dev/null | grep -q '/var/run/docker.sock'; then
+  fail "0b. branchbox-orchestrator still mounts /var/run/docker.sock"
+else
+  pass "0b. branchbox-orchestrator runs without direct /var/run/docker.sock mount"
+fi
 
 # 0. Pre-flight SSRF & URL Validator audit
 echo "[audit] Testing pre-flight SSRF & non-GitHub URL rejection..."
@@ -82,16 +118,16 @@ SSRF_URLS=(
 SSRF_ALL_BLOCKED=1
 for bad_url in "${SSRF_URLS[@]}"; do
   payload="$(BAD_URL="${bad_url}" python3 -c 'import json, os; print(json.dumps({"repo_url": os.environ["BAD_URL"], "branches": ["main"]}))')"
-  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${ORCHESTRATOR_URL}/api/sessions" -H 'Content-Type: application/json' -d "${payload}")"
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${ORCHESTRATOR_URL}/api/sessions" "${AUTH_ARGS[@]}" -H 'Content-Type: application/json' -d "${payload}")"
   if [[ "${code}" != "422" && "${code}" != "400" && "${code}" != "403" ]]; then
     echo "  -> Unexpected HTTP ${code} for blocked URL: ${bad_url}" >&2
     SSRF_ALL_BLOCKED=0
   fi
 done
 if [[ "${SSRF_ALL_BLOCKED}" -eq 1 ]]; then
-  pass "0. SSRF & URL policy blocks file://, ssh://, metadata/loopback IPs, and non-GitHub hosts"
+  pass "0c. SSRF & URL policy blocks file://, ssh://, metadata/loopback IPs, and non-GitHub hosts"
 else
-  fail "0. SSRF & URL policy allowed one or more blocked URLs"
+  fail "0c. SSRF & URL policy allowed one or more blocked URLs"
 fi
 
 # 1. Create sandbox session (fixture or public repo)
@@ -116,6 +152,8 @@ def index():
 def health():
     return JSONResponse({"ok": True})
 EOF
+  if [[ -f "${FIXTURE_DIR}/requirements.txt" ]]; then true; fi
+  printf "AUDIT_SECRET_TOKEN=supersecretvalue123\n" > "${FIXTURE_DIR}/.env.example"
   git -C "${FIXTURE_DIR}" init -b main >/dev/null
   git -C "${FIXTURE_DIR}" config user.name "BranchBox Audit"
   git -C "${FIXTURE_DIR}" config user.email "audit@branchbox.local"
@@ -130,7 +168,7 @@ else
 fi
 
 CREATE_PAYLOAD="$(TARGET_REPO="${TARGET_REPO}" TARGET_BRANCH="${TARGET_BRANCH}" python3 -c 'import json, os; print(json.dumps({"repo_url": os.environ["TARGET_REPO"], "branches": [os.environ["TARGET_BRANCH"]]}))')"
-CREATE_RESP="$(curl -fsS -X POST "${ORCHESTRATOR_URL}/api/sessions" -H 'Content-Type: application/json' -d "${CREATE_PAYLOAD}")"
+CREATE_RESP="$(curl -fsS -X POST "${ORCHESTRATOR_URL}/api/sessions" "${AUTH_ARGS[@]}" -H 'Content-Type: application/json' -d "${CREATE_PAYLOAD}")"
 SESSION_ID="$(JSON_INPUT="${CREATE_RESP}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_INPUT"])["session_id"])')"
 echo "[audit] Provisioned audit session ${SESSION_ID} from ${TARGET_REPO} (${TARGET_BRANCH})..."
 
@@ -145,11 +183,11 @@ while true; do
     fail "Timed out waiting for audit sandbox ${SESSION_ID} to boot"
     exit 1
   fi
-  SESS_JSON="$(curl -fsS "${ORCHESTRATOR_URL}/api/sessions/${SESSION_ID}")"
+  SESS_JSON="$(curl -fsS "${AUTH_ARGS[@]}" "${ORCHESTRATOR_URL}/api/sessions/${SESSION_ID}")"
   B_STATUS="$(JSON_INPUT="${SESS_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_INPUT"])["instances"][0]["status"])')"
-  APP_CONTAINER_ID="$(JSON_INPUT="${SESS_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_INPUT"])["instances"][0].get("container_id") or "")')"
-  TAP_CONTAINER_ID="$(JSON_INPUT="${SESS_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_INPUT"])["instances"][0].get("tap_container_id") or "")')"
-  NETWORK_NAME="$(JSON_INPUT="${SESS_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_INPUT"])["instances"][0].get("network_name") or "")')"
+  APP_CONTAINER_ID="branchbox-app-${SESSION_ID}-0"
+  TAP_CONTAINER_ID="branchbox-tap-${SESSION_ID}-0"
+  NETWORK_NAME="branchbox-iso-${SESSION_ID}-0"
   PREVIEW_URL="$(JSON_INPUT="${SESS_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_INPUT"])["instances"][0].get("preview_url") or "")')"
   B_ERR="$(JSON_INPUT="${SESS_JSON}" python3 -c 'import json, os; print(json.loads(os.environ["JSON_INPUT"])["instances"][0].get("error") or "")')"
   if [[ "${B_STATUS}" == "running" ]]; then
@@ -244,6 +282,14 @@ else
   fail "4. Rootfs/capability check failed (ro=${RO_FLAG}, caps=${CAP_DROP}, sec=${SEC_OPT}, rc=${RO_WRITE_RC}, out=${RO_WRITE_OUT})"
 fi
 
+# Check 4b: Built image contains no baked .env file
+APP_IMAGE_NAME="$(docker inspect -f '{{.Config.Image}}' "${APP_CONTAINER_ID}" 2>/dev/null || echo "")"
+if [[ -n "${APP_IMAGE_NAME}" ]] && ! docker run --rm --entrypoint sh "${APP_IMAGE_NAME}" -c 'test ! -f /app/.env' >/dev/null 2>&1; then
+  fail "4b. Built image ${APP_IMAGE_NAME} unexpectedly baked /app/.env"
+else
+  pass "4b. Built image contains no baked /app/.env file"
+fi
+
 # Check 5: Fork-Bomb Containment (pids_limit)
 PIDS_LIMIT="$(docker inspect -f '{{.HostConfig.PidsLimit}}' "${APP_CONTAINER_ID}")"
 FORK_RC=0
@@ -300,7 +346,7 @@ setTimeout(() => {
     exit 99
   fi
 " || FORK_RC=$?
-if [[ "${PIDS_LIMIT}" -gt 0 && "${FORK_RC}" -eq 0 ]] && curl -fsS "${ORCHESTRATOR_URL}/api/system/health" >/dev/null; then
+if [[ "${PIDS_LIMIT}" -gt 0 && "${FORK_RC}" -eq 0 ]] && curl -fsS "${AUTH_ARGS[@]}" "${ORCHESTRATOR_URL}/api/system/health" >/dev/null; then
   pass "5. Fork-bomb hit PidsLimit=${PIDS_LIMIT} without impacting host/orchestrator"
 else
   fail "5. Fork-bomb containment failed (pids_limit=${PIDS_LIMIT}, rc=${FORK_RC})"
@@ -319,14 +365,14 @@ docker exec "${APP_CONTAINER_ID}" sh -c "
     exit 99
   fi
 " >/dev/null 2>&1 || OOM_RC=$?
-if [[ "${MEM_BYTES}" -gt 0 && "${MEMSWAP_BYTES}" -eq "${MEM_BYTES}" && ( "${OOM_RC}" -eq 137 || "${OOM_RC}" -eq 134 ) ]] && curl -fsS "${ORCHESTRATOR_URL}/api/system/health" >/dev/null; then
+if [[ "${MEM_BYTES}" -gt 0 && "${MEMSWAP_BYTES}" -eq "${MEM_BYTES}" && ( "${OOM_RC}" -eq 137 || "${OOM_RC}" -eq 134 ) ]] && curl -fsS "${AUTH_ARGS[@]}" "${ORCHESTRATOR_URL}/api/system/health" >/dev/null; then
   pass "6. OOM containment active (mem=${MEM_BYTES}, swap=${MEMSWAP_BYTES}, exec_exit=${OOM_RC}); host responsive"
 else
   fail "6. OOM containment failed (mem=${MEM_BYTES}, swap=${MEMSWAP_BYTES}, exec_exit=${OOM_RC})"
 fi
 
 # Check 7: Teardown Cleanliness
-DEL_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "${ORCHESTRATOR_URL}/api/sessions/${SESSION_ID}")"
+DEL_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${AUTH_ARGS[@]}" -X DELETE "${ORCHESTRATOR_URL}/api/sessions/${SESSION_ID}")"
 CLEANED_SID="${SESSION_ID}"
 SESSION_ID=""
 if [[ "${DEL_CODE}" == "200" ]] \

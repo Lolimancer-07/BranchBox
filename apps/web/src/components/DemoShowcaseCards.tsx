@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { GitBranch, GitCompare, Play, Sparkles } from "lucide-react";
-import { DemoPreset, SandboxSession, getApiHttpBase, readApiJson } from "./types";
+import { apiFetch } from "../lib/auth-client";
+import { DemoPreset, SandboxSession, readApiJson } from "./types";
 
 interface DemoShowcaseCardsProps {
   onSessionCreated: (session: SandboxSession) => void;
@@ -16,7 +17,7 @@ export function DemoShowcaseCards({ onSessionCreated }: DemoShowcaseCardsProps) 
 
   useEffect(() => {
     let active = true;
-    fetch(`${getApiHttpBase()}/api/demos`, { cache: "no-store" })
+    apiFetch("/api/demos")
       .then(async (res) => {
         if (!res.ok) return [];
         const data = (await res.json()) as DemoPreset[];
@@ -42,7 +43,7 @@ export function DemoShowcaseCards({ onSessionCreated }: DemoShowcaseCardsProps) 
       if (demo.compare_branch && demo.compare_branch !== demo.base_branch) {
         branches.push(demo.compare_branch);
       }
-      const res = await fetch(`${getApiHttpBase()}/api/sessions`, {
+      const res = await apiFetch("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

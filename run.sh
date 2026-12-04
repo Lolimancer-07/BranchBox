@@ -17,12 +17,12 @@ Usage:
   ./run.sh [command] [options]
 
 Commands:
-  up        Build tap-sidecar/backend/frontend images and start all services (default)
+  up        Build runtime/isolation/app images and start all core services (default)
   down      Stop and remove all BranchBox core containers
-  restart   Restart backend (orchestrator) and frontend (web)
-  build     Build tap-sidecar, orchestrator, and web images without starting
-  logs      Follow logs from traefik, redis, orchestrator, and web
-  status    Show container status and /api/system/health output
+  restart   Restart control-plane and frontend services
+  build     Build tap-sidecar, isolation proxies, build-worker, orchestrator, and web images
+  logs      Follow logs from core services
+  status    Show container status and /health output
   audit     Run security audit (./scripts/security-audit.sh --fixture)
 
 Options:
@@ -78,6 +78,30 @@ require_prereqs() {
   docker info >/dev/null 2>&1 || err "Docker daemon is not reachable. Start Docker first (e.g. sudo systemctl start docker)."
 }
 
+# Safe .env parser that never evaluates embedded shell syntax or subshells
+load_env_file() {
+  local env_file="$1"
+  [[ -f "${env_file}" ]] || return 0
+  while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
+    local line="${raw_line%$'\r'}"
+    [[ -z "${line}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+    if [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      local key="${BASH_REMATCH[2]}"
+      local val="${BASH_REMATCH[3]}"
+      # Strip matching surrounding single or double quotes cleanly without eval
+      if [[ "${val}" =~ ^\"(.*)\"$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      elif [[ "${val}" =~ ^\'(.*)\'$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      fi
+      # Preserve explicit CLI/shell overrides
+      if [[ -z "${!key+x}" ]]; then
+        export "${key}=${val}"
+      fi
+    fi
+  done < "${env_file}"
+}
+
 ensure_env_and_dirs() {
   if [[ ! -f "${ROOT_DIR}/.env" ]]; then
     if [[ -f "${ROOT_DIR}/.env.example" ]]; then
@@ -88,11 +112,15 @@ ensure_env_and_dirs() {
     fi
   fi
 
-  # Load .env cleanly for port/runtime reporting while preserving explicit CLI overrides
-  set -a
-  # shellcheck disable=SC1091
-  source "${ROOT_DIR}/.env"
-  set +a
+  load_env_file "${ROOT_DIR}/.env"
+
+  local bind_addr="${BIND_ADDR:-127.0.0.1}"
+  if [[ "${bind_addr}" != "127.0.0.1" && "${bind_addr}" != "::1" ]]; then
+    echo ""
+    echo "[branchbox] WARNING: BIND_ADDR=${bind_addr} exposes BranchBox beyond localhost." >&2
+    echo "[branchbox] Ensure strong AUTH_SECRET, AUTH_ACCESS_TOKEN, and ALLOW_INSECURE_LOCAL=false are set." >&2
+    echo ""
+  fi
 
   local sandbox_dir="${SANDBOX_BASE_DIR:-/tmp/branchbox-sandboxes}"
   mkdir -p "${sandbox_dir}"
@@ -116,14 +144,17 @@ ensure_env_and_dirs() {
   fi
 }
 
+CORE_SERVICES=(traefik redis docker-proxy build-egress-proxy buildkitd build-worker orchestrator web)
+
 build_images() {
-  log "Building Phase 4 tap sidecar image (branchbox-tap:latest)..."
+  log "Building tap sidecar image (branchbox-tap:latest)..."
   docker compose --profile build build tap-sidecar
-  log "Building backend (orchestrator) and frontend (web) images..."
-  docker compose build orchestrator web
+  log "Building isolation proxies, build-worker, orchestrator, and web images..."
+  docker compose build docker-proxy build-egress-proxy build-worker orchestrator web
 }
 
 print_endpoints() {
+  local bind_addr="${BIND_ADDR:-127.0.0.1}"
   local web_port="${WEB_PORT:-3002}"
   local api_port="${ORCHESTRATOR_PORT:-8000}"
 
@@ -132,9 +163,8 @@ print_endpoints() {
   docker compose ps
   echo ""
   echo "  Frontend (via Traefik) : http://branchbox.localtest.me"
-  echo "  Frontend (Direct Next) : http://localhost:${web_port}"
-  echo "  Backend API (FastAPI)  : http://localhost:${api_port}  (health: /api/system/health)"
-  echo "  Traefik Dashboard      : http://localhost:8080"
+  echo "  Frontend (Direct Next) : http://${bind_addr}:${web_port}"
+  echo "  Backend API (FastAPI)  : http://${bind_addr}:${api_port}  (health: /health)"
   echo ""
   echo "  Follow logs : ./run.sh logs"
   echo "  Stop stack  : ./run.sh down"
@@ -157,19 +187,19 @@ case "${ACTION}" in
       docker compose --profile build build tap-sidecar
     fi
 
-    log "Starting BranchBox backend (traefik, redis, orchestrator) and frontend (web)..."
-    docker compose up -d --wait traefik redis orchestrator web
+    log "Starting BranchBox core services (${CORE_SERVICES[*]})..."
+    docker compose up -d --wait "${CORE_SERVICES[@]}"
     print_endpoints
 
     if command -v curl >/dev/null 2>&1; then
       local_api_port="${ORCHESTRATOR_PORT:-8000}"
-      log "System health:"
-      curl -fsS "http://127.0.0.1:${local_api_port}/api/system/health" || true
+      log "Liveness probe:"
+      curl -fsS "http://127.0.0.1:${local_api_port}/health" || true
       echo ""
     fi
 
     if [[ "${ATTACH_LOGS}" -eq 1 ]]; then
-      exec docker compose logs -f traefik redis orchestrator web
+      exec docker compose logs -f "${CORE_SERVICES[@]}"
     fi
     ;;
   down)
@@ -178,19 +208,19 @@ case "${ACTION}" in
     ;;
   restart)
     ensure_env_and_dirs
-    log "Restarting orchestrator and web..."
-    docker compose up -d --wait --force-recreate orchestrator web
+    log "Restarting orchestrator, build-worker, docker-proxy, and web..."
+    docker compose up -d --wait --force-recreate docker-proxy build-worker orchestrator web
     print_endpoints
     ;;
   logs)
-    exec docker compose logs -f traefik redis orchestrator web
+    exec docker compose logs -f "${CORE_SERVICES[@]}"
     ;;
   status)
     ensure_env_and_dirs
     docker compose ps
     if command -v curl >/dev/null 2>&1; then
       echo ""
-      curl -fsS "http://127.0.0.1:${ORCHESTRATOR_PORT:-8000}/api/system/health" || echo "Orchestrator unreachable"
+      curl -fsS "http://127.0.0.1:${ORCHESTRATOR_PORT:-8000}/health" || echo "Orchestrator unreachable"
       echo ""
     fi
     ;;

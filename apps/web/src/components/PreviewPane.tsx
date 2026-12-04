@@ -149,11 +149,13 @@ export function PreviewPane({ session, isDestroying, onDestroy }: PreviewPanePro
               key={`${session.session_id}-${reloadNonce}`}
               src={session.preview_url}
               title={`BranchBox Preview ${session.slug}`}
+              sandbox="allow-scripts allow-same-origin allow-forms"
+              referrerPolicy="no-referrer"
               className="h-full w-full flex-1 border-0 bg-[#FFFFFF]"
             />
             <div className="flex items-center justify-between border-t border-[#E4E4E7] bg-[#FFFFFF] px-4 py-1 text-[11px] text-[#52525B]">
               <span>
-                Container <code className="font-mono text-[#18181B]">{session.container_id?.slice(0, 12) || session.slug}</code> routed via Traefik on port 80
+                Sandbox <code className="font-mono text-[#18181B]">{session.slug}</code> routed via Traefik
               </span>
               <span>
                 If an app blocks iframe embedding, use <strong>Open External</strong>.

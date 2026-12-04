@@ -1,11 +1,12 @@
 import asyncio
-from collections import deque
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 import json
 import logging
 import os
-from typing import Annotated
+import re
+import secrets
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 
 import docker
 from fastapi import (
@@ -17,21 +18,27 @@ from fastapi import (
     Request,
     Response,
     WebSocket,
-    WebSocketDisconnect,
+    WebSocketException,
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import settings
 from app.schemas import (
     AddCompareBranchRequest,
+    AuthConfigResponse,
+    AuthLoginRequest,
+    AuthUserResponse,
     BranchesRequest,
     BranchesResponse,
     CreateSessionRequest,
+    CreateSnapshotRequest,
     CreateSnapshotResponse,
     DeleteSessionResponse,
+    DeleteSnapshotResponse,
     DemoPreset,
     DiffFileContent,
     DiffResponse,
@@ -39,6 +46,8 @@ from app.schemas import (
     HealthResponse,
     IgnoreKeysRequest,
     IgnoreKeysResponse,
+    PaginatedLogsResponse,
+    PaginatedSnapshotsResponse,
     RateLimitStatus,
     RelaunchSnapshotResponse,
     ReplayRequest,
@@ -48,29 +57,48 @@ from app.schemas import (
     SessionServicesResponse,
     SnapshotRecord,
     SystemHealthResponse,
+    WsTokenRequest,
+    WsTokenResponse,
+    sanitize_instance_for_client,
+    sanitize_session_for_client,
+    sanitize_snapshot_for_client,
 )
+from app.services.auth_service import AuthPrincipal, AuthService, enforce_resource_owner
 from app.services.builder import list_available_prewarmed_images
 from app.services.diff_service import DiffError, get_file_diff_contents
 from app.services.github_service import GitHubAPIError, GitHubValidationError, fetch_branches
-from app.services.rate_limiter import RateLimiter, rate_limit_headers
+from app.services.logging_utils import configure_structured_logging, request_id_var, session_id_var
+from app.services.rate_limiter import RateLimiter, extract_client_ip, rate_limit_headers
 from app.services.reaper import SandboxReaper
 from app.services.resource_monitor import ResourceMonitor
 from app.services.sandbox_manager import SandboxManager
 from app.services.security_policy import SecurityPolicyError
-from app.services.session_orchestrator import SessionOrchestrator
+from app.services.session_orchestrator import (
+    BranchRestartConflictError,
+    BranchRestartFailedError,
+    SessionOrchestrator,
+)
 from app.services.snapshot_service import SnapshotService
+from app.services.stream_service import serve_multiplexed_stream
+from app.services.terminal_service import handle_terminal_connection
+
+configure_structured_logging(settings.log_level)
+logger = logging.getLogger("branchbox.orchestrator")
+
+SESSION_PATH_RE = re.compile(r"^/api/sessions/([^/]+)")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings.sandbox_base_dir.mkdir(parents=True, exist_ok=True)
     try:
-        os.chmod(settings.sandbox_base_dir, 0o1777)
-    except OSError:
-        pass
+        os.chmod(settings.sandbox_base_dir, 0o700)
+    except OSError as exc:
+        logger.debug("Could not chmod sandbox_base_dir: %s", exc)
 
     redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
-    docker_client = docker.from_env()
+    docker_url = settings.docker_host.strip()
+    docker_client = docker.DockerClient(base_url=docker_url) if docker_url else docker.from_env()
     sandbox_manager = SandboxManager(settings=settings, docker_client=docker_client)
 
     # Fail closed on startup if gVisor ('runsc') is required by policy yet missing in Docker
@@ -97,13 +125,19 @@ async def lifespan(app: FastAPI):
     snapshot_service = SnapshotService(
         db_path=settings.snapshot_db_path,
         fallback_dir=settings.sandbox_base_dir,
+        max_ttl_days=settings.snapshot_max_ttl_days,
+        max_total=settings.snapshot_max_total,
+        max_per_user=settings.snapshot_max_per_user,
     )
     await snapshot_service.init_db()
+    await snapshot_service.purge_expired()
     rate_limiter = RateLimiter(settings=settings, redis_client=redis_client)
+    auth_service = AuthService(settings=settings, redis_client=redis_client)
 
     reaper.start()
     resource_monitor.start()
 
+    app.state.settings = settings
     app.state.redis = redis_client
     app.state.docker = docker_client
     app.state.sandbox_manager = sandbox_manager
@@ -112,6 +146,7 @@ async def lifespan(app: FastAPI):
     app.state.resource_monitor = resource_monitor
     app.state.snapshot_service = snapshot_service
     app.state.rate_limiter = rate_limiter
+    app.state.auth_service = auth_service
 
     try:
         yield
@@ -127,26 +162,54 @@ app = FastAPI(
     title="BranchBox Orchestrator",
     version="0.3.0",
     lifespan=lifespan,
+    docs_url="/docs" if settings.expose_openapi_docs else None,
+    redoc_url="/redoc" if settings.expose_openapi_docs else None,
+    openapi_url="/openapi.json" if settings.expose_openapi_docs else None,
 )
 
-logger = logging.getLogger("branchbox.orchestrator")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.parse_allowed_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-CSRF-Token",
+        "X-BranchBox-Admin-Key",
+        "X-GitHub-Token",
+        "GITHUB_TOKEN",
+        "X-Metrics-Token",
+        "X-Request-Id",
+    ],
+)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.parse_allowed_hosts())
+
+
+@app.middleware("http")
+async def attach_request_context(request: Request, call_next):
+    req_id = (request.headers.get("x-request-id") or "").strip()[:64] or secrets.token_hex(8)
+    request.state.request_id = req_id
+    req_tok = request_id_var.set(req_id)
+    match = SESSION_PATH_RE.match(request.url.path)
+    sess_tok = session_id_var.set(match.group(1) if match else "-")
+    try:
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = req_id
+        return response
+    finally:
+        session_id_var.reset(sess_tok)
+        request_id_var.reset(req_tok)
 
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    logger.exception("Unhandled error handling %s %s", request.method, request.url.path)
+    req_id = getattr(request.state, "request_id", request_id_var.get())
+    logger.exception("Unhandled error handling %s %s (request_id=%s)", request.method, request.url.path, req_id)
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Internal orchestrator error ({type(exc).__name__}): {exc}"},
+        content={"detail": "Internal server error.", "request_id": req_id},
     )
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 
 def get_orchestrator(request: Request) -> SessionOrchestrator:
@@ -159,6 +222,163 @@ def get_snapshot_service(request: Request) -> SnapshotService:
 
 def get_rate_limiter(request: Request) -> RateLimiter:
     return request.app.state.rate_limiter
+
+
+def get_auth_service(request: Request) -> AuthService:
+    return request.app.state.auth_service
+
+
+async def require_auth(
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> AuthPrincipal:
+    return await auth_service.authenticate_http(request, require_csrf=True)
+
+
+async def optional_auth(
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> AuthPrincipal | None:
+    try:
+        return await auth_service.authenticate_http(request, require_csrf=True)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            return None
+        raise
+
+
+def _has_snapshot_access(
+    record: SnapshotRecord,
+    principal: AuthPrincipal | None,
+    share_token: str | None,
+) -> bool:
+    if principal is not None and (principal.is_admin or record.owner_id == principal.user_id):
+        return True
+    if record.is_public and record.share_token and share_token:
+        return secrets.compare_digest(share_token.strip(), record.share_token)
+    return False
+
+
+@app.get("/api/auth/config", response_model=AuthConfigResponse)
+async def get_auth_config() -> AuthConfigResponse:
+    return AuthConfigResponse(
+        auth_required=True,
+        allow_insecure_local=(settings.allow_insecure_local and settings.public_scheme == "http"),
+        passcode_enabled=bool(settings.auth_access_token.strip() or settings.admin_bypass_token.strip()),
+        preview_domain=settings.preview_domain,
+    )
+
+
+@app.post("/api/auth/login", response_model=AuthUserResponse)
+async def auth_login(
+    request: Request,
+    response: Response,
+    payload: AuthLoginRequest,
+    auth_service: AuthService = Depends(get_auth_service),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+) -> AuthUserResponse:
+    await rate_limiter.check_action_rate(request, bucket="auth_login", limit=30, window_seconds=900)
+    client_ip = extract_client_ip(request, settings)
+    uid, role, scopes = auth_service.validate_login_credentials(
+        access_key=payload.access_key,
+        username=payload.username,
+        mode=payload.mode,
+        client_host=client_ip,
+    )
+    token, csrf_token, _ = auth_service.issue_session_cookie_token(
+        user_id=uid,
+        role=role,
+        scopes=scopes,
+    )
+    auth_service.set_auth_cookie(response, token)
+    return AuthUserResponse(
+        authenticated=True,
+        user_id=uid,
+        role=role,
+        scopes=list(scopes),
+        csrf_token=csrf_token,
+    )
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(
+    response: Response,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict[str, bool]:
+    if principal.jti:
+        await auth_service.revoke_token(principal.jti, principal.exp)
+    auth_service.clear_auth_cookie(response)
+    return {"authenticated": False}
+
+
+@app.get("/api/auth/me", response_model=AuthUserResponse)
+async def auth_me(
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+) -> AuthUserResponse:
+    return AuthUserResponse(
+        authenticated=True,
+        user_id=principal.user_id,
+        role=principal.role,
+        scopes=list(principal.scopes),
+        csrf_token=principal.csrf_token,
+    )
+
+
+@app.post("/api/auth/token", response_model=AuthUserResponse)
+async def auth_issue_token(
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    auth_service: AuthService = Depends(get_auth_service),
+) -> AuthUserResponse:
+    api_token = auth_service.issue_api_token(
+        user_id=principal.user_id,
+        role=principal.role,
+        scopes=principal.scopes,
+    )
+    return AuthUserResponse(
+        authenticated=True,
+        user_id=principal.user_id,
+        role=principal.role,
+        scopes=list(principal.scopes),
+        csrf_token=principal.csrf_token,
+        token=api_token,
+    )
+
+
+@app.post("/api/sessions/{session_id}/ws-token", response_model=WsTokenResponse)
+async def issue_ws_token(
+    session_id: str,
+    payload: WsTokenRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    orchestrator: SessionOrchestrator = Depends(get_orchestrator),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> WsTokenResponse:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
+
+    requested = tuple(dict.fromkeys(payload.scopes or ["stream"]))
+    if not principal.is_admin:
+        for scope in requested:
+            if scope not in principal.scopes and not (scope == "stream" and "sessions" in principal.scopes):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Missing '{scope}' scope.",
+                )
+
+    ws_token, exp = auth_service.issue_ws_capability_token(
+        user_id=principal.user_id,
+        session_id=session_id,
+        role=principal.role,
+        scopes=requested,
+    )
+    return WsTokenResponse(
+        session_id=session_id,
+        token=ws_token,
+        scopes=list(requested),
+        expires_at=exp,
+    )
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -185,7 +405,7 @@ async def health_check(request: Request) -> HealthResponse:
         redis=redis_status,
         docker=docker_status,
         max_concurrent_builds=settings.max_concurrent_builds,
-        sandbox_ttl_minutes=settings.sandbox_ttl_minutes,
+        sandbox_ttl_minutes=settings.sandbox_ttl_minutes or settings.sandbox_idle_ttl_minutes,
         sandbox_runtime=settings.sandbox_runtime,
         require_gvisor=settings.require_gvisor,
         gvisor_available=gvisor_available,
@@ -197,7 +417,10 @@ async def health_check(request: Request) -> HealthResponse:
 
 
 @app.get("/api/system/health", response_model=SystemHealthResponse)
-async def system_health(request: Request) -> SystemHealthResponse:
+async def system_health(
+    request: Request,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+) -> SystemHealthResponse:
     redis_status = "ok"
     docker_status = "ok"
     runtimes: list[str] = []
@@ -216,8 +439,8 @@ async def system_health(request: Request) -> SystemHealthResponse:
                 parsed = json.loads(raw)
                 if parsed.get("status") != "stopped":
                     active_sessions += 1
-            except Exception:
-                pass
+            except ValueError as exc:
+                logger.debug("Skipping malformed session during health scan (%s): %s", key, exc)
     except Exception:
         redis_status = "error"
 
@@ -226,10 +449,13 @@ async def system_health(request: Request) -> SystemHealthResponse:
         runtimes, gvisor_available = await asyncio.to_thread(
             request.app.state.sandbox_manager.get_docker_runtimes
         )
-        prewarmed_images = await asyncio.to_thread(
-            list_available_prewarmed_images,
-            request.app.state.docker,
-        )
+        if principal.is_admin:
+            prewarmed_images = await asyncio.to_thread(
+                list_available_prewarmed_images,
+                request.app.state.docker,
+            )
+        else:
+            runtimes = ["runsc"] if gvisor_available else []
         containers = await asyncio.to_thread(
             request.app.state.docker.containers.list,
             filters={"label": ["branchbox.managed=true", "branchbox.role=app"]},
@@ -240,7 +466,9 @@ async def system_health(request: Request) -> SystemHealthResponse:
 
     disk_metrics = await asyncio.to_thread(request.app.state.reaper.get_disk_metrics)
     policy_ok = (not settings.require_gvisor) or gvisor_available
-    overall = "ok" if redis_status == "ok" and docker_status == "ok" and policy_ok else "degraded"
+    overall: Literal["ok", "degraded"] = (
+        "ok" if redis_status == "ok" and docker_status == "ok" and policy_ok else "degraded"
+    )
 
     return SystemHealthResponse(
         status=overall,
@@ -270,13 +498,44 @@ async def system_health(request: Request) -> SystemHealthResponse:
     )
 
 
+@app.get("/api/system/metrics")
+async def system_metrics(
+    request: Request,
+    orchestrator: SessionOrchestrator = Depends(get_orchestrator),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+    x_metrics_token: Annotated[str | None, Header(alias="X-Metrics-Token")] = None,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict[str, object]:
+    expected_metrics = settings.metrics_token.strip()
+    authorized = bool(expected_metrics and x_metrics_token and secrets.compare_digest(x_metrics_token, expected_metrics))
+    if not authorized:
+        principal = await auth_service.authenticate_http(request, require_csrf=False)
+        if not principal.is_admin:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Metrics access restricted to admins.")
+
+    disk_metrics = await asyncio.to_thread(request.app.state.reaper.get_disk_metrics)
+    active_instances = await rate_limiter.count_active_instances()
+    return {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "counters": orchestrator.metrics_snapshot(),
+        "active_instances": active_instances,
+        "max_active_instances": settings.max_active_sessions,
+        "disk_free_gb": float(disk_metrics["disk_free_gb"]),
+        "disk_used_percent": float(disk_metrics["disk_used_percent"]),
+    }
+
+
 @app.post("/api/repos/branches", response_model=BranchesResponse)
 async def list_repo_branches(
     request: Request,
     payload: BranchesRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
 ) -> BranchesResponse:
+    del principal
+    await rate_limiter.check_action_rate(request, bucket="repo_branches", limit=60, window_seconds=3600)
     token = x_github_token or github_token_header or settings.github_token
     try:
         return await fetch_branches(
@@ -292,15 +551,20 @@ async def list_repo_branches(
 
 
 @app.get("/api/demos", response_model=list[DemoPreset])
-async def list_demo_presets() -> list[DemoPreset]:
+async def list_demo_presets(
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+) -> list[DemoPreset]:
+    del principal
     return [DemoPreset.model_validate(item) for item in settings.parse_demo_presets()]
 
 
 @app.get("/api/rate-limit", response_model=RateLimitStatus)
 async def get_rate_limit_status(
     request: Request,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
 ) -> RateLimitStatus:
+    del principal
     return await rate_limiter.get_status(request)
 
 
@@ -309,18 +573,29 @@ async def create_session(
     request: Request,
     response: Response,
     payload: CreateSessionRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
 ) -> SandboxSession:
-    rl_status = await rate_limiter.check_and_consume(request)
+    rl_status = await rate_limiter.check_and_consume(
+        request,
+        requested_instances=len(payload.branches),
+        check_capacity=True,
+    )
     for k, v in rate_limit_headers(rl_status).items():
         response.headers[k] = v
 
     token = x_github_token or github_token_header or settings.github_token
     try:
-        return await orchestrator.create_session(payload.repo_url, payload.branches, token=token)
+        session = await orchestrator.create_session(
+            payload.repo_url,
+            payload.branches,
+            token=token,
+            owner_id=principal.user_id,
+        )
+        return sanitize_session_for_client(session, include_internals=principal.is_admin)
     except (GitHubValidationError, SecurityPolicyError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except GitHubAPIError as exc:
@@ -329,27 +604,39 @@ async def create_session(
 
 @app.get("/api/sessions", response_model=list[SandboxSession])
 async def list_sessions(
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
 ) -> list[SandboxSession]:
-    return await orchestrator.list_sessions()
+    sessions = await orchestrator.list_sessions(
+        owner_id=principal.user_id,
+        is_admin=principal.is_admin,
+    )
+    return [sanitize_session_for_client(s, include_internals=principal.is_admin) for s in sessions]
 
 
 @app.get("/api/sessions/{session_id}", response_model=SandboxSession)
 async def get_session(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
 ) -> SandboxSession:
     session = await orchestrator.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
-    return session
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
+    return sanitize_session_for_client(session, include_internals=principal.is_admin)
 
 
 @app.post("/api/sessions/{session_id}/extend", response_model=ExtendSessionResponse)
 async def extend_session_lifetime(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
 ) -> ExtendSessionResponse:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
     try:
         result = await orchestrator.extend_session(session_id)
     except ValueError as exc:
@@ -362,12 +649,24 @@ async def extend_session_lifetime(
 @app.get("/api/sessions/{session_id}/services", response_model=SessionServicesResponse)
 async def get_session_services(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
 ) -> SessionServicesResponse:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
     result = await orchestrator.get_session_services(session_id)
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
-    return result
+    return result.model_copy(
+        update={
+            "instances": [
+                sanitize_instance_for_client(inst, include_internals=principal.is_admin)
+                for inst in result.instances
+            ]
+        }
+    )
 
 
 @app.post(
@@ -377,20 +676,32 @@ async def get_session_services(
 async def restart_branch(
     session_id: str,
     branch_slug: str,
+    request: Request,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
 ) -> RestartBranchResponse:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
+    await rate_limiter.check_action_rate(request, bucket="branch_restart", limit=30, window_seconds=3600)
+
     try:
         res = await orchestrator.restart_branch(session_id, branch_slug)
-    except Exception as exc:
+    except BranchRestartConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except BranchRestartFailedError as exc:
+        logger.warning("Restart failed for %s/%s: %s", session_id, branch_slug, exc)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to restart branch '{branch_slug}': {exc}",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to restart branch '{branch_slug}'. Check session logs for details.",
         ) from exc
 
     if res is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Branch '{branch_slug}' or running container not found in session '{session_id}'.",
+            detail=f"Branch '{branch_slug}' or container not found in session '{session_id}'.",
         )
     return res
 
@@ -402,11 +713,28 @@ async def restart_branch(
 )
 async def add_compare_branch(
     session_id: str,
+    request: Request,
+    response: Response,
     payload: AddCompareBranchRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
 ) -> SandboxSession:
+    existing = await orchestrator.get_session(session_id)
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(existing.owner_id, principal, resource_name="Session")
+
+    rl_status = await rate_limiter.check_and_consume(
+        request,
+        requested_instances=1,
+        check_capacity=True,
+    )
+    for k, v in rate_limit_headers(rl_status).items():
+        response.headers[k] = v
+
     token = x_github_token or github_token_header or settings.github_token
     try:
         session = await orchestrator.add_branch_to_session(
@@ -416,35 +744,55 @@ async def add_compare_branch(
         )
     except GitHubValidationError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except GitHubAPIError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
-    return session
+    return sanitize_session_for_client(session, include_internals=principal.is_admin)
 
 
-@app.get("/api/sessions/{session_id}/logs")
+@app.get("/api/sessions/{session_id}/logs", response_model=PaginatedLogsResponse)
 async def get_session_logs(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     after_seq: int = Query(default=0, ge=0),
+    limit: int = Query(default=200, ge=1, le=500),
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
-) -> dict[str, object]:
+) -> PaginatedLogsResponse:
     session = await orchestrator.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
-    events = await orchestrator.get_stream_logs_after(session_id, after_seq=after_seq)
-    return {"session_id": session_id, "events": events}
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
+    events, has_more, next_after_seq = await orchestrator.get_stream_logs_after(
+        session_id,
+        after_seq=after_seq,
+        limit=limit,
+    )
+    return PaginatedLogsResponse(
+        session_id=session_id,
+        events=events,
+        total_returned=len(events),
+        has_more=has_more,
+        next_after_seq=next_after_seq,
+    )
 
 
 @app.get("/api/sessions/{session_id}/diff", response_model=DiffResponse)
 async def get_session_diff(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     compare: str | None = Query(default=None),
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
 ) -> DiffResponse:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
     token = x_github_token or github_token_header or settings.github_token
     try:
         diff = await orchestrator.get_diff_summary(
@@ -465,6 +813,7 @@ async def get_session_diff(
 @app.get("/api/sessions/{session_id}/diff/file", response_model=DiffFileContent)
 async def get_session_diff_file(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     path: str = Query(..., min_length=1),
     base: str | None = Query(default=None),
     compare: str | None = Query(default=None),
@@ -473,6 +822,10 @@ async def get_session_diff_file(
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
 ) -> DiffFileContent:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
     token = x_github_token or github_token_header or settings.github_token
     try:
         content = await orchestrator.get_diff_file_content(
@@ -494,8 +847,13 @@ async def get_session_diff_file(
 @app.delete("/api/sessions/{session_id}", response_model=DeleteSessionResponse)
 async def delete_session(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
 ) -> DeleteSessionResponse:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
     result = await orchestrator.delete_session(session_id)
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
@@ -505,17 +863,27 @@ async def delete_session(
 @app.post("/api/sessions/{session_id}/replay", response_model=RuntimeDeltaEvent)
 async def replay_session_request(
     session_id: str,
+    request: Request,
     payload: ReplayRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
 ) -> RuntimeDeltaEvent:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
+    await rate_limiter.check_action_rate(request, bucket="replay", limit=120, window_seconds=3600)
+
     try:
         delta = await orchestrator.replay_request(session_id, payload)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except Exception as exc:
+        logger.warning("Replay failed for %s: %s", session_id, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to replay request across branches: {exc}",
+            detail="Failed to replay request across branches.",
         ) from exc
 
     if delta is None:
@@ -526,9 +894,14 @@ async def replay_session_request(
 @app.get("/api/sessions/{session_id}/deltas", response_model=list[RuntimeDeltaEvent])
 async def get_session_deltas(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     diverged_only: bool = Query(default=False),
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
 ) -> list[RuntimeDeltaEvent]:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
     deltas = await orchestrator.get_runtime_deltas(session_id, diverged_only=diverged_only)
     if deltas is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
@@ -538,8 +911,13 @@ async def get_session_deltas(
 @app.get("/api/sessions/{session_id}/deltas/ignore-keys", response_model=IgnoreKeysResponse)
 async def get_session_delta_ignore_keys(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
 ) -> IgnoreKeysResponse:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
     keys = await orchestrator.get_ignore_keys(session_id)
     if keys is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
@@ -550,8 +928,13 @@ async def get_session_delta_ignore_keys(
 async def update_session_delta_ignore_keys(
     session_id: str,
     payload: IgnoreKeysRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
 ) -> IgnoreKeysResponse:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
     keys = await orchestrator.update_ignore_keys(session_id, payload.keys)
     if keys is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
@@ -565,14 +948,24 @@ async def update_session_delta_ignore_keys(
 )
 async def create_session_snapshot(
     session_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    payload: CreateSnapshotRequest | None = None,
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
     snapshot_service: SnapshotService = Depends(get_snapshot_service),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
 ) -> CreateSnapshotResponse:
+    req_body = payload or CreateSnapshotRequest()
     session = await orchestrator.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
+
+    if req_body.is_public and not req_body.acknowledge_redaction:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Public snapshot sharing requires explicit acknowledgment that redacted payloads may be visible to link holders.",
+        )
 
     diff_summary: DiffResponse | None = None
     compare_target = session.compare_branch or (
@@ -586,51 +979,102 @@ async def create_session_snapshot(
                 compare_branch=compare_target,
                 token=token,
             )
-        except Exception:
-            diff_summary = None
+        except (DiffError, GitHubAPIError, GitHubValidationError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to compute branch diff before saving snapshot: {exc}",
+            ) from exc
 
     deltas = await orchestrator.get_runtime_deltas(session_id) or []
-    record = await snapshot_service.create_snapshot(
-        session=session,
-        diff_summary=diff_summary,
-        deltas=deltas,
-    )
+    try:
+        record = await snapshot_service.create_snapshot(
+            session=session,
+            diff_summary=diff_summary,
+            deltas=deltas,
+            owner_id=principal.user_id,
+            is_public=req_body.is_public,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+
+    share_url = f"{settings.public_origin}/s/{record.snapshot_id}"
+    if record.is_public and record.share_token:
+        share_url = f"{share_url}?token={record.share_token}"
     return CreateSnapshotResponse(
         snapshot_id=record.snapshot_id,
-        share_url=f"{settings.public_origin}/s/{record.snapshot_id}",
+        share_url=share_url,
+        is_public=record.is_public,
+        expires_at=record.expires_at,
         created_at=record.created_at,
+    )
+
+
+@app.get("/api/snapshots", response_model=PaginatedSnapshotsResponse)
+async def list_snapshots(
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    snapshot_service: SnapshotService = Depends(get_snapshot_service),
+) -> PaginatedSnapshotsResponse:
+    return await snapshot_service.list_snapshots(
+        owner_id=None if principal.is_admin else principal.user_id,
+        limit=limit,
+        offset=offset,
     )
 
 
 @app.get("/api/snapshots/{snapshot_id}", response_model=SnapshotRecord)
 async def get_snapshot(
     snapshot_id: str,
+    principal: Annotated[AuthPrincipal | None, Depends(optional_auth)],
+    token: str | None = Query(default=None),
     snapshot_service: SnapshotService = Depends(get_snapshot_service),
 ) -> SnapshotRecord:
+    if principal is None and not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication or valid share token required.",
+        )
     record = await snapshot_service.get_snapshot(snapshot_id)
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found.")
-    return record
+    if not _has_snapshot_access(record, principal, token):
+        if principal is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication or valid share token required.")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Snapshot access denied.")
+    is_owner = bool(principal is not None and (principal.is_admin or record.owner_id == principal.user_id))
+    return sanitize_snapshot_for_client(record, include_owner=is_owner)
 
 
 @app.get("/api/snapshots/{snapshot_id}/diff/file", response_model=DiffFileContent)
 async def get_snapshot_diff_file(
     snapshot_id: str,
+    principal: Annotated[AuthPrincipal | None, Depends(optional_auth)],
     path: str = Query(..., min_length=1),
     base: str | None = Query(default=None),
     compare: str | None = Query(default=None),
     previous_path: str | None = Query(default=None),
+    token: str | None = Query(default=None),
     snapshot_service: SnapshotService = Depends(get_snapshot_service),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
 ) -> DiffFileContent:
+    if principal is None and not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication or valid share token required.",
+        )
     record = await snapshot_service.get_snapshot(snapshot_id)
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found.")
+    if not _has_snapshot_access(record, principal, token):
+        if principal is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication or valid share token required.")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Snapshot access denied.")
 
     base_ref = record.base_sha or base or record.base_branch
     compare_ref = record.compare_sha or compare or record.compare_branch or record.base_branch
-    token = x_github_token or github_token_header or settings.github_token
+    gh_token = x_github_token or github_token_header or settings.github_token
     try:
         return await get_file_diff_contents(
             owner=record.owner,
@@ -640,10 +1084,26 @@ async def get_snapshot_diff_file(
             compare_ref=compare_ref,
             file_path=path,
             previous_path=previous_path,
-            token=token,
+            token=gh_token,
         )
     except DiffError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@app.delete("/api/snapshots/{snapshot_id}", response_model=DeleteSnapshotResponse)
+async def delete_snapshot(
+    snapshot_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    snapshot_service: SnapshotService = Depends(get_snapshot_service),
+) -> DeleteSnapshotResponse:
+    record = await snapshot_service.get_snapshot(snapshot_id)
+    if record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found.")
+    enforce_resource_owner(record.owner_id, principal, resource_name="Snapshot")
+    deleted = await snapshot_service.delete_snapshot(snapshot_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found.")
+    return DeleteSnapshotResponse(snapshot_id=snapshot_id, deleted=True)
 
 
 @app.post(
@@ -655,300 +1115,103 @@ async def relaunch_snapshot(
     snapshot_id: str,
     request: Request,
     response: Response,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    share_token: str | None = Query(default=None, alias="token"),
     orchestrator: SessionOrchestrator = Depends(get_orchestrator),
     snapshot_service: SnapshotService = Depends(get_snapshot_service),
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
 ) -> RelaunchSnapshotResponse:
-    rl_status = await rate_limiter.check_and_consume(request)
-    for k, v in rate_limit_headers(rl_status).items():
-        response.headers[k] = v
-
     record = await snapshot_service.get_snapshot(snapshot_id)
     if record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found.")
+    if not _has_snapshot_access(record, principal, share_token):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Snapshot access denied.")
 
     branches = [record.base_branch]
     if record.compare_branch and record.compare_branch != record.base_branch:
         branches.append(record.compare_branch)
 
-    token = x_github_token or github_token_header or settings.github_token
+    rl_status = await rate_limiter.check_and_consume(
+        request,
+        requested_instances=len(branches),
+        check_capacity=True,
+    )
+    for k, v in rate_limit_headers(rl_status).items():
+        response.headers[k] = v
+
+    gh_token = x_github_token or github_token_header or settings.github_token
     try:
-        new_session = await orchestrator.create_session(record.repo_url, branches, token=token)
+        new_session = await orchestrator.create_session(
+            record.repo_url,
+            branches,
+            token=gh_token,
+            owner_id=principal.user_id,
+        )
     except (GitHubValidationError, SecurityPolicyError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except GitHubAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
+    safe_session = sanitize_session_for_client(new_session, include_internals=principal.is_admin)
     return RelaunchSnapshotResponse(
         snapshot_id=record.snapshot_id,
-        session_id=new_session.session_id,
-        preview_url=new_session.preview_url,
-        preview_urls=[inst.preview_url for inst in new_session.instances],
-        session=new_session,
+        session_id=safe_session.session_id,
+        preview_url=safe_session.preview_url,
+        preview_urls=[inst.preview_url for inst in safe_session.instances],
+        session=safe_session,
     )
 
 
-async def _serve_multiplexed_stream(websocket: WebSocket, session_id: str) -> None:
-    await websocket.accept()
+async def _authorize_websocket_session(
+    websocket: WebSocket,
+    session_id: str,
+    *,
+    required_scope: Literal["stream", "terminal"],
+) -> AuthPrincipal:
+    auth_service: AuthService = websocket.app.state.auth_service
+    principal = await auth_service.authenticate_websocket(
+        websocket,
+        session_id=session_id,
+        required_scope=required_scope,
+    )
     orchestrator: SessionOrchestrator = websocket.app.state.orchestrator
-    redis_client: Redis = websocket.app.state.redis
-
     session = await orchestrator.get_session(session_id)
     if session is None:
-        await websocket.send_text(
-            json.dumps(
-                {
-                    "type": "status",
-                    "branch": "session",
-                    "service": None,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "payload": {"error": "Session not found."},
-                }
-            )
-        )
-        await websocket.close(code=4404)
-        return
-
-    pubsub = redis_client.pubsub()
-    channel = orchestrator.stream_channel(session_id)
-    await pubsub.subscribe(channel)
-
-    try:
-        seen_seqs: set[int] = set()
-        seen_seq_order: deque[int] = deque()
-
-        def _mark_seq_seen(seq: int) -> bool:
-            if seq in seen_seqs:
-                return False
-            seen_seqs.add(seq)
-            seen_seq_order.append(seq)
-            if len(seen_seq_order) > 4096:
-                oldest = seen_seq_order.popleft()
-                seen_seqs.discard(oldest)
-            return True
-
-        history = await orchestrator.get_stream_history(session_id)
-        for raw_entry in history:
-            try:
-                parsed = json.loads(raw_entry)
-                seq = int(parsed.get("seq", 0))
-                if seq > 0:
-                    _mark_seq_seen(seq)
-            except (ValueError, TypeError):
-                pass
-            await websocket.send_text(raw_entry)
-
-        now_iso = datetime.now(timezone.utc).isoformat()
-        for inst in session.instances:
-            await websocket.send_text(
-                json.dumps(
-                    {
-                        "type": "status",
-                        "branch": inst.branch_name,
-                        "service": None,
-                        "timestamp": now_iso,
-                        "payload": {
-                            "session_status": session.status,
-                            "instance_id": inst.instance_id,
-                            "branch_slug": inst.branch_slug,
-                            "status": inst.status,
-                            "commit_sha": inst.commit_sha,
-                            "container_id": inst.container_id,
-                            "network_name": inst.network_name,
-                            "preview_url": inst.preview_url,
-                            "ws_url": inst.ws_url,
-                            "secondary_urls": inst.secondary_urls,
-                            "mode": inst.mode,
-                            "resource_profile": inst.resource_profile,
-                            "detected_stack": inst.detected_stack.model_dump()
-                            if inst.detected_stack
-                            else None,
-                            "security_posture": inst.security_posture.model_dump()
-                            if inst.security_posture
-                            else None,
-                            "expires_at": session.expires_at,
-                            "max_expires_at": session.max_expires_at,
-                            "extended_count": session.extended_count,
-                            "error": inst.error,
-                        },
-                    }
-                )
-            )
-            if inst.resource_metrics:
-                await websocket.send_text(
-                    json.dumps(
-                        {
-                            "type": "resource_metrics",
-                            "branch": inst.branch_name,
-                            "service": None,
-                            "timestamp": now_iso,
-                            "payload": {
-                                "instance_id": inst.instance_id,
-                                "branch_slug": inst.branch_slug,
-                                "metrics": inst.resource_metrics.model_dump(),
-                            },
-                        }
-                    )
-                )
-            if inst.detected_stack or inst.services:
-                await websocket.send_text(
-                    json.dumps(
-                        {
-                            "type": "service_health",
-                            "branch": inst.branch_name,
-                            "service": "supervisor",
-                            "timestamp": now_iso,
-                            "payload": {
-                                "instance_id": inst.instance_id,
-                                "branch_slug": inst.branch_slug,
-                                "mode": inst.mode,
-                                "resource_profile": inst.resource_profile,
-                                "secondary_urls": inst.secondary_urls,
-                                "detected_stack": inst.detected_stack.model_dump()
-                                if inst.detected_stack
-                                else None,
-                                "services": [s.model_dump() for s in inst.services],
-                            },
-                        }
-                    )
-                )
-
-        async def forward_pubsub() -> None:
-            while True:
-                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
-                if msg is None:
-                    continue
-                data = msg.get("data")
-                if not isinstance(data, str):
-                    continue
-                try:
-                    parsed = json.loads(data)
-                    seq = int(parsed.get("seq", 0))
-                    if seq > 0 and not _mark_seq_seen(seq):
-                        continue
-                except (ValueError, TypeError):
-                    pass
-                await websocket.send_text(data)
-
-        async def watch_client_disconnect() -> None:
-            while True:
-                await websocket.receive_text()
-
-        forward_task = asyncio.create_task(forward_pubsub())
-        disconnect_task = asyncio.create_task(watch_client_disconnect())
-        try:
-            done, pending = await asyncio.wait(
-                {forward_task, disconnect_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for t in pending:
-                t.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for t in done:
-                exc = t.exception()
-                if exc and not isinstance(exc, WebSocketDisconnect):
-                    raise exc
-        except WebSocketDisconnect:
-            pass
-    finally:
-        await pubsub.unsubscribe(channel)
-        await pubsub.aclose()
+        raise WebSocketException(code=4404, reason="Session not found.")
+    if not principal.is_admin and session.owner_id != principal.user_id:
+        raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason="Session access denied.")
+    return principal
 
 
 @app.websocket("/ws/sessions/{session_id}/stream")
-async def stream_session_events(websocket: WebSocket, session_id: str) -> None:
-    await _serve_multiplexed_stream(websocket, session_id)
+async def stream_session_events(
+    websocket: WebSocket,
+    session_id: str,
+    after_seq: int = Query(default=0, ge=0),
+) -> None:
+    principal = await _authorize_websocket_session(websocket, session_id, required_scope="stream")
+    await serve_multiplexed_stream(
+        websocket,
+        session_id,
+        after_seq=after_seq,
+        include_internals=principal.is_admin,
+    )
 
 
 @app.websocket("/ws/sessions/{session_id}/logs")
-async def stream_session_logs_compat(websocket: WebSocket, session_id: str) -> None:
-    await _serve_multiplexed_stream(websocket, session_id)
-
-
-async def _handle_terminal_connection(
+async def stream_session_logs_compat(
     websocket: WebSocket,
     session_id: str,
-    instance_id: str | None,
-    branch: str | None,
-    cols: int,
-    rows: int,
+    after_seq: int = Query(default=0, ge=0),
 ) -> None:
-    await websocket.accept()
-    orchestrator: SessionOrchestrator = websocket.app.state.orchestrator
-    sandbox_manager: SandboxManager = websocket.app.state.sandbox_manager
-
-    session = await orchestrator.get_session(session_id)
-    if session is None:
-        await websocket.send_text(
-            f"\r\n\x1b[31m[BranchBox Terminal] Error: Session '{session_id}' not found.\x1b[0m\r\n"
-        )
-        await websocket.close(code=4404)
-        return
-
-    target_instance = None
-    if instance_id:
-        target_instance = next((inst for inst in session.instances if inst.instance_id == instance_id), None)
-    elif branch:
-        target_instance = next((inst for inst in session.instances if inst.branch_name == branch or inst.branch_slug == branch), None)
-
-    if target_instance is None:
-        target_instance = next((inst for inst in session.instances if inst.status == "running"), None)
-        if target_instance is None and session.instances:
-            target_instance = session.instances[0]
-
-    if target_instance is None:
-        await websocket.send_text(
-            "\r\n\x1b[31m[BranchBox Terminal] Error: No sandbox instances available for this session.\x1b[0m\r\n"
-        )
-        await websocket.close(code=4404)
-        return
-
-    candidate_names: list[str] = []
-    if target_instance.container_id:
-        candidate_names.append(target_instance.container_id)
-    candidate_names.append(sandbox_manager.container_name(target_instance.instance_id))
-    candidate_names.append(f"branchbox-{session_id}")
-
-    container = None
-    for name in candidate_names:
-        try:
-            c = await asyncio.to_thread(sandbox_manager.docker.containers.get, name)
-            c.reload()
-            if c.status == "running":
-                container = c
-                break
-        except Exception:
-            continue
-
-    if container is None:
-        await websocket.send_text(
-            f"\r\n\x1b[33m[BranchBox Terminal] Sandbox container for branch '{target_instance.branch_name}' is not running (status: {target_instance.status}).\x1b[0m\r\n"
-            f"\x1b[90m(If the build is still in progress, the terminal will be ready once the container starts.)\x1b[0m\r\n"
-        )
-        await websocket.close(code=4400)
-        return
-
-    await websocket.send_text(
-        f"\x1b[36mConnected to BranchBox sandbox container [{container.name}]\x1b[0m\r\n"
-        f"\x1b[90mBranch: {target_instance.branch_name} | Session: {session_id}\x1b[0m\r\n\r\n"
-    )
-
-    async def _touch_pty_activity() -> None:
-        await orchestrator.redis.set(
-            orchestrator.activity_key(session_id),
-            datetime.now(timezone.utc).isoformat(),
-            ex=settings.session_redis_ttl_seconds,
-        )
-
-    await _touch_pty_activity()
-    await sandbox_manager.stream_container_pty(
-        container=container,
-        websocket=websocket,
-        initial_cols=cols,
-        initial_rows=rows,
-        on_activity=_touch_pty_activity,
+    principal = await _authorize_websocket_session(websocket, session_id, required_scope="stream")
+    await serve_multiplexed_stream(
+        websocket,
+        session_id,
+        after_seq=after_seq,
+        include_internals=principal.is_admin,
     )
 
 
@@ -961,7 +1224,8 @@ async def stream_session_terminal(
     cols: int = Query(default=80, ge=1, le=500),
     rows: int = Query(default=24, ge=1, le=200),
 ) -> None:
-    await _handle_terminal_connection(
+    await _authorize_websocket_session(websocket, session_id, required_scope="terminal")
+    await handle_terminal_connection(
         websocket=websocket,
         session_id=session_id,
         instance_id=instance_id,
@@ -979,7 +1243,8 @@ async def stream_instance_terminal(
     cols: int = Query(default=80, ge=1, le=500),
     rows: int = Query(default=24, ge=1, le=200),
 ) -> None:
-    await _handle_terminal_connection(
+    await _authorize_websocket_session(websocket, session_id, required_scope="terminal")
+    await handle_terminal_connection(
         websocket=websocket,
         session_id=session_id,
         instance_id=instance_id,

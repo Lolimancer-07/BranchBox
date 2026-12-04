@@ -1,5 +1,5 @@
 api:
-  dashboard: true
+  dashboard: false
   insecure: false
 
 ping:
@@ -26,11 +26,19 @@ entryPoints:
   internal_api:
     address: ":8080"
 
+  internal_probe:
+    address: ":8089"
+    transport:
+      respondingTimeouts:
+        readTimeout: 0s
+        writeTimeout: 0s
+        idleTimeout: 60s
+
 providers:
   docker:
     endpoint: "unix:///var/run/docker.sock"
     exposedByDefault: false
-    network: "branchbox-net"
+    network: "branchbox-tap-edge"
     watch: true
   file:
     filename: "/etc/traefik/traefik.dynamic.prod.yml"

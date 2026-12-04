@@ -1,6 +1,6 @@
 import asyncio
-from pathlib import Path
 import shutil
+from pathlib import Path
 from urllib.parse import quote
 
 import httpx
@@ -73,13 +73,29 @@ def detect_monaco_language(file_path: str) -> str:
 
 
 def _validate_relative_path(file_path: str) -> str:
-    clean = file_path.strip().lstrip("/")
-    if not clean:
-        raise DiffError("File path cannot be empty.")
-    parts = Path(clean).parts
-    if ".." in parts:
+    raw = (file_path or "").strip()
+    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        raise DiffError("Invalid file path: must be a relative path within the repository.")
+    parts = Path(raw).parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
         raise DiffError("Invalid file path traversal.")
-    return clean
+    return "/".join(parts)
+
+
+def _safe_read_clone_file(clone_dir: Path, rel_path: str) -> bytes:
+    """Safely read a regular non-symlink file strictly inside clone_dir."""
+    root = clone_dir.resolve()
+    cur = root
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise DiffError("Refusing to follow symlink outside repository boundary.")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root):
+        raise DiffError("Resolved path escapes repository directory.")
+    if not resolved.is_file():
+        return b""
+    return resolved.read_bytes()
 
 
 def _normalize_diff_status(raw_status: str) -> DiffStatus:
@@ -346,6 +362,11 @@ async def _fetch_github_file_bytes(
 
 
 async def _fetch_local_git_file_bytes(repo_dir: Path, ref: str, file_path: str) -> bytes:
+    rc_mode, out_mode, _ = await _run_git_capture(["-C", str(repo_dir), "ls-tree", ref, "--", file_path])
+    if rc_mode == 0:
+        line = out_mode.decode("utf-8", errors="replace").strip()
+        if line.startswith("120000 "):
+            raise DiffError("Refusing to read symbolic link target via diff API.")
     rc, out, _ = await _run_git_capture(["-C", str(repo_dir), "show", f"{ref}:{file_path}"])
     if rc != 0:
         return b""
@@ -382,8 +403,12 @@ async def get_file_diff_contents(
                 async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
                     return await _fetch_github_file_bytes(client, owner, repo, ref, target_p, token)
             except Exception:
-                if clone_dir and (clone_dir / target_p).is_file():
-                    return await asyncio.to_thread((clone_dir / target_p).read_bytes)
+                if clone_dir and (clone_dir / ".git").exists():
+                    git_bytes = await _fetch_local_git_file_bytes(clone_dir, "HEAD", target_p)
+                    if git_bytes:
+                        return git_bytes
+                if clone_dir:
+                    return await asyncio.to_thread(_safe_read_clone_file, clone_dir, target_p)
                 return b""
 
         orig_bytes, mod_bytes = await asyncio.gather(

@@ -1,17 +1,20 @@
 import asyncio
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
 import json
+import logging
 import re
 import shlex
 import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 
 import docker
-from docker.errors import NotFound
 import httpx
+from docker.errors import NotFound
 from redis.asyncio import Redis
 
 from app.schemas import DetectedStack, ServiceHealth, ServiceSpec, SupervisorState
+
+logger = logging.getLogger(__name__)
 
 SUPERVISOR_LINE_RE = re.compile(
     r"^(?P<name>\S+)\s+(?P<state>STARTING|RUNNING|BACKOFF|STOPPING|EXITED|FATAL|STOPPED|UNKNOWN)\s*(?P<detail>.*)$"
@@ -126,8 +129,8 @@ async def publish_discovered_upstream_port(
         return
     try:
         await redis_client.set(upstream_port_redis_key(instance_id), str(port), ex=7200)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not cache discovered upstream port for %s: %s", instance_id, exc)
 
 
 def discover_listening_ports_in_container(
@@ -154,7 +157,8 @@ def discover_listening_ports_in_container(
                     return parse_proc_net_tcp_output(out, preferred_ports=preferred_ports)
                 if res.exit_code == 0 and out.strip():
                     return parse_proc_net_tcp_output(out, preferred_ports=preferred_ports)
-            except Exception:
+            except Exception as exc:
+                logger.debug("Container port probe command %s failed: %s", cmd[0], exc)
                 continue
         return PortDiscoveryResult(exec_supported=False)
 
@@ -234,7 +238,7 @@ async def probe_http_via_traefik(
             f"{traefik_proxy_url.rstrip('/')}/",
             headers={"Host": host_header, "X-BranchBox-Probe": "1"},
         )
-        return True, resp.status_code < 500, resp.status_code, None
+        return True, (resp.status_code < 500 and resp.status_code != 426), resp.status_code, None
     except httpx.HTTPError as exc:
         return True, False, None, str(exc)
 
@@ -333,7 +337,22 @@ async def inspect_polyglot_health(
     if has_primary_web:
         primary_svc = next(s for s in services_health if s.is_primary_web)
         declared_port = primary_svc.port
-        candidate_ports: list[int] = list(discovery.reachable_ports)
+        non_primary_ports: set[int] = {
+            int(p)
+            for svc in stack.services
+            if not svc.is_primary_web
+            for p in ([svc.port] if svc.port else []) + list(svc.secondary_ports)
+        }
+        if stack.secondary_ws_port:
+            non_primary_ports.add(int(stack.secondary_ws_port))
+        if stack.mqtt_ws_port:
+            non_primary_ports.add(int(stack.mqtt_ws_port))
+        if declared_port:
+            non_primary_ports.discard(int(declared_port))
+
+        candidate_ports: list[int] = [
+            p for p in discovery.reachable_ports if p not in non_primary_ports
+        ]
         if declared_port and port_map.get(declared_port, False) and declared_port not in candidate_ports:
             candidate_ports.append(declared_port)
 
@@ -396,7 +415,7 @@ async def wait_for_polyglot_ready(
     warned_loopback_ports: set[int] = set()
     discovered_port: int | None = None
 
-    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False, verify=False) as client:
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
         attempt = 0
         while time.monotonic() < deadline:
             attempt += 1

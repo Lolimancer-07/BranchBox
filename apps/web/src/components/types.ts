@@ -125,6 +125,7 @@ export interface BranchInstance {
   tap_container_id?: string | null;
   tap_port_map?: Record<string, number>;
   network_name: string;
+  terminal_available?: boolean;
   preview_url: string;
   ws_url?: string | null;
   secondary_urls: Record<string, string>;
@@ -135,10 +136,12 @@ export interface BranchInstance {
   security_posture?: SecurityPosture | null;
   resource_metrics?: ResourceMetrics | null;
   error?: string | null;
+  error_code?: string | null;
 }
 
 export interface SandboxSession {
   session_id: string;
+  owner_id?: string;
   repo_url: string;
   owner: string;
   repo_name: string;
@@ -327,6 +330,9 @@ export interface DemoPreset {
 export interface SnapshotRecord {
   snapshot_id: string;
   session_id: string;
+  owner_id?: string;
+  is_public?: boolean;
+  expires_at?: string | null;
   repo_url: string;
   owner: string;
   repo_name: string;
@@ -344,7 +350,32 @@ export interface SnapshotRecord {
 export interface CreateSnapshotResponse {
   snapshot_id: string;
   share_url: string;
+  is_public?: boolean;
+  expires_at?: string | null;
   created_at: string;
+}
+
+export interface AuthConfigResponse {
+  auth_required: boolean;
+  allow_insecure_local: boolean;
+  passcode_enabled: boolean;
+  preview_domain: string;
+}
+
+export interface AuthUserResponse {
+  authenticated: boolean;
+  user_id: string;
+  role: "user" | "admin";
+  scopes: string[];
+  csrf_token: string;
+  token?: string | null;
+}
+
+export interface WsTokenResponse {
+  session_id: string;
+  token: string;
+  scopes: string[];
+  expires_at: number;
 }
 
 export interface RelaunchSnapshotResponse {
@@ -394,11 +425,13 @@ export function getApiWsBase(): string {
   }
   const { protocol, hostname, host, port } = window.location;
   const wsProto = protocol === "https:" ? "wss:" : "ws:";
-  if (port === "" || port === "80" || port === "443") {
-    return `${wsProto}//${host}`;
+  const isDirectNextLocal =
+    (hostname === "localhost" || hostname === "127.0.0.1") &&
+    (port === "3000" || port === "3001" || port === "3002");
+  if (isDirectNextLocal && wsProto === "ws:") {
+    return `${wsProto}//${hostname}:8000`;
   }
-  const wsHost = hostname === "0.0.0.0" ? "127.0.0.1" : hostname;
-  return `${wsProto}//${wsHost}:8000`;
+  return `${wsProto}//${host}`;
 }
 
 export async function readApiJson<T = Record<string, unknown>>(

@@ -1,0 +1,73 @@
+name: BranchBox CI
+
+on:
+  push:
+    branches: [main, "remediation/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    name: Orchestrator Lint, Typecheck & Pytest
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/orchestrator
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Ruff lint
+        run: ruff check app ../docker-proxy ../build-worker ../build-egress-proxy ../tap-sidecar ../../tests
+      - name: Mypy typecheck
+        run: mypy app
+      - name: Run pytest suite
+        working-directory: .
+        env:
+          PYTHONPATH: apps/orchestrator
+          AUTH_SECRET: ci-test-auth-secret-32-bytes-minimum
+          ALLOW_INSECURE_LOCAL: "false"
+        run: apps/orchestrator/.venv/bin/pytest 2>/dev/null || pytest
+
+  frontend:
+    name: Web Lint, Typecheck, Vitest & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install npm dependencies
+        run: npm ci
+      - name: TypeScript typecheck
+        run: npm run typecheck
+      - name: ESLint
+        run: npm run lint
+      - name: Vitest suite
+        run: npm test
+      - name: Next.js production build
+        run: npm run build
+
+  compose-and-containers:
+    name: Validate Compose Stacks & Container Builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate dev Compose configuration
+        run: docker compose -f docker-compose.yml --env-file .env.example config --quiet
+      - name: Validate prod Compose configuration
+        run: docker compose -f docker-compose.prod.yml --env-file .env.prod.example config --quiet
+      - name: Build isolation & service Docker images
+        run: |
+          docker compose -f docker-compose.yml --env-file .env.example build \
+            docker-proxy build-egress-proxy build-worker orchestrator tap-sidecar

@@ -41,8 +41,10 @@ export function SecurityGovernanceBar({
     return () => clearInterval(timer);
   }, []);
 
-  const runtimeLabel = posture?.runtime ?? "runsc";
-  const isGvisor = runtimeLabel === "runsc";
+  const runtimeLabel = posture?.runtime ?? "pending";
+  const isGvisor = Boolean(posture?.gvisor_enforced && runtimeLabel === "runsc");
+  const egressBlocked = posture ? posture.network_internal && posture.egress_blocked : false;
+  const roRootAndCaps = posture ? posture.read_only_rootfs && posture.cap_drop_all : false;
   const idleCountdown = formatRemaining(expiresAt, nowMs);
   const maxCountdown = formatRemaining(maxExpiresAt, nowMs);
   const atMaxCap =
@@ -71,7 +73,9 @@ export function SecurityGovernanceBar({
           title={
             isGvisor
               ? "User-space gVisor kernel runtime (systrap platform)"
-              : "Non-gVisor fallback runtime"
+              : posture
+              ? "Non-gVisor fallback runtime"
+              : "Waiting for container security posture inspection"
           }
         >
           {isGvisor ? (
@@ -79,28 +83,53 @@ export function SecurityGovernanceBar({
           ) : (
             <ShieldAlert className="h-3 w-3 shrink-0" />
           )}
-          <span>{isGvisor ? "gVisor runsc" : `Runtime: ${runtimeLabel}`}</span>
+          <span>
+            {isGvisor
+              ? "gVisor runsc"
+              : posture
+              ? `Runtime: ${runtimeLabel}`
+              : "Runtime: pending"}
+          </span>
         </span>
 
-        <span
-          className="inline-flex items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 py-0.5 font-mono text-[10.5px] text-[#18181B]"
-          title="Isolated Docker bridge network created with internal=true; outbound internet & control-plane egress blocked"
-        >
-          <WifiOff className="h-3 w-3 text-[#0891B2]" />
-          <span>Egress Blocked (internal)</span>
-        </span>
+        {posture ? (
+          <>
+            <span
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10.5px] ${
+                egressBlocked
+                  ? "border-[#E4E4E7] bg-[#FFFFFF] text-[#18181B]"
+                  : "border-[#DC2626]/40 bg-[#FEF2F2] text-[#B91C1C]"
+              }`}
+              title="Isolated Docker bridge network configuration"
+            >
+              <WifiOff className={`h-3 w-3 ${egressBlocked ? "text-[#0891B2]" : "text-[#DC2626]"}`} />
+              <span>{egressBlocked ? "Egress Blocked (internal)" : "Egress Policy Unverified"}</span>
+            </span>
 
-        <span
-          className="inline-flex items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 py-0.5 font-mono text-[10.5px] text-[#18181B]"
-          title="Read-only root filesystem with bounded tmpfs mounts & dropped capabilities"
-        >
-          <Lock className="h-3 w-3 text-[#52525B]" />
-          <span>RO Rootfs · cap_drop=ALL</span>
-        </span>
+            <span
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10.5px] ${
+                roRootAndCaps
+                  ? "border-[#E4E4E7] bg-[#FFFFFF] text-[#18181B]"
+                  : "border-[#DC2626]/40 bg-[#FEF2F2] text-[#B91C1C]"
+              }`}
+              title="Root filesystem and capability drop verification"
+            >
+              <Lock className={`h-3 w-3 ${roRootAndCaps ? "text-[#52525B]" : "text-[#DC2626]"}`} />
+              <span>
+                {roRootAndCaps
+                  ? `RO Rootfs=${String(posture.read_only_rootfs)} · cap_drop=ALL`
+                  : "Privileged/RW Check Failed"}
+              </span>
+            </span>
 
-        {posture && (
-          <span className="hidden rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 py-0.5 font-mono text-[10px] text-[#52525B] md:inline">
-            mem={posture.mem_limit} · swap=0 · pids={posture.pids_limit}
+            <span className="hidden rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 py-0.5 font-mono text-[10px] text-[#52525B] md:inline">
+              mem={posture.mem_limit} · swap=0 · pids={posture.pids_limit}
+            </span>
+          </>
+        ) : (
+          <span className="inline-flex items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 py-0.5 font-mono text-[10.5px] text-[#52525B]">
+            <Lock className="h-3 w-3 text-[#71717A]" />
+            <span>Isolation telemetry pending</span>
           </span>
         )}
       </div>
