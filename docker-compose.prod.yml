@@ -340,6 +340,8 @@ services:
       - "traefik.http.routers.branchbox-api.entrypoints=websecure"
       - "traefik.http.routers.branchbox-api.tls=true"
       - "traefik.http.routers.branchbox-api.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.branchbox-api.tls.domains[0].main=${BASE_DOMAIN}"
+      - "traefik.http.routers.branchbox-api.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}}"
       - "traefik.http.routers.branchbox-api.priority=100"
       - "traefik.http.services.branchbox-api.loadbalancer.server.port=8000"
     healthcheck:

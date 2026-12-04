@@ -25,7 +25,7 @@ def test_docker_proxy_rejects_dangerous_container_configs() -> None:
     docker_proxy = _load_module("branchbox_docker_proxy", REPO_ROOT / "apps" / "docker-proxy" / "proxy.py")
 
     valid_payload = {
-        "Labels": {"branchbox.managed": "true"},
+        "Labels": {"branchbox.managed": "true", "branchbox.role": "app"},
         "HostConfig": {
             "Runtime": "runsc",
             "CapDrop": ["ALL"],
@@ -37,16 +37,28 @@ def test_docker_proxy_rejects_dangerous_container_configs() -> None:
     ok, _ = docker_proxy.validate_container_create_payload(valid_payload, require_gvisor=True)
     assert ok is True
 
+    tap_runc_payload = {
+        "Labels": {"branchbox.managed": "true", "branchbox.role": "tap"},
+        "HostConfig": {
+            **valid_payload["HostConfig"],
+            "Runtime": "runc",
+        },
+    }
+    ok_tap, tap_msg = docker_proxy.validate_container_create_payload(tap_runc_payload, require_gvisor=True)
+    assert ok_tap is True, tap_msg
+
     bad_cases = [
-        {"HostConfig": {**valid_payload["HostConfig"], "Privileged": True}},
-        {"HostConfig": {**valid_payload["HostConfig"], "CapAdd": ["SYS_ADMIN"]}},
-        {"HostConfig": {**valid_payload["HostConfig"], "NetworkMode": "host"}},
-        {"HostConfig": {**valid_payload["HostConfig"], "Binds": ["/:/host:rw"]}},
-        {"HostConfig": {**valid_payload["HostConfig"], "PidMode": "host"}},
-        {"HostConfig": {**valid_payload["HostConfig"], "Runtime": "runc"}},
-        {"HostConfig": {**valid_payload["HostConfig"], "CapDrop": ["NET_RAW"]}},
-        {"HostConfig": {**valid_payload["HostConfig"], "ReadonlyRootfs": False}},
-        {"HostConfig": {**valid_payload["HostConfig"], "SecurityOpt": []}},
+        {"Labels": valid_payload["Labels"], "HostConfig": {**valid_payload["HostConfig"], "Privileged": True}},
+        {"Labels": valid_payload["Labels"], "HostConfig": {**valid_payload["HostConfig"], "CapAdd": ["SYS_ADMIN"]}},
+        {"Labels": valid_payload["Labels"], "HostConfig": {**valid_payload["HostConfig"], "NetworkMode": "host"}},
+        {"Labels": valid_payload["Labels"], "HostConfig": {**valid_payload["HostConfig"], "Binds": ["/:/host:rw"]}},
+        {"Labels": valid_payload["Labels"], "HostConfig": {**valid_payload["HostConfig"], "PidMode": "host"}},
+        {"Labels": valid_payload["Labels"], "HostConfig": {**valid_payload["HostConfig"], "Runtime": "runc"}},
+        {"Labels": valid_payload["Labels"], "HostConfig": {**valid_payload["HostConfig"], "CapDrop": ["NET_RAW"]}},
+        {"Labels": valid_payload["Labels"], "HostConfig": {**valid_payload["HostConfig"], "ReadonlyRootfs": False}},
+        {"Labels": valid_payload["Labels"], "HostConfig": {**valid_payload["HostConfig"], "SecurityOpt": []}},
+        {"Labels": {}, "HostConfig": valid_payload["HostConfig"]},
+        {"Labels": tap_runc_payload["Labels"], "HostConfig": {**tap_runc_payload["HostConfig"], "ReadonlyRootfs": False}},
     ]
     for bad in bad_cases:
         ok, _ = docker_proxy.validate_container_create_payload(bad, require_gvisor=True)

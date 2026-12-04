@@ -398,7 +398,7 @@ class SandboxManager:
             "branchbox.created_at": str(int(time.time())),
             "branchbox.branch": branch_name,
             "branchbox.slug": branch_slug,
-            "branchbox.runtime": effective_runtime,
+            "branchbox.runtime": "runc",
         }
         if use_https:
             tap_labels[f"traefik.http.routers.{cname}.tls"] = "true"
@@ -538,7 +538,7 @@ class SandboxManager:
                     image=self.settings.tap_image,
                     name=tap_cname,
                     detach=True,
-                    runtime=effective_runtime,
+                    runtime="runc",
                     network=edge_network_name,
                     mem_limit=self.settings.tap_mem_limit,
                     memswap_limit=parse_mem_limit_bytes(self.settings.tap_mem_limit),

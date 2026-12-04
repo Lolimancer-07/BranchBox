@@ -95,7 +95,7 @@ def validate_container_create_payload(
         return False, "Managed containers must set security_opt=['no-new-privileges:true']."
 
     role = str(labels.get("branchbox.role") or "")
-    if require_gvisor and role in {"app", "tap"}:
+    if require_gvisor and role in {"app"}:
         runtime = str(host_cfg.get("Runtime") or "").strip()
         if runtime != "runsc":
             return False, f"REQUIRE_GVISOR=true forbids runtime='{runtime or 'default'}' for role={role}."

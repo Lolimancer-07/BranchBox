@@ -357,6 +357,7 @@ def test_apply_runtime_resource_env_and_sandbox_manager_injection(tmp_path: Path
     assert custom_env["OPENBLAS_NUM_THREADS"] == "2"
 
     captured_runs: list[dict[str, Any]] = []
+    captured_creates: list[dict[str, Any]] = []
 
     class _StubNet:
         def __init__(self) -> None:
@@ -395,11 +396,12 @@ def test_apply_runtime_resource_env_and_sandbox_manager_injection(tmp_path: Path
             captured_runs.append(kwargs)
             return SimpleNamespace(id="app-container-1")
 
-        def create(self, **_kw: Any) -> Any:
+        def create(self, **kwargs: Any) -> Any:
+            captured_creates.append(kwargs)
             return SimpleNamespace(id="tap-container-1", start=lambda: None)
 
     stub_docker = SimpleNamespace(
-        info=lambda: {"Runtimes": {"runc": {}}},
+        info=lambda: {"Runtimes": {"runc": {}, "runsc": {}}},
         networks=_StubNetworks(),
         images=SimpleNamespace(get=lambda ref: SimpleNamespace(id=ref)),
         containers=_StubContainers(),
@@ -408,8 +410,8 @@ def test_apply_runtime_resource_env_and_sandbox_manager_injection(tmp_path: Path
 
     settings = Settings(
         SANDBOX_BASE_DIR=tmp_path / "sb",
-        SANDBOX_RUNTIME="runc",
-        REQUIRE_GVISOR=False,
+        SANDBOX_RUNTIME="runsc",
+        REQUIRE_GVISOR=True,
         PREVIEW_DOMAIN="localtest.me",
     )
     mgr = SandboxManager(settings=settings, docker_client=stub_docker)  # type: ignore[arg-type]
@@ -431,7 +433,11 @@ def test_apply_runtime_resource_env_and_sandbox_manager_injection(tmp_path: Path
 
     assert len(captured_runs) == 1
     run_call = captured_runs[0]
+    assert run_call["runtime"] == "runsc"
     assert run_call["mem_limit"] == "3g"
     assert run_call["environment"]["NODE_OPTIONS"] == "--max-old-space-size=1536"
     assert run_call["environment"]["OMP_NUM_THREADS"] == "2"
     assert run_call["environment"]["OPENBLAS_NUM_THREADS"] == "3"
+    assert len(captured_creates) == 1
+    assert captured_creates[0]["runtime"] == "runc"
+    assert captured_creates[0]["labels"]["branchbox.runtime"] == "runc"
