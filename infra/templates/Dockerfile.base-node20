@@ -20,9 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         g++ \
         python3 \
         supervisor \
-    && corepack enable \
-    && (corepack enable pnpm || npm install -g pnpm) \
-    && (corepack enable yarn || npm install -g yarn) \
+    && npm install -g --force pnpm yarn --no-audit --no-fund \
     && rm -rf /var/lib/apt/lists/*
 
 RUN printf '%s\n' \

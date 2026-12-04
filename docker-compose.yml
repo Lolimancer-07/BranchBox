@@ -119,18 +119,39 @@ services:
       HTTPS_PROXY: http://build-egress-proxy:3128
       http_proxy: http://build-egress-proxy:3128
       https_proxy: http://build-egress-proxy:3128
-      NO_PROXY: localhost,127.0.0.1,buildkitd,build-worker
+      NO_PROXY: localhost,127.0.0.1,buildkitd,build-worker,registry
     command:
+      - "--config"
+      - "/etc/buildkit/buildkitd.toml"
       - "--addr"
       - "tcp://0.0.0.0:1234"
       - "--oci-worker-no-process-sandbox"
     volumes:
       - buildkit-data:/home/user/.local/share/buildkit
+      - ./infra/buildkitd.toml:/etc/buildkit/buildkitd.toml:ro
     security_opt:
       - seccomp:unconfined
       - apparmor:unconfined
     networks:
       - branchbox-build-sandbox
+
+  registry:
+    image: registry:2
+    container_name: branchbox-registry
+    restart: unless-stopped
+    environment:
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      REGISTRY_LOG_LEVEL: warn
+    volumes:
+      - registry-data:/var/lib/registry
+    networks:
+      - branchbox-build-sandbox
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5000/v2/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 3s
 
   build-worker:
     build:
@@ -149,12 +170,13 @@ services:
       BUILDKIT_ADDR: tcp://buildkitd:1234
       DOCKER_PROXY_URL: http://docker-proxy:2375
       BUILD_EGRESS_PROXY_URL: http://build-egress-proxy:3128
+      BUILD_CACHE_REGISTRY: ${BUILD_CACHE_REGISTRY:-registry:5000}
       BUILD_WORKER_TOKEN: ${BUILD_WORKER_TOKEN:-branchbox-dev-build-token}
       BUILD_WORKER_HOST: 0.0.0.0
       BUILD_WORKER_PORT: 8090
       HTTP_PROXY: http://build-egress-proxy:3128
       HTTPS_PROXY: http://build-egress-proxy:3128
-      NO_PROXY: localhost,127.0.0.1,docker-proxy,buildkitd,build-egress-proxy
+      NO_PROXY: localhost,127.0.0.1,docker-proxy,buildkitd,build-egress-proxy,registry
     networks:
       - branchbox-build-ctrl
       - branchbox-build-sandbox
@@ -187,6 +209,7 @@ services:
       DOCKER_HOST: tcp://docker-proxy:2375
       BUILD_WORKER_URL: http://build-worker:8090
       BUILD_WORKER_TOKEN: ${BUILD_WORKER_TOKEN:-branchbox-dev-build-token}
+      BUILD_CACHE_REGISTRY: ${BUILD_CACHE_REGISTRY:-registry:5000}
       REQUIRE_BUILD_WORKER: ${REQUIRE_BUILD_WORKER:-true}
       SANDBOX_TTL_MINUTES: ${SANDBOX_TTL_MINUTES:-15}
       SANDBOX_IDLE_TTL_MINUTES: ${SANDBOX_IDLE_TTL_MINUTES:-15}
@@ -221,6 +244,29 @@ services:
       MAX_ACTIVE_SESSIONS: ${MAX_ACTIVE_SESSIONS:-8}
       RATE_LIMIT_SESSIONS_PER_HOUR: ${RATE_LIMIT_SESSIONS_PER_HOUR:-5}
       ENABLE_EPHEMERAL_SERVICES: ${ENABLE_EPHEMERAL_SERVICES:-true}
+      BACKING_SERVICES_ENABLED: ${BACKING_SERVICES_ENABLED:-true}
+      MAX_BACKING_SIDECARS_PER_BRANCH: ${MAX_BACKING_SIDECARS_PER_BRANCH:-3}
+      MAX_BACKING_SIDECARS_TOTAL: ${MAX_BACKING_SIDECARS_TOTAL:-16}
+      BACKING_DATA_SIZE: ${BACKING_DATA_SIZE:-128m}
+      MIGRATION_TIMEOUT_SECONDS: ${MIGRATION_TIMEOUT_SECONDS:-120}
+      MIGRATION_RETRIES: ${MIGRATION_RETRIES:-2}
+      COMPOSE_TRANSLATION_ENABLED: ${COMPOSE_TRANSLATION_ENABLED:-true}
+      SESSION_OVERRIDES_ENABLED: ${SESSION_OVERRIDES_ENABLED:-true}
+      BUILD_DEDUPE_ENABLED: ${BUILD_DEDUPE_ENABLED:-true}
+      GIT_MIRROR_CACHE_ENABLED: ${GIT_MIRROR_CACHE_ENABLED:-true}
+      GIT_MIRROR_CACHE_DIR: ${GIT_MIRROR_CACHE_DIR:-/tmp/branchbox-git-cache}
+      GIT_MIRROR_TTL_SECONDS: ${GIT_MIRROR_TTL_SECONDS:-3600}
+      PREFLIGHT_CACHE_TTL_SECONDS: ${PREFLIGHT_CACHE_TTL_SECONDS:-600}
+      BUILD_LOCK_TTL_SECONDS: ${BUILD_LOCK_TTL_SECONDS:-900}
+      PER_SESSION_BUILD_CONCURRENCY: ${PER_SESSION_BUILD_CONCURRENCY:-2}
+      WARM_POOL_ENABLED: ${WARM_POOL_ENABLED:-false}
+      WARM_POOL_TARGET_COUNT: ${WARM_POOL_TARGET_COUNT:-1}
+      PRIVATE_REPOS_ENABLED: ${PRIVATE_REPOS_ENABLED:-true}
+      PERF_BUDGET_ENFORCEMENT: ${PERF_BUDGET_ENFORCEMENT:-false}
+      EGRESS_ECOSYSTEM_SCOPING: ${EGRESS_ECOSYSTEM_SCOPING:-false}
+      MAX_SUBMODULES: ${MAX_SUBMODULES:-10}
+      MAX_LFS_BYTES: ${MAX_LFS_BYTES:-104857600}
+      HEALTH_CACHE_TTL_SECONDS: ${HEALTH_CACHE_TTL_SECONDS:-2}
       ADMIN_BYPASS_TOKEN: ${ADMIN_BYPASS_TOKEN:-}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
       ALLOW_INSECURE_LOCAL: ${ALLOW_INSECURE_LOCAL:-true}
@@ -300,3 +346,4 @@ services:
 
 volumes:
   buildkit-data:
+  registry-data:

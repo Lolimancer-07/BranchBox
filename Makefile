@@ -4,7 +4,7 @@ PYTEST := apps/orchestrator/.venv/bin/pytest
 RUFF := apps/orchestrator/.venv/bin/ruff
 MYPY := apps/orchestrator/.venv/bin/mypy
 
-.PHONY: test lint typecheck build smoke
+.PHONY: test lint typecheck build smoke bench bench-check compat compat-check
 
 test:
 	$(PYTEST) tests/
@@ -25,3 +25,16 @@ build:
 smoke:
 	./scripts/smoke-test.sh
 	./scripts/security-audit.sh --fixture
+
+bench:
+	./scripts/bench-matrix.sh
+
+bench-check:
+	python3 scripts/check-perf-budget.py perf/baseline/*-matrix.json --enforce
+
+compat:
+	./scripts/run-compat-corpus.sh
+
+compat-check:
+	bash -n scripts/run-compat-corpus.sh
+	$(PY) -c "import sys, yaml; data = yaml.safe_load(open('compat/corpus.yml')); assert data.get('version') == 1; assert data.get('entries'); print('compat/corpus.yml OK')"

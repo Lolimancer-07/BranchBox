@@ -1,13 +1,32 @@
 import ipaddress
 import json
+import os
 import re
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def compute_adaptive_build_concurrency() -> int:
+    """Auto-size concurrent builds from host CPUs and MemAvailable, capped in [1, 4]."""
+    cpus = os.cpu_count() or 2
+    by_cpu = max(1, cpus // 2)
+    mem_cap = 4
+    try:
+        meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore")
+        for line in meminfo.splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                avail_gb = kb / (1024 * 1024)
+                mem_cap = max(1, int(avail_gb // 2.0))
+                break
+    except OSError:
+        pass
+    return max(1, min(4, by_cpu, mem_cap))
 
 MEM_LIMIT_PATTERN = re.compile(r"^\s*(\d+)\s*([kmgKMG]?)\s*$")
 
@@ -70,7 +89,59 @@ class Settings(BaseSettings):
 
     github_token: str = Field(default="", alias="GITHUB_TOKEN")
 
-    max_concurrent_builds: int = Field(default=1, ge=1, alias="MAX_CONCURRENT_BUILDS")
+    max_concurrent_builds: int = Field(
+        default_factory=compute_adaptive_build_concurrency,
+        ge=1,
+        alias="MAX_CONCURRENT_BUILDS",
+    )
+    build_dedupe_enabled: bool = Field(default=True, alias="BUILD_DEDUPE_ENABLED")
+    build_cache_registry: str = Field(default="", alias="BUILD_CACHE_REGISTRY")
+    backing_services_enabled: bool = Field(default=True, alias="BACKING_SERVICES_ENABLED")
+    compose_translation_enabled: bool = Field(default=True, alias="COMPOSE_TRANSLATION_ENABLED")
+    session_overrides_enabled: bool = Field(default=True, alias="SESSION_OVERRIDES_ENABLED")
+    warm_pool_enabled: bool = Field(default=False, alias="WARM_POOL_ENABLED")
+    warm_pool_target_count: int = Field(default=1, ge=0, le=4, alias="WARM_POOL_TARGET_COUNT")
+    private_repos_enabled: bool = Field(default=True, alias="PRIVATE_REPOS_ENABLED")
+    perf_budget_enforcement: bool = Field(default=False, alias="PERF_BUDGET_ENFORCEMENT")
+    egress_ecosystem_scoping: bool = Field(default=False, alias="EGRESS_ECOSYSTEM_SCOPING")
+    git_mirror_cache_enabled: bool = Field(default=True, alias="GIT_MIRROR_CACHE_ENABLED")
+    git_mirror_cache_dir: Path = Field(
+        default=Path("/tmp/branchbox-git-cache"),
+        alias="GIT_MIRROR_CACHE_DIR",
+    )
+    git_mirror_ttl_seconds: int = Field(default=3600, ge=60, alias="GIT_MIRROR_TTL_SECONDS")
+    preflight_cache_ttl_seconds: int = Field(default=600, ge=30, alias="PREFLIGHT_CACHE_TTL_SECONDS")
+    build_lock_ttl_seconds: int = Field(default=900, ge=60, alias="BUILD_LOCK_TTL_SECONDS")
+    per_session_build_concurrency: int = Field(default=2, ge=1, le=8, alias="PER_SESSION_BUILD_CONCURRENCY")
+    max_backing_sidecars_per_branch: int = Field(default=3, ge=0, le=8, alias="MAX_BACKING_SIDECARS_PER_BRANCH")
+    max_backing_sidecars_total: int = Field(default=16, ge=0, le=128, alias="MAX_BACKING_SIDECARS_TOTAL")
+    backing_data_size: str = Field(default="128m", alias="BACKING_DATA_SIZE")
+    migration_timeout_seconds: int = Field(default=120, ge=5, le=600, alias="MIGRATION_TIMEOUT_SECONDS")
+    migration_retries: int = Field(default=2, ge=1, le=5, alias="MIGRATION_RETRIES")
+    max_submodules: int = Field(default=10, ge=0, le=50, alias="MAX_SUBMODULES")
+    max_lfs_bytes: int = Field(default=100 * 1024 * 1024, ge=0, alias="MAX_LFS_BYTES")
+
+    small_mem_limit: str = Field(default="256m", alias="SMALL_MEM_LIMIT")
+    small_nano_cpus: int = Field(default=250_000_000, ge=50_000_000, alias="SMALL_NANO_CPUS")
+    small_pids_limit: int = Field(default=128, ge=32, alias="SMALL_PIDS_LIMIT")
+
+    large_mem_limit: str = Field(default="1g", alias="LARGE_MEM_LIMIT")
+    large_nano_cpus: int = Field(default=1_000_000_000, ge=250_000_000, alias="LARGE_NANO_CPUS")
+    large_pids_limit: int = Field(default=384, ge=32, alias="LARGE_PIDS_LIMIT")
+
+    @field_validator("max_concurrent_builds", mode="before")
+    @classmethod
+    def _coerce_max_concurrent_builds(cls, raw: object) -> int:
+        if isinstance(raw, str):
+            trimmed = raw.strip().lower()
+            if trimmed in {"auto", "0", ""}:
+                return compute_adaptive_build_concurrency()
+            return max(1, min(8, int(trimmed)))
+        if isinstance(raw, int):
+            if raw <= 0:
+                return compute_adaptive_build_concurrency()
+            return max(1, min(8, raw))
+        return 1
     docker_buildkit: bool = Field(default=True, alias="DOCKER_BUILDKIT")
 
     sandbox_ttl_minutes: int | None = Field(default=None, ge=1, alias="SANDBOX_TTL_MINUTES")
@@ -126,6 +197,7 @@ class Settings(BaseSettings):
         alias="ENABLE_EPHEMERAL_SERVICES",
     )
     reaper_interval_seconds: int = Field(default=60, ge=10, alias="REAPER_INTERVAL_SECONDS")
+    health_cache_ttl_seconds: float = Field(default=2.0, ge=0.0, le=30.0, alias="HEALTH_CACHE_TTL_SECONDS")
 
     # Networking & preview origin isolation
     branchbox_network: str = Field(default="branchbox-net", alias="BRANCHBOX_NETWORK")
@@ -375,8 +447,25 @@ class Settings(BaseSettings):
                 pass
         return list(DEFAULT_DEMO_PRESETS)
 
+    def effective_backing_services_enabled(self) -> bool:
+        return bool(self.enable_ephemeral_services and self.backing_services_enabled)
+
     def get_resource_limits(self, profile: str) -> ResourceProfileLimits:
-        if profile == "polyglot_ml":
+        if profile == "small":
+            return ResourceProfileLimits(
+                name="small",
+                mem_limit=self.small_mem_limit,
+                nano_cpus=self.small_nano_cpus,
+                pids_limit=self.small_pids_limit,
+            )
+        if profile == "large":
+            return ResourceProfileLimits(
+                name="large",
+                mem_limit=self.large_mem_limit,
+                nano_cpus=self.large_nano_cpus,
+                pids_limit=self.large_pids_limit,
+            )
+        if profile in {"polyglot_ml", "ml"}:
             return ResourceProfileLimits(
                 name="polyglot_ml",
                 mem_limit=self.polyglot_ml_mem_limit,

@@ -1,0 +1,24 @@
+{
+  "description": "Provisional BranchBox performance guardrails from plan2.md section 4.3. Calibrate on the documented host shape before tightening.",
+  "budgets": {
+    "startup": {
+      "wall_ms": { "p50_ms": 60000, "p95_ms": 120000 }
+    },
+    "branch_add": {
+      "branch_add_ms": { "p50_ms": 45000, "p95_ms": 90000 }
+    },
+    "restart": {
+      "restart_ms": { "p50_ms": 12000, "p95_ms": 25000 }
+    },
+    "api": {
+      "diff_cached_ms": { "p95_ms": 200 },
+      "diff_uncached_ms": { "p95_ms": 4000 },
+      "session_list_ms": { "p95_ms": 150 },
+      "system_health_ms": { "p95_ms": 100 },
+      "ws_reconnect_first_event_ms": { "p95_ms": 500 }
+    },
+    "frontend": {
+      "initial_js_gzip_kb": { "value_max": 300 }
+    }
+  }
+}

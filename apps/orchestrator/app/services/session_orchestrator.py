@@ -4,10 +4,11 @@ import json
 import logging
 import secrets
 import shutil
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import docker
@@ -17,11 +18,13 @@ from redis.asyncio import Redis
 
 from app.config import Settings
 from app.schemas import (
+    BackingServiceHealth,
     BranchInstance,
     BranchStatus,
     BuildMode,
     DeleteSessionResponse,
     DetectedStack,
+    DiagnosticDetail,
     DiffFileContent,
     DiffResponse,
     ExtendSessionResponse,
@@ -35,10 +38,19 @@ from app.schemas import (
     ServiceHealth,
     ServiceSpec,
     SessionAggregateStatus,
+    SessionOverrides,
     SessionServicesResponse,
+    StageTimings,
     TapEvent,
 )
 from app.services.backing_services import detect_backing_requirements
+from app.services.build_scheduler import (
+    PRIORITY_INTERACTIVE,
+    PRIORITY_RESTART,
+    PriorityBuildScheduler,
+    SingleFlightBuildCoordinator,
+    compute_build_key,
+)
 from app.services.builder import (
     BuildError,
     build_fast_standard_image,
@@ -51,9 +63,9 @@ from app.services.builder import (
     can_use_fast_standard,
     inspect_nixpacks_plan,
     select_prewarmed_base_image,
-    shallow_clone_repo,
 )
 from app.services.detector import BranchboxConfigError, detect_stack
+from app.services.diagnostics import classify_failure, scrub_diagnostic_text
 from app.services.diff_comparator import (
     DiffComparator,
     compare_tap_events,
@@ -77,6 +89,7 @@ from app.services.health_prober import (
     upstream_port_redis_key,
 )
 from app.services.rate_limiter import ACTIVE_INSTANCES_SET_KEY
+from app.services.repo_cache import clone_with_mirror_cache
 from app.services.sandbox_manager import SandboxManager, SandboxStartupError
 from app.services.stream_service import (
     StreamService,
@@ -84,8 +97,12 @@ from app.services.stream_service import (
     stream_history_redis_key,
     stream_seq_redis_key,
 )
+from app.services.timing import MetricsRegistry, StageTimer, log_stage_event
 
 logger = logging.getLogger("branchbox.orchestrator")
+
+SESSION_INDEX_KEY = "branchbox:sessions:index"
+ACTIVE_SESSIONS_SET_KEY = "branchbox:sessions:active"
 
 
 class BranchRestartConflictError(RuntimeError):
@@ -111,7 +128,15 @@ class SessionOrchestrator:
         self.docker = docker_client
         self.sandbox_manager = sandbox_manager
         self.stream_service = StreamService(settings=settings, redis_client=redis_client)
-        self._build_semaphore = asyncio.Semaphore(settings.max_concurrent_builds)
+        self.build_scheduler = PriorityBuildScheduler(
+            max_concurrent=settings.max_concurrent_builds,
+            per_session_limit=settings.per_session_build_concurrency,
+        )
+        self.build_coordinator = SingleFlightBuildCoordinator(
+            redis_client,
+            docker_client,
+            lock_ttl_seconds=settings.build_lock_ttl_seconds,
+        )
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._session_tasks: dict[str, asyncio.Task[None]] = {}
         self._branch_tasks: dict[str, asyncio.Task[None]] = {}
@@ -120,21 +145,48 @@ class SessionOrchestrator:
         self._restarting_instances: set[str] = set()
         self._comparators: dict[str, DiffComparator] = {}
         self._instance_secrets: dict[str, list[str]] = {}
-        self._metrics: dict[str, int] = {
-            "sessions_created": 0,
-            "builds_started": 0,
-            "builds_succeeded": 0,
-            "builds_failed": 0,
-            "restarts_succeeded": 0,
-            "restarts_failed": 0,
-            "sessions_deleted": 0,
-        }
+        self._session_overrides: dict[str, SessionOverrides] = {}
+        self._session_env_overrides: dict[str, dict[str, str]] = {}
+        self._session_tokens: dict[str, str] = {}
+        self._session_started: dict[str, float] = {}
+        self._session_preflight_ms: dict[str, float] = {}
+        self.metrics_registry = MetricsRegistry()
+        self._metrics: dict[str, int] = self.metrics_registry.counters_snapshot()
+
+    def _inc_metric(self, name: str, delta: int = 1) -> int:
+        val = self.metrics_registry.inc(name, delta)
+        self._metrics[name] = val
+        return val
 
     def metrics_snapshot(self) -> dict[str, int]:
-        return {
-            **self._metrics,
+        extra = {
             "active_branch_tasks": len(self._branch_tasks),
             "active_comparators": len(self._comparators),
+            "active_builds": self.build_scheduler.active_count,
+            "build_queue_waiting": self.build_scheduler.waiting_count,
+        }
+        merged = self.metrics_registry.counters_snapshot(self._metrics)
+        merged.update(extra)
+        return merged
+
+    def metrics_detail(self) -> dict[str, object]:
+        counters = self.metrics_snapshot()
+        return {
+            "counters": counters,
+            "histograms": self.metrics_registry.histograms_snapshot(),
+            "build_queue": {
+                "max_concurrent_builds": self.settings.max_concurrent_builds,
+                "per_session_build_concurrency": self.settings.per_session_build_concurrency,
+                "active_builds": self.build_scheduler.active_count,
+                "waiting": self.build_scheduler.waiting_count,
+            },
+            "cache": {
+                "build_cache_hits": counters.get("build_cache_hits", 0),
+                "build_dedupes": counters.get("build_dedupes", 0),
+                "clone_cache_hits": counters.get("clone_cache_hits", 0),
+                "registry_cache_hits": counters.get("registry_cache_hits", 0),
+                "registry_fail_opens": counters.get("registry_fail_opens", 0),
+            },
         }
 
     @staticmethod
@@ -367,6 +419,11 @@ class SessionOrchestrator:
         key = self.session_key(session.session_id)
         async with self.redis.pipeline(transaction=False) as pipe:
             pipe.set(key, session.model_dump_json(), ex=self.settings.session_redis_ttl_seconds)
+            pipe.zadd(SESSION_INDEX_KEY, {session.session_id: time.time()})
+            if session.status == "stopped":
+                pipe.srem(ACTIVE_SESSIONS_SET_KEY, session.session_id)
+            else:
+                pipe.sadd(ACTIVE_SESSIONS_SET_KEY, session.session_id)
             await pipe.execute()
 
     async def _mutate_instance(
@@ -391,6 +448,11 @@ class SessionOrchestrator:
         resource_metrics: ResourceMetrics | None = None,
         error: str | None = None,
         error_code: str | None = None,
+        diagnostic: DiagnosticDetail | None = None,
+        timings: StageTimings | None = None,
+        backing_services: list[str] | None = None,
+        backing_service_status: list[BackingServiceHealth] | None = None,
+        effective_config_source: str | None = None,
     ) -> tuple[SandboxSession | None, BranchInstance | None]:
         lock = self._get_session_lock(session_id)
         async with lock:
@@ -435,6 +497,18 @@ class SessionOrchestrator:
                         updates["error"] = error
                     if error_code is not None:
                         updates["error_code"] = error_code
+                    if diagnostic is not None:
+                        updates["diagnostic"] = diagnostic
+                    elif error == "" and error_code == "":
+                        updates["diagnostic"] = None
+                    if timings is not None:
+                        updates["timings"] = timings
+                    if backing_services is not None:
+                        updates["backing_services"] = backing_services
+                    if backing_service_status is not None:
+                        updates["backing_service_status"] = backing_service_status
+                    if effective_config_source is not None:
+                        updates["effective_config_source"] = effective_config_source
                     eff_status = str(updates.get("status", inst.status))
                     eff_cid = updates.get("container_id", inst.container_id)
                     updates["terminal_available"] = (eff_status == "running" and bool(eff_cid))
@@ -469,12 +543,30 @@ class SessionOrchestrator:
                     "resource_profile": target.resource_profile,
                     "detected_stack": target.detected_stack.model_dump() if target.detected_stack else None,
                     "security_posture": target.security_posture.model_dump() if target.security_posture else None,
+                    "backing_services": target.backing_services,
+                    "effective_config_source": target.effective_config_source,
+                    "diagnostic": target.diagnostic.model_dump() if target.diagnostic else None,
+                    "timings": target.timings.model_dump() if target.timings else None,
                     "expires_at": session.expires_at,
                     "max_expires_at": session.max_expires_at,
                     "extended_count": session.extended_count,
                     "error": target.error,
                     "error_code": target.error_code,
                 },
+            )
+
+        if timings is not None and status is None:
+            await self.publish_stream_event(
+                session_id,
+                event_type="timing",
+                branch=target.branch_name,
+                service="timing",
+                payload={
+                    "instance_id": target.instance_id,
+                    "branch_slug": target.branch_slug,
+                    "timings": target.timings.model_dump() if target.timings else None,
+                },
+                persist_history=False,
             )
 
         if services is not None or detected_stack is not None:
@@ -503,7 +595,10 @@ class SessionOrchestrator:
         token: str | None = None,
         *,
         owner_id: str = "local",
+        overrides: SessionOverrides | None = None,
     ) -> SandboxSession:
+        request_started = time.monotonic()
+        preflight_started = time.monotonic()
         parsed = await check_repo_preflight(
             repo_url,
             sandbox_base_dir=self.settings.sandbox_base_dir,
@@ -512,6 +607,7 @@ class SessionOrchestrator:
             allow_local_fixtures=self.settings.allow_local_fixtures,
             redis_client=self.redis,
         )
+        preflight_ms = round((time.monotonic() - preflight_started) * 1000.0, 2)
         clean_branches = [validate_branch_name(b) for b in branches]
         await verify_branches_exist(
             parsed,
@@ -521,6 +617,19 @@ class SessionOrchestrator:
         )
 
         session_id = await self._generate_unique_session_id()
+        self._session_started[session_id] = request_started
+        self._session_preflight_ms[session_id] = preflight_ms
+        self._session_tokens[session_id] = token or ""
+        if overrides is not None:
+            # Never store raw env_overrides secret values in shared override object persisted/reused carelessly
+            self._session_overrides[session_id] = overrides.model_copy(
+                update={"env_overrides": {k: "" for k in overrides.env_overrides}}
+            )
+            if overrides.env_overrides:
+                self._session_env_overrides[session_id] = dict(overrides.env_overrides)
+                self._instance_secrets[f"__session_{session_id}"] = [
+                    v for v in overrides.env_overrides.values() if len(v) >= 4
+                ]
         now_dt = datetime.now(UTC)
         expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_idle_ttl_minutes)
         max_expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_max_lifetime_minutes)
@@ -568,6 +677,12 @@ class SessionOrchestrator:
             last_activity_at=now_iso,
             extended_count=0,
             updated_at=now_iso,
+            overrides_configured=overrides is not None,
+            override_root_subdir=overrides.root_subdir if overrides else None,
+            timings=StageTimings(
+                preflight_ms=preflight_ms,
+                stages_ms={"preflight_ms": preflight_ms},
+            ),
         )
 
         await self._save_session(session)
@@ -576,7 +691,7 @@ class SessionOrchestrator:
                 Awaitable[int],
                 self.redis.sadd(ACTIVE_INSTANCES_SET_KEY, *(inst.instance_id for inst in instances)),
             )
-        self._metrics["sessions_created"] += 1
+        self._inc_metric("sessions_created")
         await self.redis.set(
             self.activity_key(session_id),
             now_iso,
@@ -738,6 +853,84 @@ class SessionOrchestrator:
         self._branch_tasks[new_inst.instance_id] = branch_task
         return session
 
+    async def retry_session(
+        self,
+        session_id: str,
+        *,
+        overrides: SessionOverrides | None = None,
+        branches: list[str] | None = None,
+    ) -> SandboxSession | None:
+        session = await self.get_session(session_id)
+        if session is None:
+            return None
+        if session.status == "stopped":
+            raise ValueError("Cannot retry a stopped session.")
+
+        if overrides is not None:
+            self._session_overrides[session_id] = overrides.model_copy(
+                update={"env_overrides": {k: "" for k in overrides.env_overrides}}
+            )
+            if overrides.env_overrides:
+                merged_env = dict(self._session_env_overrides.get(session_id, {}))
+                merged_env.update(overrides.env_overrides)
+                self._session_env_overrides[session_id] = merged_env
+                self._instance_secrets[f"__session_{session_id}"] = [
+                    v for v in merged_env.values() if len(v) >= 4
+                ]
+
+        target_set = set(branches) if branches else None
+        targets: list[BranchInstance] = []
+        lock = self._get_session_lock(session_id)
+        async with lock:
+            fresh = await self.get_session(session_id)
+            if fresh is None:
+                return None
+            if overrides is not None:
+                fresh.overrides_configured = True
+                fresh.override_root_subdir = overrides.root_subdir
+            for idx, inst in enumerate(fresh.instances):
+                should_retry = (
+                    inst.branch_name in target_set
+                    if target_set is not None
+                    else inst.status == "failed"
+                )
+                if not should_retry:
+                    continue
+                if inst.instance_id in self._branch_tasks and not self._branch_tasks[inst.instance_id].done():
+                    raise ValueError(f"Branch '{inst.branch_name}' is currently provisioning.")
+                reset_inst = inst.model_copy(
+                    update={
+                        "status": "queued",
+                        "error": None,
+                        "error_code": None,
+                        "diagnostic": None,
+                        "terminal_available": False,
+                    }
+                )
+                fresh.instances[idx] = reset_inst
+                targets.append(reset_inst)
+            if targets:
+                await self._save_session(fresh)
+                await cast(
+                    Awaitable[int],
+                    self.redis.sadd(ACTIVE_INSTANCES_SET_KEY, *(t.instance_id for t in targets)),
+                )
+            session = fresh
+
+        for inst in targets:
+            await self.publish_log(
+                session_id,
+                inst.branch_name,
+                f"[branchbox] Retrying '{inst.branch_name}' with updated configuration...",
+                default_service="branchbox",
+            )
+            task = asyncio.create_task(
+                self._provision_branch(session, inst, priority=PRIORITY_RESTART),
+                name=f"branchbox-branch-{inst.instance_id}",
+            )
+            self._branch_tasks[inst.instance_id] = task
+        return session
+
     async def _build_nixpacks_or_fast(
         self,
         *,
@@ -746,21 +939,29 @@ class SessionOrchestrator:
         stack: DetectedStack,
         build_log: Callable[[str], Awaitable[None]],
         sys_log: Callable[[str], Awaitable[None]],
+        cache_registry: str = "",
+        cache_key: str = "",
+        telemetry_out: dict[str, Any] | None = None,
     ) -> None:
         nix_start_cmd: str | None = None
         nix_build_cmd: str | None = None
         nix_pkgs: list[str] | None = None
         primary_svc = stack.services[0] if len(stack.services) == 1 else None
-        if (
-            stack.source == "heuristic"
-            and not (clone_dir / "Procfile").is_file()
-            and primary_svc is not None
-        ):
-            if primary_svc.build_cmd and stack.has_go:
-                nix_build_cmd = primary_svc.build_cmd
-                nix_start_cmd = primary_svc.cmd
-            elif stack.has_python:
-                nix_start_cmd = primary_svc.cmd
+        if primary_svc is not None:
+            if stack.apt_pkgs:
+                nix_pkgs = list(stack.apt_pkgs)
+            if stack.source in {"branchbox_yml"} or stack.setup_cmd or primary_svc.build_cmd or primary_svc.cmd:
+                if stack.source != "heuristic":
+                    nix_build_cmd = primary_svc.build_cmd
+                    nix_start_cmd = primary_svc.cmd
+                elif not (clone_dir / "Procfile").is_file():
+                    if primary_svc.build_cmd and stack.has_go:
+                        nix_build_cmd = primary_svc.build_cmd
+                        nix_start_cmd = primary_svc.cmd
+                    elif stack.has_python:
+                        nix_start_cmd = primary_svc.cmd
+
+        nix_dir = clone_dir / stack.root_subdir if stack.root_subdir and stack.root_subdir != "." else clone_dir
 
         built_fast = False
         if can_use_fast_standard(clone_dir, stack):
@@ -779,6 +980,9 @@ class SessionOrchestrator:
                         build_worker_url=self.settings.build_worker_url,
                         build_worker_token=self.settings.build_worker_token,
                         require_build_worker=self.settings.require_build_worker,
+                        cache_registry=cache_registry,
+                        cache_key=cache_key,
+                        telemetry_out=telemetry_out,
                     )
                     built_fast = True
                 except BuildError as fast_exc:
@@ -787,12 +991,13 @@ class SessionOrchestrator:
                     )
 
         if not built_fast:
-            plan = await inspect_nixpacks_plan(clone_dir)
+            plan = await inspect_nixpacks_plan(nix_dir)
             nix_provider = str(
                 (plan.get("variables") or {}).get("NIXPACKS_METADATA", "")
             ).strip().lower()
             if (
                 nix_start_cmd
+                and stack.source == "heuristic"
                 and any(tok in nix_start_cmd for tok in ("python", "uvicorn", "gunicorn"))
                 and nix_provider not in {"", "python"}
             ):
@@ -805,10 +1010,10 @@ class SessionOrchestrator:
                 and not nix_provider
                 and any(tok in nix_start_cmd for tok in ("python", "uvicorn", "gunicorn"))
             ):
-                nix_pkgs = ["python3"]
+                nix_pkgs = list(dict.fromkeys([*(nix_pkgs or []), "python3"]))
 
             await build_with_nixpacks(
-                clone_dir=clone_dir,
+                clone_dir=nix_dir,
                 image_name=img_name,
                 docker_buildkit=self.settings.docker_buildkit,
                 log_cb=build_log,
@@ -819,6 +1024,9 @@ class SessionOrchestrator:
                 build_worker_url=self.settings.build_worker_url,
                 build_worker_token=self.settings.build_worker_token,
                 require_build_worker=self.settings.require_build_worker,
+                cache_registry=cache_registry,
+                cache_key=cache_key,
+                telemetry_out=telemetry_out,
             )
 
     @staticmethod
@@ -877,6 +1085,9 @@ class SessionOrchestrator:
         public_env: dict[str, str],
         build_log: Callable[[str], Awaitable[None]],
         sys_log: Callable[[str], Awaitable[None]],
+        cache_registry: str = "",
+        cache_key: str = "",
+        telemetry_out: dict[str, Any] | None = None,
     ) -> None:
         await sys_log(f"[branchbox] Stage: building {stack.mode} image {img_name}")
 
@@ -894,6 +1105,9 @@ class SessionOrchestrator:
                     build_worker_url=self.settings.build_worker_url,
                     build_worker_token=self.settings.build_worker_token,
                     require_build_worker=self.settings.require_build_worker,
+                    cache_registry=cache_registry,
+                    cache_key=cache_key,
+                    telemetry_out=telemetry_out,
                 )
             except BuildError as exc:
                 prewarmed = await asyncio.to_thread(select_prewarmed_base_image, stack, self.docker)
@@ -915,6 +1129,9 @@ class SessionOrchestrator:
                     build_worker_url=self.settings.build_worker_url,
                     build_worker_token=self.settings.build_worker_token,
                     require_build_worker=self.settings.require_build_worker,
+                    cache_registry=cache_registry,
+                    cache_key=cache_key,
+                    telemetry_out=telemetry_out,
                 )
         elif stack.mode == "static_html":
             await build_static_html_image(
@@ -927,6 +1144,9 @@ class SessionOrchestrator:
                 build_worker_url=self.settings.build_worker_url,
                 build_worker_token=self.settings.build_worker_token,
                 require_build_worker=self.settings.require_build_worker,
+                cache_registry=cache_registry,
+                cache_key=cache_key,
+                telemetry_out=telemetry_out,
             )
         elif stack.mode == "native_dockerfile":
             await build_native_dockerfile_image(
@@ -940,6 +1160,9 @@ class SessionOrchestrator:
                 build_worker_url=self.settings.build_worker_url,
                 build_worker_token=self.settings.build_worker_token,
                 require_build_worker=self.settings.require_build_worker,
+                cache_registry=cache_registry,
+                cache_key=cache_key,
+                telemetry_out=telemetry_out,
             )
         elif stack.mode == "recipe":
             await build_recipe_image(
@@ -953,6 +1176,9 @@ class SessionOrchestrator:
                 build_worker_url=self.settings.build_worker_url,
                 build_worker_token=self.settings.build_worker_token,
                 require_build_worker=self.settings.require_build_worker,
+                cache_registry=cache_registry,
+                cache_key=cache_key,
+                telemetry_out=telemetry_out,
             )
         else:
             await self._build_nixpacks_or_fast(
@@ -961,6 +1187,9 @@ class SessionOrchestrator:
                 stack=stack,
                 build_log=build_log,
                 sys_log=sys_log,
+                cache_registry=cache_registry,
+                cache_key=cache_key,
+                telemetry_out=telemetry_out,
             )
 
     async def _build_with_fallbacks(
@@ -979,6 +1208,9 @@ class SessionOrchestrator:
         hydrated_vars: dict[str, str],
         build_log: Callable[[str], Awaitable[None]],
         sys_log: Callable[[str], Awaitable[None]],
+        cache_registry: str = "",
+        cache_key: str = "",
+        telemetry_out: dict[str, Any] | None = None,
     ) -> tuple[DetectedStack, dict[str, str], dict[str, str], str | None]:
         try:
             await self._build_single_stack(
@@ -988,6 +1220,9 @@ class SessionOrchestrator:
                 public_env=public_env,
                 build_log=build_log,
                 sys_log=sys_log,
+                cache_registry=cache_registry,
+                cache_key=cache_key,
+                telemetry_out=telemetry_out,
             )
             return stack, secondary_urls, public_env, ws_url
         except BuildError as primary_exc:
@@ -1023,6 +1258,9 @@ class SessionOrchestrator:
                     hydrated_vars=hydrated_vars,
                     build_log=build_log,
                     sys_log=sys_log,
+                    cache_registry=cache_registry,
+                    cache_key=cache_key,
+                    telemetry_out=telemetry_out,
                 )
 
             # 2. If recipe or polyglot failed, fall back to Nixpacks (primary web dir or repo root)
@@ -1072,6 +1310,9 @@ class SessionOrchestrator:
                         build_worker_url=self.settings.build_worker_url,
                         build_worker_token=self.settings.build_worker_token,
                         require_build_worker=self.settings.require_build_worker,
+                        cache_registry=cache_registry,
+                        cache_key=cache_key,
+                        telemetry_out=telemetry_out,
                     )
                     return nix_stack, secondary_urls, public_env, ws_url
                 except BuildError as nix_exc:
@@ -1123,6 +1364,9 @@ class SessionOrchestrator:
                         build_worker_url=self.settings.build_worker_url,
                         build_worker_token=self.settings.build_worker_token,
                         require_build_worker=self.settings.require_build_worker,
+                        cache_registry=cache_registry,
+                        cache_key=cache_key,
+                        telemetry_out=telemetry_out,
                     )
                     return static_stack, secondary_urls, public_env, ws_url
 
@@ -1141,7 +1385,13 @@ class SessionOrchestrator:
         finally:
             self._session_tasks.pop(session.session_id, None)
 
-    async def _provision_branch(self, session: SandboxSession, instance: BranchInstance) -> None:
+    async def _provision_branch(
+        self,
+        session: SandboxSession,
+        instance: BranchInstance,
+        *,
+        priority: int = PRIORITY_INTERACTIVE,
+    ) -> None:
         session_id = session.session_id
         instance_id = instance.instance_id
         branch_name = instance.branch_name
@@ -1150,53 +1400,114 @@ class SessionOrchestrator:
         img_name = self.sandbox_manager.image_name(instance_id)
         cname = self.sandbox_manager.container_name(instance_id)
         started_container_id: str | None = None
+        timer = StageTimer()
+        current_stage = "clone"
+        recent_logs: list[str] = []
+        session_token = self._session_tokens.get(session_id, "") or self.settings.github_token
+        cache_registry = self.settings.build_cache_registry.strip()
+        build_key = ""
+        build_telemetry: dict[str, object] = {}
+        await self.build_coordinator.release_instance_refs(instance_id)
 
         async def build_log(line: str) -> None:
             safe_line = mask_secrets(line, self._instance_secrets.get(instance_id, ()))
+            if timer.record_first_log() is not None:
+                await self._mutate_instance(session_id, instance_id, timings=timer.to_schema())
+            recent_logs.append(safe_line)
+            if len(recent_logs) > 80:
+                del recent_logs[: len(recent_logs) - 80]
             await self.publish_log(session_id, branch_name, safe_line, default_service="build")
 
         async def sys_log(line: str) -> None:
             safe_line = mask_secrets(line, self._instance_secrets.get(instance_id, ()))
+            if timer.record_first_log() is not None:
+                await self._mutate_instance(session_id, instance_id, timings=timer.to_schema())
+            recent_logs.append(safe_line)
+            if len(recent_logs) > 80:
+                del recent_logs[: len(recent_logs) - 80]
             await self.publish_log(session_id, branch_name, safe_line, default_service="branchbox")
 
         try:
-            self._metrics["builds_started"] += 1
+            self._inc_metric("builds_started")
             # Clone & detect concurrently before acquiring the build slot semaphore
+            current_stage = "clone"
             await self._mutate_instance(session_id, instance_id, status="cloning")
             await sys_log(f"[branchbox] Stage: cloning {session.owner}/{session.repo_name} ({branch_name})")
-            commit_sha = await shallow_clone_repo(
-                session.repo_url,
-                branch_name,
-                clone_dir,
-                build_log,
-                timeout_seconds=self.settings.clone_timeout_seconds,
-            )
-            await self._mutate_instance(session_id, instance_id, commit_sha=commit_sha)
-
-            hydration = await asyncio.to_thread(hydrate_env_file, clone_dir, write_file=False)
-            if hydration.secret_values:
-                self._instance_secrets[instance_id] = hydration.secret_values
-            if hydration.hydrated_vars:
-                await sys_log(
-                    f"[env] Prepared {len(hydration.hydrated_vars)} runtime env keys from {hydration.source_file} "
-                    f"(injected at container start, excluded from image build): {', '.join(hydration.masked_summary)}"
+            with timer.measure("clone"):
+                commit_sha, clone_cache_hit = await clone_with_mirror_cache(
+                    clone_url=session.repo_url,
+                    branch=branch_name,
+                    dest_dir=clone_dir,
+                    cache_dir=self.settings.git_mirror_cache_dir,
+                    owner_scope=session.owner_id,
+                    log_cb=build_log,
+                    token=session_token,
+                    enabled=self.settings.git_mirror_cache_enabled,
+                    timeout_seconds=self.settings.clone_timeout_seconds,
                 )
-
-            stack = await asyncio.to_thread(detect_stack, clone_dir)
-            backing_reqs = await asyncio.to_thread(
-                detect_backing_requirements,
-                clone_dir,
-                hydration.hydrated_vars,
+            timer.clone_cache_hit = clone_cache_hit
+            log_stage_event(
+                logger,
+                stage="clone",
+                session_id=session_id,
+                instance_id=instance_id,
+                branch=branch_name,
+                duration_ms=timer.stages_ms.get("clone_ms"),
             )
-            if hydration.hydrated_vars:
+            await self._mutate_instance(
+                session_id,
+                instance_id,
+                commit_sha=commit_sha,
+                timings=timer.to_schema(),
+            )
+
+            current_stage = "detect"
+            overrides = self._session_overrides.get(session_id)
+            session_env_overrides = dict(self._session_env_overrides.get(session_id, {}))
+            with timer.measure("detect"):
+                hydration = await asyncio.to_thread(hydrate_env_file, clone_dir, write_file=False)
+                # Merge runtime env overrides cleanly without leaking secrets into build args
+                runtime_hydrated_vars = dict(hydration.hydrated_vars)
+                if session_env_overrides:
+                    runtime_hydrated_vars.update(session_env_overrides)
+                secret_vals = list(hydration.secret_values)
+                for ov_val in session_env_overrides.values():
+                    if len(ov_val) >= 4 and ov_val not in secret_vals:
+                        secret_vals.append(ov_val)
+                if secret_vals:
+                    self._instance_secrets[instance_id] = secret_vals
+                if runtime_hydrated_vars:
+                    masked_keys = sorted(runtime_hydrated_vars.keys())
+                    await sys_log(
+                        f"[env] Prepared {len(runtime_hydrated_vars)} runtime env keys "
+                        f"(injected at container start, excluded from image build): {', '.join(masked_keys[:12])}"
+                    )
+
+                stack = await asyncio.to_thread(detect_stack, clone_dir, overrides=overrides)
+                backing_reqs = await asyncio.to_thread(
+                    detect_backing_requirements,
+                    clone_dir,
+                    runtime_hydrated_vars,
+                )
+                backing_reqs.apply_declared(list(stack.declared_backing_services))
+            if runtime_hydrated_vars:
                 stack = stack.model_copy(
                     update={
                         "has_env_example": True,
-                        "hydrated_env_keys": sorted(hydration.hydrated_vars.keys()),
+                        "hydrated_env_keys": sorted(runtime_hydrated_vars.keys()),
                     }
                 )
             secondary_urls, public_env = self.sandbox_manager.compute_secondary_routes(branch_slug, stack)
             ws_url = secondary_urls.get("ws") or secondary_urls.get("mqtt_ws")
+            build_key = compute_build_key(
+                canonical_repo_url=session.repo_url,
+                commit_sha=commit_sha,
+                stack=stack,
+                public_env=public_env,
+                owner_id=session.owner_id,
+                is_private=bool(session_token.strip()),
+            )
+            timer.build_key = build_key
             initial_services = [
                 ServiceHealth(
                     name=svc.name,
@@ -1206,6 +1517,8 @@ class SessionOrchestrator:
                 )
                 for svc in stack.services
             ]
+            backing_kinds = backing_reqs.requested_kinds
+            config_source = "session_override" if overrides is not None else stack.source
             await self._mutate_instance(
                 session_id,
                 instance_id,
@@ -1215,6 +1528,9 @@ class SessionOrchestrator:
                 secondary_urls=secondary_urls,
                 ws_url=ws_url,
                 services=initial_services,
+                timings=timer.to_schema(),
+                backing_services=backing_kinds,
+                effective_config_source=config_source,
             )
 
             limits = self.settings.get_resource_limits(stack.resource_profile)
@@ -1226,55 +1542,124 @@ class SessionOrchestrator:
                 f"stack={stack.languages or ['auto']} | services=[{svc_summary}]{writable_note}"
             )
 
-            if self._build_semaphore.locked():
+            current_stage = "build_queue"
+            if self.build_scheduler.is_locked():
+                self._inc_metric("queue_enqueued")
                 await sys_log(
                     f"[branchbox] Waiting for build slot (MAX_CONCURRENT_BUILDS={self.settings.max_concurrent_builds})..."
                 )
 
-            async with self._build_semaphore:
-                await self._mutate_instance(session_id, instance_id, status="building")
-                stack, secondary_urls, public_env, ws_url = await self._build_with_fallbacks(
+            timer.start_stage("build_queue")
+            async with self.build_scheduler.slot(session_id, priority=priority):
+                timer.end_stage("build_queue")
+                current_stage = "build"
+                await self._mutate_instance(
+                    session_id,
+                    instance_id,
+                    status="building",
+                    timings=timer.to_schema(),
+                )
+
+                async def _build_once() -> None:
+                    nonlocal stack, secondary_urls, public_env, ws_url
+                    stack, secondary_urls, public_env, ws_url = await self._build_with_fallbacks(
+                        session_id=session_id,
+                        instance_id=instance_id,
+                        branch_name=branch_name,
+                        branch_slug=branch_slug,
+                        clone_dir=clone_dir,
+                        img_name=img_name,
+                        stack=stack,
+                        secondary_urls=secondary_urls,
+                        public_env=public_env,
+                        ws_url=ws_url,
+                        hydrated_vars=runtime_hydrated_vars,
+                        build_log=build_log,
+                        sys_log=sys_log,
+                        cache_registry=cache_registry,
+                        cache_key=build_key,
+                        telemetry_out=build_telemetry,
+                    )
+
+                with timer.measure("build"):
+                    cache_hit, deduped = await self.build_coordinator.execute_or_reuse(
+                        build_key=build_key,
+                        instance_id=instance_id,
+                        instance_img_name=img_name,
+                        build_fn=_build_once,
+                        log_cb=build_log,
+                        dedupe_enabled=self.settings.build_dedupe_enabled,
+                    )
+                timer.build_cache_hit = cache_hit
+                timer.build_deduped = deduped
+                image_load_ms = build_telemetry.get("image_load_ms")
+                if isinstance(image_load_ms, (int, float)):
+                    timer.stages_ms["image_load_ms"] = round(float(image_load_ms), 2)
+                timer.registry_cache_hit = bool(build_telemetry.get("registry_cache_used"))
+                if build_telemetry.get("registry_fail_open"):
+                    self._inc_metric("registry_fail_opens")
+                log_stage_event(
+                    logger,
+                    stage="build",
                     session_id=session_id,
                     instance_id=instance_id,
-                    branch_name=branch_name,
-                    branch_slug=branch_slug,
-                    clone_dir=clone_dir,
-                    img_name=img_name,
-                    stack=stack,
-                    secondary_urls=secondary_urls,
-                    public_env=public_env,
-                    ws_url=ws_url,
-                    hydrated_vars=hydration.hydrated_vars,
-                    build_log=build_log,
-                    sys_log=sys_log,
+                    branch=branch_name,
+                    mode=stack.mode,
+                    duration_ms=timer.stages_ms.get("build_ms"),
+                    cache_hit=timer.build_cache_hit,
+                    deduped=timer.build_deduped,
                 )
 
             # Build semaphore released; start container, probe health, and stream logs in parallel!
-            await self._mutate_instance(session_id, instance_id, status="starting")
+            current_stage = "start"
+            await self._mutate_instance(
+                session_id,
+                instance_id,
+                status="starting",
+                timings=timer.to_schema(),
+            )
             await sys_log(
                 f"[branchbox] Stage: starting isolated container on {instance.network_name} (internal=True) -> {instance.preview_url}"
             )
 
             backing_notes: list[str] = []
-            container_id, net_name, tap_container_id, tap_port_map, posture = (
-                await self.sandbox_manager.start_branch_container(
-                    session_id=session_id,
-                    instance_id=instance_id,
-                    owner=session.owner,
-                    repo=session.repo_name,
-                    branch_name=branch_name,
-                    branch_slug=branch_slug,
-                    stack=stack,
-                    secondary_urls=secondary_urls,
-                    public_env=public_env,
-                    hydrated_env=hydration.hydrated_vars,
-                    backing_reqs=backing_reqs,
-                    backing_notes_out=backing_notes,
+            backing_statuses: list[Any] = []
+            with timer.measure("container_start"):
+                container_id, net_name, tap_container_id, tap_port_map, posture = (
+                    await self.sandbox_manager.start_branch_container(
+                        session_id=session_id,
+                        instance_id=instance_id,
+                        owner=session.owner,
+                        repo=session.repo_name,
+                        branch_name=branch_name,
+                        branch_slug=branch_slug,
+                        stack=stack,
+                        secondary_urls=secondary_urls,
+                        public_env=public_env,
+                        hydrated_env=runtime_hydrated_vars,
+                        backing_reqs=backing_reqs,
+                        backing_notes_out=backing_notes,
+                        backing_statuses_out=backing_statuses,
+                    )
                 )
-            )
             started_container_id = container_id
             for note in backing_notes:
                 await sys_log(f"[backing] {note}")
+            if backing_statuses:
+                await self._mutate_instance(
+                    session_id,
+                    instance_id,
+                    backing_service_status=[
+                        BackingServiceHealth(
+                            kind=status.kind,
+                            container_id=status.container_id,
+                            running=status.running,
+                            ready=status.ready,
+                            detail=status.detail,
+                        )
+                        for status in backing_statuses
+                    ],
+                )
             await sys_log(
                 f"[security] runtime={posture.runtime} gvisor={posture.gvisor_enforced} "
                 f"internal_net=true egress_blocked=true ro_rootfs=true cap_drop=ALL "
@@ -1288,6 +1673,7 @@ class SessionOrchestrator:
                 tap_port_map=tap_port_map,
                 network_name=net_name,
                 security_posture=posture,
+                timings=timer.to_schema(),
             )
 
             self._start_runtime_log_stream(session_id, instance_id, branch_name, container_id)
@@ -1295,18 +1681,33 @@ class SessionOrchestrator:
             async def _on_svc_update(svc_list: list[ServiceHealth]) -> None:
                 await self._mutate_instance(session_id, instance_id, services=svc_list)
 
-            final_services = await self.sandbox_manager.wait_until_ready(
-                container_id=container_id,
-                instance_id=instance_id,
-                branch_slug=branch_slug,
-                stack=stack,
-                on_services_update=_on_svc_update,
-                log_cb=sys_log,
-                redis_client=self.redis,
-            )
+            current_stage = "health_probe"
+            with timer.measure("health_probe"):
+                final_services = await self.sandbox_manager.wait_until_ready(
+                    container_id=container_id,
+                    instance_id=instance_id,
+                    branch_slug=branch_slug,
+                    stack=stack,
+                    on_services_update=_on_svc_update,
+                    log_cb=sys_log,
+                    redis_client=self.redis,
+                )
             detected_port = next(
                 (s.port for s in final_services if s.is_primary_web and s.port is not None),
                 stack.primary_web_port,
+            )
+            final_timings = timer.finish(status="running")
+            self.metrics_registry.observe_timings(final_timings)
+            log_stage_event(
+                logger,
+                stage="running",
+                session_id=session_id,
+                instance_id=instance_id,
+                branch=branch_name,
+                mode=stack.mode,
+                duration_ms=final_timings.total_ms,
+                cache_hit=final_timings.build_cache_hit,
+                deduped=final_timings.build_deduped,
             )
             await self._mutate_instance(
                 session_id,
@@ -1315,24 +1716,37 @@ class SessionOrchestrator:
                 container_id=container_id,
                 services=final_services,
                 detected_upstream_port=detected_port,
+                timings=final_timings,
             )
-            self._metrics["builds_succeeded"] += 1
+            self._inc_metric("builds_succeeded")
             if stack.mode == "polyglot_supervisor":
                 self._start_health_watcher(session_id, instance_id, branch_name, branch_slug, container_id, stack)
 
-            await sys_log(f"[branchbox] Branch '{branch_name}' running at {instance.preview_url}")
+            await sys_log(
+                f"[branchbox] Branch '{branch_name}' running at {instance.preview_url} "
+                f"(ready in {(final_timings.total_ms or 0) / 1000:.1f}s)"
+            )
 
         except asyncio.CancelledError:
             await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
             try:
                 current = await self.get_session(session_id)
                 if current is not None and current.status != "stopped":
+                    cancel_timings = timer.finish(status="cancelled")
+                    cancel_diag = classify_failure(
+                        asyncio.CancelledError(),
+                        failing_stage=current_stage,
+                        logs=recent_logs,
+                        explicit_code="cancelled",
+                    )
                     await self._mutate_instance(
                         session_id,
                         instance_id,
                         status="failed",
                         error="Branch provisioning cancelled while orchestrator shut down. Click Relaunch Repo to retry.",
                         error_code="cancelled",
+                        diagnostic=cancel_diag,
+                        timings=cancel_timings,
                         container_id="",
                         tap_container_id="",
                     )
@@ -1341,32 +1755,64 @@ class SessionOrchestrator:
                 logger.debug("Ignoring cancellation cleanup error for %s: %s", instance_id, cancel_exc)
             raise
         except BranchboxConfigError as cfg_exc:
-            self._metrics["builds_failed"] += 1
+            self._inc_metric("builds_failed")
             await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
-            err_msg = str(cfg_exc)
+            secrets_list = self._instance_secrets.get(instance_id, ())
+            cfg_timings = timer.finish(status="failed")
+            diag = classify_failure(
+                cfg_exc,
+                failing_stage="detect",
+                logs=recent_logs,
+                secret_values=secrets_list,
+                explicit_code="invalid_config",
+            )
+            err_msg = scrub_diagnostic_text(str(cfg_exc), secret_values=secrets_list)
+            log_stage_event(
+                logger,
+                stage="detect",
+                session_id=session_id,
+                instance_id=instance_id,
+                branch=branch_name,
+                duration_ms=cfg_timings.total_ms,
+                status="failed",
+                error_code="invalid_config",
+            )
             await self._mutate_instance(
                 session_id,
                 instance_id,
                 status="failed",
                 error=err_msg,
                 error_code="invalid_config",
+                diagnostic=diag,
+                timings=cfg_timings,
                 container_id="",
                 tap_container_id="",
             )
             await sys_log(f"[branchbox] CONFIG ERROR: {err_msg}")
             self._instance_secrets.pop(instance_id, None)
         except (BuildError, SandboxStartupError, PolyglotStartupError, APIError, Exception) as exc:
-            self._metrics["builds_failed"] += 1
+            self._inc_metric("builds_failed")
             await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
-            err_msg = str(exc) or exc.__class__.__name__
-            if isinstance(exc, BuildError):
-                err_code = "build_failed"
-            elif isinstance(exc, (SandboxStartupError, PolyglotStartupError)):
-                err_code = "startup_failed"
-            elif isinstance(exc, APIError):
-                err_code = "docker_error"
-            else:
-                err_code = "provision_failed"
+            secrets_list = self._instance_secrets.get(instance_id, ())
+            fail_timings = timer.finish(status="failed")
+            diag = classify_failure(
+                exc,
+                failing_stage=current_stage,
+                logs=recent_logs,
+                secret_values=secrets_list,
+            )
+            err_msg = diag.summary or scrub_diagnostic_text(str(exc) or exc.__class__.__name__, secret_values=secrets_list)
+            err_code = diag.error_code
+            log_stage_event(
+                logger,
+                stage=diag.failing_stage,
+                session_id=session_id,
+                instance_id=instance_id,
+                branch=branch_name,
+                duration_ms=fail_timings.total_ms,
+                status="failed",
+                error_code=err_code,
+            )
             if started_container_id:
                 await self.sandbox_manager.remove_container_if_exists(
                     self.sandbox_manager.tap_container_name(instance_id)
@@ -1379,10 +1825,12 @@ class SessionOrchestrator:
                 status="failed",
                 error=err_msg,
                 error_code=err_code,
+                diagnostic=diag,
+                timings=fail_timings,
                 container_id="",
                 tap_container_id="",
             )
-            await sys_log(f"[branchbox] ERROR: {err_msg}")
+            await sys_log(f"[branchbox] ERROR ({err_code}): {err_msg}")
             self._instance_secrets.pop(instance_id, None)
         finally:
             self._branch_tasks.pop(instance_id, None)
@@ -1567,18 +2015,49 @@ class SessionOrchestrator:
         is_admin: bool = False,
     ) -> list[SandboxSession]:
         sessions: list[SandboxSession] = []
-        async for key in self.redis.scan_iter(match="branchbox:session:*"):
-            raw = await self.redis.get(key)
-            if not raw:
-                continue
-            try:
-                session = SandboxSession.model_validate_json(raw)
-            except Exception as exc:
-                logger.warning("Skipping corrupt session record %s: %s", key, exc)
-                continue
-            if owner_id is not None and not is_admin and session.owner_id != owner_id:
-                continue
-            sessions.append(session)
+        session_ids = await cast(
+            Awaitable[list[str]],
+            self.redis.zrevrange(SESSION_INDEX_KEY, 0, -1),
+        )
+        if session_ids:
+            raws = await cast(
+                Awaitable[list[bytes | None]],
+                self.redis.mget([self.session_key(sid) for sid in session_ids]),
+            )
+            stale: list[str] = []
+            for sid, raw in zip(session_ids, raws, strict=True):
+                if not raw:
+                    stale.append(sid)
+                    continue
+                try:
+                    session = SandboxSession.model_validate_json(raw)
+                except Exception as exc:
+                    logger.warning("Skipping corrupt session record %s: %s", sid, exc)
+                    stale.append(sid)
+                    continue
+                if owner_id is not None and not is_admin and session.owner_id != owner_id:
+                    continue
+                sessions.append(session)
+            if stale:
+                await cast(Awaitable[int], self.redis.zrem(SESSION_INDEX_KEY, *stale))
+        else:
+            # Legacy sessions created before the index existed.
+            async for key in self.redis.scan_iter(match="branchbox:session:*"):
+                raw = await self.redis.get(key)
+                if not raw:
+                    continue
+                try:
+                    session = SandboxSession.model_validate_json(raw)
+                except Exception as exc:
+                    logger.warning("Skipping corrupt session record %s: %s", key, exc)
+                    continue
+                if owner_id is not None and not is_admin and session.owner_id != owner_id:
+                    continue
+                sessions.append(session)
+                await cast(
+                    Awaitable[int],
+                    self.redis.zadd(SESSION_INDEX_KEY, {session.session_id: time.time()}),
+                )
         active = sorted(
             (s for s in sessions if s.status != "stopped"),
             key=lambda s: s.created_at,
@@ -1684,7 +2163,7 @@ class SessionOrchestrator:
                 error="",
                 error_code="",
             )
-            self._metrics["restarts_succeeded"] += 1
+            self._inc_metric("restarts_succeeded")
             return RestartBranchResponse(
                 session_id=session_id,
                 instance_id=target.instance_id,
@@ -1695,8 +2174,13 @@ class SessionOrchestrator:
                 message=f"Branch '{target.branch_name}' restarted cleanly.",
             )
         except Exception as exc:
-            self._metrics["restarts_failed"] += 1
+            self._inc_metric("restarts_failed")
             err_msg = str(exc) or exc.__class__.__name__
+            diag = classify_failure(
+                exc,
+                failing_stage="restart",
+                explicit_code="restart_failed",
+            )
             await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, target.instance_id))
             await self._mutate_instance(
                 session_id,
@@ -1704,6 +2188,7 @@ class SessionOrchestrator:
                 status="failed",
                 error=err_msg,
                 error_code="restart_failed",
+                diagnostic=diag,
             )
             await sys_log(f"[branchbox] ERROR: Restart failed: {err_msg}")
             raise BranchRestartFailedError(err_msg) from exc
@@ -2022,6 +2507,10 @@ class SessionOrchestrator:
         if instance_ids:
             await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, *instance_ids))
             await asyncio.gather(
+                *(self.build_coordinator.release_instance_refs(iid) for iid in instance_ids),
+                return_exceptions=True,
+            )
+            await asyncio.gather(
                 *(self.sandbox_manager.cleanup_instance_resources(iid) for iid in instance_ids),
                 return_exceptions=True,
             )
@@ -2068,7 +2557,10 @@ class SessionOrchestrator:
             await self._save_session(fresh)
 
         self._session_locks.pop(session_id, None)
-        self._metrics["sessions_deleted"] += 1
+        self._session_overrides.pop(session_id, None)
+        self._session_env_overrides.pop(session_id, None)
+        self._instance_secrets.pop(f"__session_{session_id}", None)
+        self._inc_metric("sessions_deleted")
 
         for inst in session.instances:
             await self.publish_stream_event(

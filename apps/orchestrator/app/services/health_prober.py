@@ -221,8 +221,16 @@ async def probe_http_via_traefik(
     traefik_proxy_url: str,
     router_name: str,
     host_header: str,
+    *,
+    path: str = "/",
+    expected_status: set[int] | None = None,
+    tcp_only: bool = False,
 ) -> tuple[bool, bool, int | None, str | None]:
-    """Verify Traefik router registration and HTTP < 500 response through the edge proxy."""
+    """Verify Traefik router registration and an accepted HTTP response.
+
+    ``expected_status`` narrows acceptance to explicit codes; when omitted any
+    response below 500 (except WebSocket upgrade 426) counts as healthy.
+    """
     router_registered = False
     try:
         tr_resp = await client.get(f"{traefik_api_url.rstrip('/')}/api/http/routers/{router_name}@docker")
@@ -233,12 +241,19 @@ async def probe_http_via_traefik(
     if not router_registered:
         return False, False, None, f"Traefik router {router_name}@docker not yet registered"
 
+    if tcp_only:
+        return True, True, None, None
+
     try:
         resp = await client.get(
-            f"{traefik_proxy_url.rstrip('/')}/",
+            f"{traefik_proxy_url.rstrip('/')}{path if path.startswith('/') else '/' + path}",
             headers={"Host": host_header, "X-BranchBox-Probe": "1"},
         )
-        return True, (resp.status_code < 500 and resp.status_code != 426), resp.status_code, None
+        if expected_status:
+            ok = resp.status_code in expected_status
+        else:
+            ok = resp.status_code < 500 and resp.status_code != 426
+        return True, ok, resp.status_code, None
     except httpx.HTTPError as exc:
         return True, False, None, str(exc)
 
@@ -373,6 +388,11 @@ async def inspect_polyglot_health(
                     traefik_proxy_url,
                     router_name,
                     host_header,
+                    path=stack.healthcheck.path if stack.healthcheck else "/",
+                    expected_status=(
+                        set(stack.healthcheck.expected_status) if stack.healthcheck else None
+                    ),
+                    tcp_only=stack.healthcheck.tcp_only if stack.healthcheck else False,
                 )
                 if router_ready and http_verified:
                     verified_port = cand_port

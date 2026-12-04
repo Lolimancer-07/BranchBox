@@ -1,0 +1,225 @@
+version: 1
+description: >
+  BranchBox compatibility corpus (plan2 C9). Entries are real public GitHub
+  repositories with a pinned branch policy. Tier A repos must build, start, and
+  serve a preview in the sandbox; Tier B repos are expected to pass at >= 70%
+  of the corpus; Tier C repos should be rejected or require explicit overrides.
+
+entries:
+  # ------------------------------------------------------------------
+  # Tier A — first-class support (must build, start, preview, pass)
+  # ------------------------------------------------------------------
+  - repo: expressjs/express
+    branch: main
+    tier: A
+    stack: node_express
+    expected_services: [web]
+    expected_port: 3000
+    expected_health_path: /
+    timeout_seconds: 420
+    notes: Minimal Node/Express web service; exercises Node recipe + npm start.
+    owner: platform
+
+  - repo: vercel/next.js
+    branch: main
+    tier: A
+    stack: node_next
+    expected_services: [web]
+    expected_port: 3000
+    expected_health_path: /
+    timeout_seconds: 900
+    notes: Next.js app router build; optional frontend/backend split.
+    owner: platform
+
+  - repo: tiangolo/fastapi
+    branch: main
+    tier: A
+    stack: python_fastapi
+    expected_services: [api]
+    expected_port: 8000
+    expected_health_path: /openapi.json
+    timeout_seconds: 600
+    notes: FastAPI + uvicorn; exercises Python recipe + SQLite default.
+    owner: platform
+
+  - repo: pallets/flask
+    branch: main
+    tier: A
+    stack: python_flask
+    expected_services: [web]
+    expected_port: 8000
+    expected_health_path: /static/
+    timeout_seconds: 600
+    notes: Flask app; exercises pip-based Python recipe.
+    owner: platform
+
+  - repo: encode/django-rest-framework
+    branch: main
+    tier: A
+    stack: python_django
+    expected_services: [api]
+    expected_port: 8000
+    expected_health_path: /
+    timeout_seconds: 900
+    notes: Django REST framework; exercises Django/uvicorn recipe.
+    owner: platform
+
+  - repo: streamlit/streamlit
+    branch: main
+    tier: A
+    stack: python_streamlit
+    expected_services: [app]
+    expected_port: 8501
+    expected_health_path: /
+    timeout_seconds: 600
+    notes: Streamlit demo; exercises streamlit recipe + port mapping.
+    owner: platform
+
+  - repo: gradio-app/gradio
+    branch: main
+    tier: A
+    stack: python_gradio
+    expected_services: [app]
+    expected_port: 7860
+    expected_health_path: /
+    timeout_seconds: 600
+    notes: Gradio demo; exercises gradio recipe.
+    owner: platform
+
+  - repo: labstack/echo
+    branch: main
+    tier: A
+    stack: go_web
+    expected_services: [api]
+    expected_port: 3000
+    expected_health_path: /health
+    timeout_seconds: 600
+    notes: Go echo server; exercises Go recipe.
+    owner: platform
+
+  - repo: meilisearch/meilisearch
+    branch: main
+    tier: A
+    stack: rust_web
+    expected_services: [api]
+    expected_port: 7700
+    expected_health_path: /health
+    timeout_seconds: 900
+    notes: Rust (axum/tower) service; exercises Rust recipe.
+    owner: platform
+
+  - repo: facebook/docusaurus
+    branch: main
+    tier: A
+    stack: static_html
+    expected_services: [web]
+    expected_port: 3000
+    expected_health_path: /
+    timeout_seconds: 300
+    notes: Static documentation site; nginx:alpine fast path + SPA fallback.
+    owner: platform
+
+  # ------------------------------------------------------------------
+  # Tier B — broad compatibility target (>= 70% of corpus expected to pass)
+  # ------------------------------------------------------------------
+  - repo: n8n-io/n8n
+    branch: main
+    tier: B
+    stack: compose_node_postgres
+    expected_services: [web]
+    expected_port: 5678
+    expected_health_path: /
+    timeout_seconds: 1200
+    notes: Compose app + PostgreSQL/Redis sidecars; exercises compose translation + backing services.
+    owner: platform
+
+  - repo: sinatra/sinatra
+    branch: main
+    tier: B
+    stack: ruby_rails
+    expected_services: [web]
+    expected_port: 4567
+    expected_health_path: /
+    timeout_seconds: 600
+    notes: Ruby/Sinatra; Ruby runtime + rubygems detection.
+    owner: platform
+
+  - repo: WordPress/WordPress
+    branch: main
+    tier: B
+    stack: php_wordpress
+    expected_services: [web]
+    expected_port: 8080
+    expected_health_path: /
+    timeout_seconds: 900
+    notes: PHP/WordPress; PHP package manager detection.
+    owner: platform
+
+  - repo: spring-projects/spring-boot
+    branch: main
+    tier: B
+    stack: java_spring
+    expected_services: [api]
+    expected_port: 8080
+    expected_health_path: /actuator/health
+    timeout_seconds: 900
+    notes: Java/Spring Boot; JVM tooling detection.
+    owner: platform
+
+  - repo: dotnet/aspnetcore
+    branch: main
+    tier: B
+    stack: dotnet_aspnet
+    expected_services: [api]
+    expected_port: 5000
+    expected_health_path: /health
+    timeout_seconds: 900
+    notes: .NET ASP.NET Core; global.json / csproj detection.
+    owner: platform
+
+  - repo: phoenixframework/phoenix
+    branch: main
+    tier: B
+    stack: elixir_phoenix
+    expected_services: [api]
+    expected_port: 4000
+    expected_health_path: /health
+    timeout_seconds: 900
+    notes: Elixir/Phoenix; mix.exs detection.
+    owner: platform
+
+  - repo: oven-sh/bun
+    branch: main
+    tier: B
+    stack: node_bun
+    expected_services: [web]
+    expected_port: 3000
+    expected_health_path: /
+    timeout_seconds: 900
+    notes: Bun runtime detection via bun.lock.
+    owner: platform
+
+  - repo: denoland/deno
+    branch: main
+    tier: B
+    stack: deno
+    expected_services: [api]
+    expected_port: 8000
+    expected_health_path: /health
+    timeout_seconds: 600
+    notes: Deno runtime detection via deno.json.
+    owner: platform
+
+  # ------------------------------------------------------------------
+  # Tier C — explicit rejection / override expected
+  # ------------------------------------------------------------------
+  - repo: electron/electron
+    branch: main
+    tier: C
+    stack: desktop_gui
+    expected_services: []
+    expected_port: null
+    expected_health_path: null
+    timeout_seconds: 120
+    notes: Desktop GUI runtime; should be rejected or run via explicit override.
+    owner: platform

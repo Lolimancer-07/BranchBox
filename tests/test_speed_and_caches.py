@@ -1,0 +1,318 @@
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+from app.schemas import DetectedStack, ServiceSpec, SessionOverrides
+from app.services import repo_cache
+from app.services.build_scheduler import (
+    PRIORITY_BACKGROUND,
+    PRIORITY_INTERACTIVE,
+    PriorityBuildScheduler,
+    SingleFlightBuildCoordinator,
+    build_cache_tag,
+    compute_build_key,
+    img_refs_key,
+)
+from docker.errors import ImageNotFound
+from pydantic import ValidationError
+
+
+class FakeImage:
+    def __init__(self, registry: FakeImages, image_id: str) -> None:
+        self.registry = registry
+        self.id = image_id
+        self.tags: list[str] = []
+
+    def tag(self, repository: str, tag: str | None = None) -> bool:
+        ref = f"{repository}:{tag or 'latest'}"
+        self.registry.images[ref] = self
+        self.tags.append(ref)
+        return True
+
+
+class FakeImages:
+    def __init__(self) -> None:
+        self.images: dict[str, FakeImage] = {}
+
+    def add(self, ref: str) -> FakeImage:
+        image = FakeImage(self, f"sha256:{ref}")
+        self.images[ref] = image
+        return image
+
+    def get(self, ref: str) -> FakeImage:
+        try:
+            return self.images[ref]
+        except KeyError as exc:
+            raise ImageNotFound(ref) from exc
+
+
+class FakeDocker:
+    def __init__(self) -> None:
+        self.images = FakeImages()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_enforces_global_limit() -> None:
+    scheduler = PriorityBuildScheduler(max_concurrent=2, per_session_limit=2)
+    release = asyncio.Event()
+
+    async def worker(session_id: str) -> None:
+        async with scheduler.slot(session_id):
+            await release.wait()
+
+    tasks = [
+        asyncio.create_task(worker("s1")),
+        asyncio.create_task(worker("s2")),
+        asyncio.create_task(worker("s3")),
+    ]
+    await asyncio.sleep(0.05)
+    assert scheduler.active_count == 2
+    assert scheduler.waiting_count == 1
+
+    release.set()
+    await asyncio.gather(*tasks)
+    assert scheduler.active_count == 0
+
+
+@pytest.mark.asyncio
+async def test_scheduler_enforces_per_session_limit() -> None:
+    scheduler = PriorityBuildScheduler(max_concurrent=4, per_session_limit=1)
+    release = asyncio.Event()
+
+    async def worker() -> None:
+        async with scheduler.slot("same-session"):
+            await release.wait()
+
+    tasks = [asyncio.create_task(worker()), asyncio.create_task(worker())]
+    await asyncio.sleep(0.05)
+    assert scheduler.active_count == 1
+    assert scheduler.waiting_count == 1
+
+    release.set()
+    await asyncio.gather(*tasks)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_prioritizes_interactive_over_background() -> None:
+    scheduler = PriorityBuildScheduler(max_concurrent=1, per_session_limit=1)
+    order: list[str] = []
+    release_first = asyncio.Event()
+
+    async def worker(name: str, priority: int) -> None:
+        async with scheduler.slot(name, priority=priority):
+            order.append(name)
+            if name == "holder":
+                await release_first.wait()
+
+    holder = asyncio.create_task(worker("holder", PRIORITY_INTERACTIVE))
+    await asyncio.sleep(0.02)
+    background = asyncio.create_task(worker("background", PRIORITY_BACKGROUND))
+    interactive = asyncio.create_task(worker("interactive", PRIORITY_INTERACTIVE))
+    await asyncio.sleep(0.05)
+
+    release_first.set()
+    await asyncio.gather(holder, background, interactive)
+    assert order == ["holder", "interactive", "background"]
+
+
+@pytest.mark.asyncio
+async def test_single_flight_coalesces_identical_builds_and_tracks_refs(fake_redis: Any) -> None:
+    docker = FakeDocker()
+    coordinator = SingleFlightBuildCoordinator(fake_redis, docker)  # type: ignore[arg-type]
+    build_calls = 0
+
+    async def build_fn() -> None:
+        nonlocal build_calls
+        build_calls += 1
+        await asyncio.sleep(0.05)
+        for idx in range(3):
+            docker.images.add(f"instance-{idx}:latest")
+
+    results = await asyncio.gather(
+        *(
+            coordinator.execute_or_reuse(
+                build_key="abc123",
+                instance_id=f"inst-{idx}",
+                instance_img_name=f"instance-{idx}:latest",
+                build_fn=build_fn,
+                log_cb=lambda _line: asyncio.sleep(0),
+            )
+            for idx in range(3)
+        )
+    )
+
+    assert build_calls == 1
+    assert results[0] == (False, False)
+    assert all(cache_hit and deduped for cache_hit, deduped in results[1:])
+    cache_tag = build_cache_tag("abc123")
+    for idx in range(3):
+        assert await fake_redis.scard(img_refs_key(cache_tag)) == 3
+        assert docker.images.get(f"instance-{idx}:latest") is docker.images.get(cache_tag)
+
+    # A later build with the same key is served from the local image cache.
+    later_calls = 0
+
+    async def later_build() -> None:
+        nonlocal later_calls
+        later_calls += 1
+
+    cache_hit, deduped = await coordinator.execute_or_reuse(
+        build_key="abc123",
+        instance_id="inst-later",
+        instance_img_name="instance-later:latest",
+        build_fn=later_build,
+        log_cb=lambda _line: asyncio.sleep(0),
+    )
+    assert (cache_hit, deduped) == (True, False)
+    assert later_calls == 0
+
+    await coordinator.release_instance_refs("inst-0")
+    assert await fake_redis.scard(img_refs_key(cache_tag)) == 3  # inst-1, inst-2, inst-later
+
+
+def test_build_key_ignores_secret_values_and_scopes_private_repos() -> None:
+    stack = DetectedStack(
+        services=[
+            ServiceSpec(
+                name="app",
+                cmd="run",
+                env={"API_TOKEN": "secret-one", "PUBLIC_FLAG": "on"},
+            )
+        ]
+    )
+    same_stack = stack.model_copy(
+        update={
+            "services": [
+                ServiceSpec(
+                    name="app",
+                    cmd="run",
+                    env={"API_TOKEN": "secret-two", "PUBLIC_FLAG": "on"},
+                )
+            ]
+        }
+    )
+    key = compute_build_key(
+        canonical_repo_url="https://github.com/acme/app",
+        commit_sha="deadbeef",
+        stack=stack,
+        public_env={},
+        owner_id="user:alice",
+        is_private=False,
+    )
+    same_key = compute_build_key(
+        canonical_repo_url="https://github.com/acme/app",
+        commit_sha="deadbeef",
+        stack=same_stack,
+        public_env={},
+        owner_id="user:bob",
+        is_private=False,
+    )
+    private_key = compute_build_key(
+        canonical_repo_url="https://github.com/acme/app",
+        commit_sha="deadbeef",
+        stack=stack,
+        public_env={},
+        owner_id="user:bob",
+        is_private=True,
+    )
+    assert key == same_key
+    assert private_key != key
+
+
+def test_mirror_keys_isolate_private_repos_per_owner() -> None:
+    public_a = repo_cache.compute_mirror_key(
+        "https://github.com/acme/app", owner_scope="alice", is_private=False
+    )
+    public_b = repo_cache.compute_mirror_key(
+        "https://github.com/acme/app", owner_scope="bob", is_private=False
+    )
+    private_a = repo_cache.compute_mirror_key(
+        "https://github.com/acme/app", owner_scope="alice", is_private=True
+    )
+    private_b = repo_cache.compute_mirror_key(
+        "https://github.com/acme/app", owner_scope="bob", is_private=True
+    )
+    assert public_a == public_b
+    assert private_a != private_b
+    assert private_a != public_a
+
+
+@pytest.mark.asyncio
+async def test_mirror_clone_falls_back_to_direct_shallow_clone(monkeypatch: Any, tmp_path: Any) -> None:
+    calls: list[str] = []
+
+    async def failing_run(*_args: Any, **_kwargs: Any) -> int:
+        return 1
+
+    async def fake_shallow(
+        clone_url: str,
+        branch: str,
+        dest_dir: Any,
+        log_cb: Any,
+        **_kwargs: Any,
+    ) -> str:
+        del clone_url, branch, log_cb
+        calls.append("shallow")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        return "f" * 40
+
+    monkeypatch.setattr(repo_cache, "_run_streaming_command", failing_run)
+    monkeypatch.setattr(repo_cache, "shallow_clone_repo", fake_shallow)
+
+    sha, cache_hit = await repo_cache.clone_with_mirror_cache(
+        clone_url="https://github.com/acme/app",
+        branch="main",
+        dest_dir=tmp_path / "clone",
+        cache_dir=tmp_path / "mirrors",
+        owner_scope="alice",
+        log_cb=lambda _line: asyncio.sleep(0),
+    )
+    assert calls == ["shallow"]
+    assert sha == "f" * 40
+    assert cache_hit is False
+
+
+@pytest.mark.asyncio
+async def test_mirror_clone_disabled_uses_direct_clone(monkeypatch: Any, tmp_path: Any) -> None:
+    calls: list[str] = []
+
+    async def fake_shallow(
+        clone_url: str,
+        branch: str,
+        dest_dir: Any,
+        log_cb: Any,
+        **_kwargs: Any,
+    ) -> str:
+        del clone_url, branch, log_cb
+        calls.append("shallow")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        return "a" * 40
+
+    monkeypatch.setattr(repo_cache, "shallow_clone_repo", fake_shallow)
+    sha, cache_hit = await repo_cache.clone_with_mirror_cache(
+        clone_url="https://github.com/acme/app",
+        branch="main",
+        dest_dir=tmp_path / "clone",
+        cache_dir=tmp_path / "mirrors",
+        owner_scope="alice",
+        log_cb=lambda _line: asyncio.sleep(0),
+        enabled=False,
+    )
+    assert calls == ["shallow"]
+    assert sha == "a" * 40
+    assert cache_hit is False
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"root_subdir": "../../etc"},
+        {"dockerfile_path": "/etc/passwd"},
+        {"selected_apps": ["../outside"]},
+    ],
+)
+def test_session_overrides_cannot_escape_clone_root(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        SessionOverrides(**kwargs)

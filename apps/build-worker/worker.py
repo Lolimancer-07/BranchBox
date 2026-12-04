@@ -4,14 +4,20 @@ import asyncio
 import hmac
 import json
 import os
+import re
 import shutil
 import socket
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 from aiohttp import ClientSession, ClientTimeout, web
+
+_SAFE_REGISTRY_RE = re.compile(r"^[a-zA-Z0-9._-]+(?::\d{1,5})?$")
+_SAFE_CACHE_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
+BUILD_CACHE_REGISTRY = os.environ.get("BUILD_CACHE_REGISTRY", "").strip()
 
 BUILDKIT_ADDR = os.environ.get("BUILDKIT_ADDR", "tcp://buildkitd:1234")
 DOCKER_PROXY_URL = os.environ.get("DOCKER_PROXY_URL", "http://docker-proxy:2375")
@@ -83,6 +89,27 @@ def _is_authorized(request: web.Request) -> bool:
     return hmac.compare_digest(provided, BUILD_WORKER_TOKEN)
 
 
+async def _probe_registry(registry_host: str) -> bool:
+    if not registry_host or not _SAFE_REGISTRY_RE.match(registry_host):
+        return False
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=1.5)) as session:
+            async with session.get(f"http://{registry_host}/v2/") as resp:
+                return resp.status in {200, 401}
+    except Exception:
+        return False
+
+
+async def _registry_has_manifest(registry_host: str, image_path: str, tag: str = "latest") -> bool:
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=1.5)) as session:
+            async with session.head(
+                f"http://{registry_host}/v2/{image_path}/manifests/{tag}",
+                headers={"Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json"},
+            ) as resp:
+                return resp.status == 200
+    except Exception:
+        return False
 async def handle_health(_request: web.Request) -> web.Response:
     return web.json_response({"status": "ok", "buildkit_addr": BUILDKIT_ADDR})
 
@@ -170,12 +197,48 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
         dockerfile_rel = str(meta.get("dockerfile_rel") or "Dockerfile")
         timeout_seconds = int(meta.get("timeout_seconds") or 600)
         build_args = dict(meta.get("build_args") or {})  # type: ignore[arg-type]
+        cache_registry = str(meta.get("cache_registry") or BUILD_CACHE_REGISTRY).strip()
+        cache_key = str(meta.get("cache_key") or "").strip()
+        prewarmed_tag = str(meta.get("prewarmed_tag") or "").strip()
 
         resp = web.StreamResponse(
             status=200,
             headers={"Content-Type": "application/x-ndjson"},
         )
         await resp.prepare(request)
+
+        registry_ok = False
+        registry_fail_open = False
+        if cache_registry and _SAFE_REGISTRY_RE.match(cache_registry):
+            registry_ok = await _probe_registry(cache_registry)
+            if not registry_ok:
+                registry_fail_open = True
+                await resp.write(
+                    (
+                        json.dumps(
+                            {
+                                "type": "log",
+                                "line": f"[registry] Cache registry '{cache_registry}' unreachable; failing open to cold build.",
+                            }
+                        )
+                        + "\n"
+                    ).encode()
+                )
+            elif prewarmed_tag and _SAFE_CACHE_KEY_RE.match(prewarmed_tag.replace(":", "_")):
+                repo_slug = prewarmed_tag.split(":", 1)[0].replace(":", "/")
+                has_base = await _registry_has_manifest(cache_registry, f"branchbox/{repo_slug}", "latest")
+                if has_base:
+                    await resp.write(
+                        (
+                            json.dumps(
+                                {
+                                    "type": "log",
+                                    "line": f"[registry] Resolved cached base image {cache_registry}/branchbox/{repo_slug}:latest",
+                                }
+                            )
+                            + "\n"
+                        ).encode()
+                    )
 
         env = os.environ.copy()
         env["BUILDKIT_HOST"] = BUILDKIT_ADDR
@@ -257,13 +320,39 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             secret_files.append(sec_path)
             buildctl_cmd.extend(["--secret", f"id={sec_id},src={sec_path}"])
 
+        registry_cache_used = False
+        if registry_ok and cache_key and _SAFE_CACHE_KEY_RE.match(cache_key):
+            cache_ref = f"{cache_registry}/branchbox/cache:{cache_key}"
+            buildctl_cmd.extend(
+                [
+                    "--import-cache",
+                    f"type=registry,ref={cache_ref}",
+                    "--export-cache",
+                    f"type=registry,ref={cache_ref},mode=max,ignore-error=true",
+                ]
+            )
+            registry_cache_used = True
+
         rc = await _run_cmd_stream(buildctl_cmd, env=env, resp=resp, timeout_seconds=timeout_seconds)
         if rc != 0 or not out_tar.is_file():
             await resp.write((json.dumps({"type": "done", "ok": False, "error": f"buildctl failed with exit code {rc}"}) + "\n").encode("utf-8"))
             await resp.write_eof()
             return resp
 
-        await resp.write((json.dumps({"type": "log", "line": f"[build-worker] Loading '{image_name}' into Docker runtime via policy proxy..."}) + "\n").encode("utf-8"))
+        image_bytes = out_tar.stat().st_size
+        await resp.write(
+            (
+                json.dumps(
+                    {
+                        "type": "log",
+                        "line": f"[build-worker] Streaming '{image_name}' ({image_bytes / (1024 * 1024):.1f} MB) into Docker runtime via policy proxy...",
+                    }
+                )
+                + "\n"
+            ).encode()
+        )
+
+        load_started = time.monotonic()
 
         async def _tar_chunks():
             with out_tar.open("rb") as f:
@@ -285,7 +374,22 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
                     await resp.write_eof()
                     return resp
 
-        await resp.write((json.dumps({"type": "done", "ok": True}) + "\n").encode("utf-8"))
+        image_load_ms = round((time.monotonic() - load_started) * 1000.0, 2)
+        await resp.write(
+            (
+                json.dumps(
+                    {
+                        "type": "done",
+                        "ok": True,
+                        "image_load_ms": image_load_ms,
+                        "image_bytes": image_bytes,
+                        "registry_cache_used": registry_cache_used,
+                        "registry_fail_open": registry_fail_open,
+                    }
+                )
+                + "\n"
+            ).encode()
+        )
         await resp.write_eof()
         return resp
     finally:

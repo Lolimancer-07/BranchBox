@@ -126,6 +126,16 @@ class _RepoCapabilities:
     has_fastapi: bool = False
     has_ml: bool = False
     has_node: bool = False
+    has_ruby: bool = False
+    has_php: bool = False
+    has_java: bool = False
+    has_dotnet: bool = False
+    has_elixir: bool = False
+    has_deno: bool = False
+    has_bun: bool = False
+    has_scala: bool = False
+    has_dart: bool = False
+    runtime_versions: dict[str, str] = field(default_factory=dict)
     has_env_example: bool = False
     python_tool: Literal["pip", "uv", "poetry"] = "pip"
     python_version_hint: str = "3.12"
@@ -549,6 +559,96 @@ def _select_primary_package_json(
     return best_path, best_data
 
 
+def _first_line(path: Path) -> str:
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            cleaned = line.strip()
+            if cleaned and not cleaned.startswith("#"):
+                return cleaned
+    except OSError:
+        return ""
+    return ""
+
+
+def _detect_runtime_versions(repo_dir: Path) -> dict[str, str]:
+    versions: dict[str, str] = {}
+
+    ruby = _first_line(repo_dir / ".ruby-version")
+    if ruby:
+        versions["ruby"] = ruby.lstrip("ruby-").strip()
+
+    node = _first_line(repo_dir / ".nvmrc") or _first_line(repo_dir / ".node-version")
+    if node:
+        versions["node"] = node.lstrip("v").strip()
+
+    global_json = repo_dir / "global.json"
+    if global_json.is_file():
+        try:
+            data = json.loads(_read_text_safe(global_json) or "{}")
+            sdk = data.get("sdk") if isinstance(data, dict) else None
+            if isinstance(sdk, dict) and sdk.get("version"):
+                versions["dotnet"] = str(sdk["version"])
+        except json.JSONDecodeError:
+            pass
+
+    pom = repo_dir / "pom.xml"
+    if pom.is_file():
+        text = _read_text_safe(pom)
+        for pattern in (
+            r"<java\.version>\s*([^<\s]+)\s*</java\.version>",
+            r"<maven\.compiler\.(?:source|release)>\s*([^<\s]+)\s*</maven\.compiler\.(?:source|release)>",
+        ):
+            match = re.search(pattern, text)
+            if match:
+                versions["java"] = match.group(1).strip()
+                break
+
+    gradle = repo_dir / "build.gradle"
+    gradle_kts = repo_dir / "build.gradle.kts"
+    for candidate in (gradle, gradle_kts):
+        if not candidate.is_file():
+            continue
+        text = _read_text_safe(candidate)
+        match = re.search(r"JavaLanguageVersion\.of\(\s*['\"]?(\d+)", text)
+        if not match:
+            match = re.search(r"(?:sourceCompatibility|targetCompatibility)\s*=\s*['\"]?(\d+)", text)
+        if match:
+            versions["java"] = match.group(1)
+            break
+
+    composer = repo_dir / "composer.json"
+    if composer.is_file():
+        try:
+            data = json.loads(_read_text_safe(composer) or "{}")
+            php = data.get("require", {}).get("php") if isinstance(data, dict) else None
+            if isinstance(php, str):
+                versions["php"] = php
+        except json.JSONDecodeError:
+            pass
+
+    mix = repo_dir / "mix.exs"
+    if mix.is_file():
+        match = re.search(r"elixir:\s*[\"']([^\"']+)", _read_text_safe(mix))
+        if match:
+            versions["elixir"] = match.group(1)
+
+    pubspec = repo_dir / "pubspec.yaml"
+    if pubspec.is_file():
+        match = re.search(r"^\s*sdk:\s*[\"']?([^\"'\n]+)", _read_text_safe(pubspec), re.M)
+        if match:
+            versions["dart"] = match.group(1).strip()
+
+    deno = repo_dir / "deno.json"
+    if not deno.is_file():
+        deno = repo_dir / "deno.jsonc"
+    if deno.is_file():
+        match = re.search(r"[\"']?version[\"']?\s*:\s*[\"']([^\"']+)", _read_text_safe(deno))
+        if match:
+            versions["deno"] = match.group(1)
+
+    return versions
+
+
 def _scan_repo_capabilities(
     repo_dir: Path,
     files: list[Path],
@@ -572,6 +672,25 @@ def _scan_repo_capabilities(
 
         if name == "mosquitto.conf" or name.endswith(".mosquitto.conf"):
             caps.has_mosquitto = True
+
+        if name in {"Gemfile", "Rakefile", "config.ru"} or name == ".ruby-version":
+            caps.has_ruby = True
+        if name == "composer.json" or name == "artisan":
+            caps.has_php = True
+        if name in {"pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"} or f.suffix == ".java":
+            caps.has_java = True
+        if f.suffix in {".csproj", ".fsproj", ".vbproj"} or name == "global.json" or f.suffix == ".sln":
+            caps.has_dotnet = True
+        if name == "mix.exs":
+            caps.has_elixir = True
+        if name in {"deno.json", "deno.jsonc", "deno.lock"}:
+            caps.has_deno = True
+        if name in {"bun.lockb", "bun.lock"}:
+            caps.has_bun = True
+        if name == "build.sbt":
+            caps.has_scala = True
+        if name == "pubspec.yaml":
+            caps.has_dart = True
 
         if name == "go.mod":
             caps.has_go = True
@@ -727,6 +846,7 @@ def _scan_repo_capabilities(
             caps.node_root_has_build,
         ) = _detect_node_setup(repo_dir, pkg_path, pkg_data)
 
+    caps.runtime_versions = _detect_runtime_versions(repo_dir)
     return caps
 
 
@@ -741,6 +861,15 @@ def _build_language_badges(
     has_node: bool,
     repo_dir: Path,
     node_workdir: str,
+    has_ruby: bool = False,
+    has_php: bool = False,
+    has_java: bool = False,
+    has_dotnet: bool = False,
+    has_elixir: bool = False,
+    has_deno: bool = False,
+    has_bun: bool = False,
+    has_scala: bool = False,
+    has_dart: bool = False,
 ) -> list[str]:
     badges: list[str] = []
     if has_c:
@@ -749,6 +878,24 @@ def _build_language_badges(
         badges.append("Go")
     if has_rust:
         badges.append("Rust")
+    if has_java:
+        badges.append("Java")
+    if has_dotnet:
+        badges.append(".NET")
+    if has_ruby:
+        badges.append("Ruby")
+    if has_php:
+        badges.append("PHP")
+    if has_elixir:
+        badges.append("Elixir")
+    if has_scala:
+        badges.append("Scala")
+    if has_dart:
+        badges.append("Dart")
+    if has_deno:
+        badges.append("Deno")
+    if has_bun:
+        badges.append("Bun")
     if has_mosquitto:
         badges.append("MQTT")
     if has_python:

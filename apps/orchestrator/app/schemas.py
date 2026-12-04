@@ -1,7 +1,61 @@
 import json
+import re
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_SAFE_APT_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
+SUPPORTED_APT_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "build-essential",
+        "ca-certificates",
+        "cmake",
+        "curl",
+        "ffmpeg",
+        "git",
+        "imagemagick",
+        "libpq-dev",
+        "libsndfile1",
+        "libsqlite3-dev",
+        "libssl-dev",
+        "libvips",
+        "libxml2-dev",
+        "libxslt1-dev",
+        "make",
+        "pkg-config",
+        "poppler-utils",
+        "postgresql-client",
+        "python3-dev",
+        "socat",
+        "sqlite3",
+        "tesseract-ocr",
+        "unzip",
+        "wget",
+        "zlib1g-dev",
+    }
+)
+
+
+def validate_safe_relpath(raw: str | None, *, field_name: str = "path", allow_dot: bool = True) -> str | None:
+    """Validate that a user-provided repo path stays strictly relative and free of '..'."""
+    if raw is None:
+        return None
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned:
+        return "." if allow_dot else None
+    if cleaned.startswith("/") or "\x00" in cleaned:
+        raise ValueError(f"{field_name} must be a relative path inside the repository.")
+    parts = PurePosixPath(cleaned).parts
+    if any(p == ".." for p in parts):
+        raise ValueError(f"{field_name} must not contain parent traversal ('..').")
+    norm = "/".join(p for p in parts if p not in {"", "."})
+    if not norm:
+        if allow_dot:
+            return "."
+        raise ValueError(f"{field_name} cannot be empty.")
+    return norm
 
 BranchStatus = Literal[
     "queued",
@@ -22,7 +76,7 @@ SessionAggregateStatus = Literal[
     "stopped",
 ]
 
-ResourceProfile = Literal["standard", "polyglot_ml"]
+ResourceProfile = Literal["small", "standard", "large", "ml", "polyglot_ml"]
 BuildMode = Literal[
     "nixpacks",
     "polyglot_supervisor",
@@ -70,11 +124,43 @@ class ServiceSpec(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
 
 
+BackingServiceKind = Literal["postgres", "mysql", "redis", "mongo"]
+CompatTier = Literal["A", "B", "C"]
+
+
+class BackingServiceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: BackingServiceKind
+    version: str | None = Field(default=None, max_length=32)
+    database: str | None = Field(default=None, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    env_var: str | None = Field(default=None, max_length=64, pattern=r"^[A-Z_][A-Z0-9_]*$")
+
+
+class HealthcheckConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(default="/", min_length=1, max_length=256)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    expected_status: list[int] = Field(default_factory=lambda: [200, 201, 204, 301, 302, 304, 307, 308])
+    timeout_seconds: int = Field(default=90, ge=5, le=600)
+    tcp_only: bool = False
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned.startswith("/"):
+            cleaned = f"/{cleaned}"
+        return cleaned
+
+
 class DetectedStack(BaseModel):
     mode: BuildMode = "nixpacks"
     resource_profile: ResourceProfile = "standard"
     source: Literal[
         "branchbox_yml",
+        "compose",
         "dockerfile",
         "static_html",
         "procfile",
@@ -102,9 +188,11 @@ class DetectedStack(BaseModel):
     python_requirements_files: list[str] = Field(default_factory=list)
     python_editable_packages: list[str] = Field(default_factory=list)
     inferred_python_packages: list[str] = Field(default_factory=list)
+    runtime_versions: dict[str, str] = Field(default_factory=dict)
     has_compose_file: bool = False
     compose_services_count: int = 0
     static_root: str = "."
+    root_subdir: str = "."
     dockerfile_path: str | None = None
     dockerfile_exposed_ports: list[int] = Field(default_factory=list)
     needs_writable_workspace: bool = False
@@ -112,6 +200,14 @@ class DetectedStack(BaseModel):
     writable_paths: list[str] = Field(default_factory=list)
     has_env_example: bool = False
     hydrated_env_keys: list[str] = Field(default_factory=list)
+    apt_pkgs: list[str] = Field(default_factory=list)
+    setup_cmd: str | None = None
+    migrate_cmd: str | None = None
+    seed_cmd: str | None = None
+    declared_backing_services: list[BackingServiceConfig] = Field(default_factory=list)
+    healthcheck: HealthcheckConfig | None = None
+    startup_timeout_seconds: int | None = None
+    loopback_forwarder: bool = True
     primary_web_port: int | None = 3000
     secondary_http_port: int | None = None
     secondary_ws_port: int | None = None
@@ -129,6 +225,14 @@ class ServiceHealth(BaseModel):
     http_ok: bool | None = None
     is_primary_web: bool = False
     detail: str | None = None
+
+
+class BackingServiceHealth(BaseModel):
+    kind: BackingServiceKind
+    container_id: str | None = None
+    running: bool = False
+    ready: bool = False
+    detail: str = ""
 
 
 class BranchesRequest(BaseModel):
@@ -149,10 +253,134 @@ class BranchesResponse(BaseModel):
     branches: list[BranchInfo]
 
 
+class StageTimings(BaseModel):
+    started_at: str | None = None
+    completed_at: str | None = None
+    preflight_ms: float | None = None
+    clone_ms: float | None = None
+    detect_ms: float | None = None
+    backing_ms: float | None = None
+    build_queue_ms: float | None = None
+    build_ms: float | None = None
+    image_load_ms: float | None = None
+    migrate_ms: float | None = None
+    container_start_ms: float | None = None
+    health_probe_ms: float | None = None
+    time_to_first_log_ms: float | None = None
+    time_to_running_ms: float | None = None
+    total_ms: float | None = None
+    build_cache_hit: bool = False
+    build_deduped: bool = False
+    clone_cache_hit: bool = False
+    registry_cache_hit: bool = False
+    build_key: str | None = None
+    stages_ms: dict[str, float] = Field(default_factory=dict)
+
+
+class DiagnosticDetail(BaseModel):
+    error_code: str
+    failing_stage: str = "provision"
+    category: Literal["user_actionable", "repo_config", "platform", "capacity", "cancelled"] = "repo_config"
+    summary: str = ""
+    suggested_action: str = ""
+    retryable_with_overrides: bool = False
+    log_tail: list[str] = Field(default_factory=list)
+
+
+class ServiceOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]*$")
+    cmd: str = Field(..., min_length=1, max_length=1024)
+    cwd: str = Field(default=".", max_length=256)
+    build_cmd: str | None = Field(default=None, max_length=1024)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    is_primary_web: bool = False
+
+    @field_validator("cwd")
+    @classmethod
+    def _validate_cwd(cls, value: str) -> str:
+        norm = validate_safe_relpath(value, field_name="service.cwd", allow_dot=True)
+        return norm or "."
+
+
+class SessionOverrides(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    root_subdir: str | None = Field(default=None, max_length=256)
+    selected_apps: list[str] = Field(default_factory=list, max_length=8)
+    dockerfile_path: str | None = Field(default=None, max_length=256)
+    build_cmd: str | None = Field(default=None, max_length=1024)
+    start_cmd: str | None = Field(default=None, max_length=1024)
+    migrate_cmd: str | None = Field(default=None, max_length=1024)
+    seed_cmd: str | None = Field(default=None, max_length=1024)
+    setup_cmd: str | None = Field(default=None, max_length=1024)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    resource_profile: ResourceProfile | None = None
+    startup_timeout_seconds: int | None = Field(default=None, ge=10, le=600)
+    loopback_forwarder: bool = True
+    backing_services: list[BackingServiceKind | BackingServiceConfig] = Field(default_factory=list, max_length=6)
+    healthcheck: HealthcheckConfig | None = None
+    apt_pkgs: list[str] = Field(default_factory=list, max_length=16)
+    env_overrides: dict[str, str] = Field(default_factory=dict)
+    services: list[ServiceOverride] = Field(default_factory=list, max_length=8)
+    allow_submodules: bool = False
+    allow_lfs: bool = False
+
+    @field_validator("root_subdir", "dockerfile_path")
+    @classmethod
+    def _validate_paths(cls, value: str | None, info: Any) -> str | None:
+        return validate_safe_relpath(value, field_name=str(info.field_name), allow_dot=(info.field_name == "root_subdir"))
+
+    @field_validator("selected_apps")
+    @classmethod
+    def _validate_selected_apps(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for v in values:
+            norm = validate_safe_relpath(v, field_name="selected_apps", allow_dot=True)
+            if norm and norm not in out:
+                out.append(norm)
+        return out
+
+    @field_validator("apt_pkgs")
+    @classmethod
+    def _validate_apt_pkgs(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for pkg in values:
+            p = pkg.strip().lower()
+            if not p:
+                continue
+            if not _SAFE_APT_PKG_RE.match(p) or p not in SUPPORTED_APT_ALLOWLIST:
+                raise ValueError(
+                    f"Package '{pkg}' is not in the BranchBox apt_pkgs allowlist."
+                )
+            if p not in cleaned:
+                cleaned.append(p)
+        return cleaned
+
+    @field_validator("env_overrides")
+    @classmethod
+    def _validate_env_overrides(cls, values: dict[str, str]) -> dict[str, str]:
+        if len(values) > 64:
+            raise ValueError("At most 64 env_overrides keys are supported per session.")
+        cleaned: dict[str, str] = {}
+        for k, v in values.items():
+            ks = str(k).strip()
+            vs = str(v)
+            if not _SAFE_ENV_KEY_RE.match(ks):
+                raise ValueError(f"Invalid environment variable name '{ks}'.")
+            if "\x00" in vs or "\n" in vs or len(vs) > 4096:
+                raise ValueError(f"Value for env key '{ks}' contains disallowed newlines or exceeds 4096 chars.")
+            cleaned[ks] = vs
+        return cleaned
+
+
 class CreateSessionRequest(BaseModel):
     repo_url: str = Field(..., min_length=1, max_length=512)
     branches: list[str] = Field(default_factory=list)
     branch: str | None = Field(default=None, max_length=255)
+    overrides: SessionOverrides | None = None
+    allow_tier_c: bool = True
 
     @model_validator(mode="after")
     def _normalize_branches(self) -> "CreateSessionRequest":
@@ -228,6 +456,11 @@ class BranchInstance(BaseModel):
     resource_metrics: ResourceMetrics | None = None
     error: str | None = None
     error_code: str | None = None
+    diagnostic: DiagnosticDetail | None = None
+    timings: StageTimings | None = None
+    backing_services: list[str] = Field(default_factory=list)
+    backing_service_status: list[BackingServiceHealth] = Field(default_factory=list)
+    effective_config_source: str | None = None
 
 
 class SandboxSession(BaseModel):
@@ -247,6 +480,66 @@ class SandboxSession(BaseModel):
     last_activity_at: str | None = None
     extended_count: int = 0
     updated_at: str
+    timings: StageTimings | None = None
+    overrides_configured: bool = False
+    override_root_subdir: str | None = None
+
+
+class InspectRepoRequest(BaseModel):
+    repo_url: str = Field(..., min_length=1, max_length=512)
+    branch: str | None = Field(default=None, max_length=255)
+    overrides: SessionOverrides | None = None
+
+
+class MonorepoAppCandidate(BaseModel):
+    path: str
+    name: str
+    language: str = "unknown"
+    port: int | None = None
+    framework: str | None = None
+    start_cmd: str | None = None
+
+
+class CompatibilityReport(BaseModel):
+    repo_url: str
+    provider: str = "github"
+    owner: str
+    repo_name: str
+    branch: str
+    commit_sha: str | None = None
+    tier: CompatTier = "A"
+    confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+    detected_mode: BuildMode = "nixpacks"
+    languages: list[str] = Field(default_factory=list)
+    runtime_versions: dict[str, str] = Field(default_factory=dict)
+    services: list[ServiceSpec] = Field(default_factory=list)
+    monorepo_apps: list[MonorepoAppCandidate] = Field(default_factory=list)
+    suggested_ports: list[int] = Field(default_factory=list)
+    backing_services: list[str] = Field(default_factory=list)
+    hydrated_env_keys: list[str] = Field(default_factory=list)
+    missing_env_keys: list[str] = Field(default_factory=list)
+    has_branchbox_yml: bool = False
+    has_dockerfile: bool = False
+    has_compose_file: bool = False
+    unsupported_reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    suggested_overrides: dict[str, Any] = Field(default_factory=dict)
+    estimated_cold_build_seconds: tuple[int, int] = (20, 60)
+    estimated_warm_build_seconds: tuple[int, int] = (5, 20)
+    cached: bool = False
+    error_code: str | None = None
+
+
+class RetrySessionRequest(BaseModel):
+    overrides: SessionOverrides | None = None
+    branches: list[str] | None = None
+
+
+class PrewarmResponse(BaseModel):
+    status: str = "ok"
+    prewarmed_images: list[str] = Field(default_factory=list)
+    warm_pool_ready: int = 0
+    details: list[str] = Field(default_factory=list)
 
 
 class SessionServicesResponse(BaseModel):
@@ -394,7 +687,7 @@ class IgnoreKeysResponse(BaseModel):
 
 
 class StreamEnvelope(BaseModel):
-    type: Literal["log", "status", "service_health", "runtime_delta", "resource_metrics"]
+    type: Literal["log", "status", "service_health", "runtime_delta", "resource_metrics", "timing"]
     branch: str
     service: str | None = None
     timestamp: str

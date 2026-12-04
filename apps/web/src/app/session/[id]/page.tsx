@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useParams, useRouter } from "next/navigation";
 import {
   Activity,
@@ -25,7 +26,6 @@ import {
   X,
 } from "lucide-react";
 import { AuthGate } from "../../../components/AuthGate";
-import { CodeDiffViewer } from "../../../components/CodeDiffViewer";
 import { ErrorBoundary } from "../../../components/ErrorBoundary";
 import { MultiBranchLogDrawer } from "../../../components/MultiBranchLogDrawer";
 import { RepoForm } from "../../../components/RepoForm";
@@ -34,10 +34,34 @@ import { RuntimeDiffPanel } from "../../../components/RuntimeDiffPanel";
 import { SecurityGovernanceBar } from "../../../components/SecurityGovernanceBar";
 import { ShareSnapshotButton } from "../../../components/ShareSnapshotButton";
 import { SplitPreviewWorkspace } from "../../../components/SplitPreviewWorkspace";
-import { TerminalPane } from "../../../components/TerminalPane";
 import { statusBadgeStyle } from "../../../components/types";
 import { useSessionWorkspace } from "../../../hooks/useSessionWorkspace";
 import { apiFetch } from "../../../lib/auth-client";
+import { mark } from "../../../lib/perf";
+
+const CodeDiffViewer = dynamic(
+  () => import("../../../components/CodeDiffViewer").then((mod) => mod.CodeDiffViewer),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-full items-center justify-center p-6 text-xs text-[#52525B]">
+        Loading diff viewer…
+      </div>
+    ),
+  }
+);
+
+const TerminalPane = dynamic(
+  () => import("../../../components/TerminalPane").then((mod) => mod.TerminalPane),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-full items-center justify-center p-6 text-xs text-[#52525B]">
+        Loading terminal…
+      </div>
+    ),
+  }
+);
 
 export default function SessionWorkspacePage() {
   return (
@@ -114,6 +138,10 @@ function SessionWorkspaceView() {
     handleManualRefresh,
     handleExtendSession,
   } = useSessionWorkspace(sessionId);
+
+  useEffect(() => {
+    mark("workspace-mount");
+  }, []);
 
   const [newRepoOpen, setNewRepoOpen] = useState(false);
   const [stopCurrentOnNewRepo, setStopCurrentOnNewRepo] = useState(false);

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { ServiceStatusBar } from "./ServiceStatusBar";
 import { BranchInstance, BranchStatus, statusBadgeStyle } from "./types";
+import { mark, measure } from "../lib/perf";
 
 interface BranchPreviewPaneProps {
   instance: BranchInstance;
@@ -396,6 +397,10 @@ export function BranchPreviewPane({
                 title={`Preview for ${instance.branch_name}`}
                 sandbox="allow-scripts allow-same-origin allow-forms"
                 referrerPolicy="no-referrer"
+                onLoad={() => {
+                  mark("preview-iframe-load");
+                  measure("preview-iframe-load", "workspace-mount");
+                }}
                 className={`h-full min-w-0 flex-1 border-0 bg-[#FFFFFF] ${
                   isDraggingDivider || resizingEdge !== null ? "pointer-events-none" : ""
                 }`}

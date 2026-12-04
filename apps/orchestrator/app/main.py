@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Literal
@@ -34,6 +35,7 @@ from app.schemas import (
     AuthUserResponse,
     BranchesRequest,
     BranchesResponse,
+    CompatibilityReport,
     CreateSessionRequest,
     CreateSnapshotRequest,
     CreateSnapshotResponse,
@@ -46,12 +48,14 @@ from app.schemas import (
     HealthResponse,
     IgnoreKeysRequest,
     IgnoreKeysResponse,
+    InspectRepoRequest,
     PaginatedLogsResponse,
     PaginatedSnapshotsResponse,
     RateLimitStatus,
     RelaunchSnapshotResponse,
     ReplayRequest,
     RestartBranchResponse,
+    RetrySessionRequest,
     RuntimeDeltaEvent,
     SandboxSession,
     SessionServicesResponse,
@@ -65,6 +69,8 @@ from app.schemas import (
 )
 from app.services.auth_service import AuthPrincipal, AuthService, enforce_resource_owner
 from app.services.builder import list_available_prewarmed_images
+from app.services.compat_inspector import inspect_repository
+from app.services.detector import BranchboxConfigError
 from app.services.diff_service import DiffError, get_file_diff_contents
 from app.services.github_service import GitHubAPIError, GitHubValidationError, fetch_branches
 from app.services.logging_utils import configure_structured_logging, request_id_var, session_id_var
@@ -74,6 +80,7 @@ from app.services.resource_monitor import ResourceMonitor
 from app.services.sandbox_manager import SandboxManager
 from app.services.security_policy import SecurityPolicyError
 from app.services.session_orchestrator import (
+    ACTIVE_SESSIONS_SET_KEY,
     BranchRestartConflictError,
     BranchRestartFailedError,
     SessionOrchestrator,
@@ -431,36 +438,60 @@ async def system_health(
 
     try:
         await asyncio.wait_for(request.app.state.redis.ping(), timeout=2.5)
-        async for key in request.app.state.redis.scan_iter(match="branchbox:session:*"):
-            raw = await request.app.state.redis.get(key)
-            if not raw:
-                continue
-            try:
-                parsed = json.loads(raw)
-                if parsed.get("status") != "stopped":
-                    active_sessions += 1
-            except ValueError as exc:
-                logger.debug("Skipping malformed session during health scan (%s): %s", key, exc)
+        active_sessions = int(
+            await asyncio.wait_for(
+                request.app.state.redis.scard(ACTIVE_SESSIONS_SET_KEY),
+                timeout=2.5,
+            )
+        )
+        if active_sessions == 0:
+            # Upgrade path for sessions written before the active-session set existed.
+            async for key in request.app.state.redis.scan_iter(match="branchbox:session:*"):
+                raw = await request.app.state.redis.get(key)
+                if not raw:
+                    continue
+                try:
+                    parsed = json.loads(raw)
+                    if parsed.get("status") != "stopped":
+                        active_sessions += 1
+                        sid = str(parsed.get("session_id") or key.removeprefix("branchbox:session:"))
+                        await request.app.state.redis.sadd(ACTIVE_SESSIONS_SET_KEY, sid)
+                except ValueError as exc:
+                    logger.debug("Skipping malformed session during health scan (%s): %s", key, exc)
     except Exception:
         redis_status = "error"
 
     try:
         await asyncio.wait_for(asyncio.to_thread(request.app.state.docker.ping), timeout=2.5)
-        runtimes, gvisor_available = await asyncio.to_thread(
-            request.app.state.sandbox_manager.get_docker_runtimes
-        )
-        if principal.is_admin:
-            prewarmed_images = await asyncio.to_thread(
-                list_available_prewarmed_images,
-                request.app.state.docker,
-            )
+        cache = getattr(request.app.state, "health_cache", None)
+        if cache is None:
+            cache = {}
+            request.app.state.health_cache = cache
+        cache_key = f"docker:{'admin' if principal.is_admin else 'user'}"
+        cached = cache.get(cache_key)
+        now_mono = time.monotonic()
+        if cached is not None and now_mono - cached[0] < settings.health_cache_ttl_seconds:
+            runtimes, gvisor_available, prewarmed_images, active_branch_containers = cached[1]
         else:
-            runtimes = ["runsc"] if gvisor_available else []
-        containers = await asyncio.to_thread(
-            request.app.state.docker.containers.list,
-            filters={"label": ["branchbox.managed=true", "branchbox.role=app"]},
-        )
-        active_branch_containers = len(containers)
+            runtimes, gvisor_available = await asyncio.to_thread(
+                request.app.state.sandbox_manager.get_docker_runtimes
+            )
+            if principal.is_admin:
+                prewarmed_images = await asyncio.to_thread(
+                    list_available_prewarmed_images,
+                    request.app.state.docker,
+                )
+            else:
+                runtimes = ["runsc"] if gvisor_available else []
+            containers = await asyncio.to_thread(
+                request.app.state.docker.containers.list,
+                filters={"label": ["branchbox.managed=true", "branchbox.role=app"]},
+            )
+            active_branch_containers = len(containers)
+            cache[cache_key] = (
+                now_mono,
+                (runtimes, gvisor_available, prewarmed_images, active_branch_containers),
+            )
     except Exception:
         docker_status = "error"
 
@@ -515,9 +546,13 @@ async def system_metrics(
 
     disk_metrics = await asyncio.to_thread(request.app.state.reaper.get_disk_metrics)
     active_instances = await rate_limiter.count_active_instances()
+    detail = orchestrator.metrics_detail()
     return {
         "timestamp": datetime.now(UTC).isoformat(),
-        "counters": orchestrator.metrics_snapshot(),
+        "counters": detail["counters"],
+        "histograms": detail["histograms"],
+        "build_queue": detail["build_queue"],
+        "cache": detail["cache"],
         "active_instances": active_instances,
         "max_active_instances": settings.max_active_sessions,
         "disk_free_gb": float(disk_metrics["disk_free_gb"]),
@@ -546,6 +581,43 @@ async def list_repo_branches(
         )
     except (GitHubValidationError, SecurityPolicyError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except GitHubAPIError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.post("/api/repos/inspect", response_model=CompatibilityReport)
+async def inspect_repo_compatibility(
+    request: Request,
+    payload: InspectRepoRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+    github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
+    x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
+) -> CompatibilityReport:
+    del principal
+    await rate_limiter.check_action_rate(request, bucket="repo_inspect", limit=60, window_seconds=3600)
+    if payload.overrides is not None and not settings.session_overrides_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
+        )
+    token = x_github_token or github_token_header or settings.github_token
+    if (x_github_token or github_token_header) and not settings.private_repos_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
+        )
+    try:
+        return await inspect_repository(
+            payload.repo_url,
+            settings=settings,
+            branch=payload.branch,
+            overrides=payload.overrides,
+            token=token,
+            redis_client=request.app.state.redis,
+        )
+    except (GitHubValidationError, SecurityPolicyError, BranchboxConfigError) as exc:
+        raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
     except GitHubAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -587,6 +659,16 @@ async def create_session(
     for k, v in rate_limit_headers(rl_status).items():
         response.headers[k] = v
 
+    if payload.overrides is not None and not settings.session_overrides_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
+        )
+    if (x_github_token or github_token_header) and not settings.private_repos_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
+        )
     token = x_github_token or github_token_header or settings.github_token
     try:
         session = await orchestrator.create_session(
@@ -594,10 +676,11 @@ async def create_session(
             payload.branches,
             token=token,
             owner_id=principal.user_id,
+            overrides=payload.overrides,
         )
         return sanitize_session_for_client(session, include_internals=principal.is_admin)
-    except (GitHubValidationError, SecurityPolicyError) as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except (GitHubValidationError, SecurityPolicyError, BranchboxConfigError) as exc:
+        raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
     except GitHubAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -704,6 +787,40 @@ async def restart_branch(
             detail=f"Branch '{branch_slug}' or container not found in session '{session_id}'.",
         )
     return res
+
+
+@app.post("/api/sessions/{session_id}/retry", response_model=SandboxSession)
+async def retry_session(
+    session_id: str,
+    request: Request,
+    payload: RetrySessionRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    orchestrator: SessionOrchestrator = Depends(get_orchestrator),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+) -> SandboxSession:
+    session = await orchestrator.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    enforce_resource_owner(session.owner_id, principal, resource_name="Session")
+    if payload.overrides is not None and not settings.session_overrides_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
+        )
+    await rate_limiter.check_action_rate(request, bucket="session_retry", limit=30, window_seconds=3600)
+    try:
+        updated = await orchestrator.retry_session(
+            session_id,
+            overrides=payload.overrides,
+            branches=payload.branches,
+        )
+    except BranchboxConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
+    return sanitize_session_for_client(updated, include_internals=principal.is_admin)
 
 
 @app.post(

@@ -11,6 +11,8 @@ import docker
 from docker.errors import APIError
 
 from app.config import Settings
+from app.services.build_scheduler import img_refs_key
+from app.services.repo_cache import cleanup_stale_mirrors
 from app.services.sandbox_manager import SandboxManager
 from app.services.security_policy import parse_mem_limit_bytes
 
@@ -90,6 +92,15 @@ class SandboxReaper:
         }
 
     async def _prune_unused_branchbox_images(self) -> int:
+        referenced_cache_tags: set[str] = set()
+        try:
+            async for key in self.orchestrator.redis.scan_iter(match=f"{img_refs_key('')[:-1]}*"):
+                cnt = int(await cast(Awaitable[int], self.orchestrator.redis.scard(key)))
+                if cnt > 0:
+                    referenced_cache_tags.add(key.split("branchbox:img_refs:", 1)[1])
+        except Exception as exc:
+            logger.debug("Cache image refcount scan skipped: %s", exc)
+
         def _prune() -> int:
             in_use_image_ids: set[str] = set()
             for container in self.docker.containers.list(all=True):
@@ -102,13 +113,15 @@ class SandboxReaper:
             for image in self.docker.images.list():
                 tags = image.tags or []
                 labels = image.labels or {}
-                # Protect pre-warmed base images and the trusted tap sidecar from eviction
+                # Protect pre-warmed base images, trusted tap sidecar, and refcounted cached build images
                 if labels.get("branchbox.prewarmed") == "true":
                     continue
                 if any(
                     t == "branchbox-tap:latest" or t.startswith("branchbox-base-")
                     for t in tags
                 ):
+                    continue
+                if any(t in referenced_cache_tags for t in tags):
                     continue
                 is_branchbox = any(t.startswith("branchbox-") and not t.startswith("branchbox-tap") for t in tags)
                 if not is_branchbox:
@@ -335,8 +348,13 @@ class SandboxReaper:
             if await self.sandbox_manager.teardown_isolated_network(net_name):
                 reaped += 1
 
-        # 4. Sweep stale /tmp/branchbox-sandboxes/<session_id> directories
+        # 4. Sweep stale /tmp/branchbox-sandboxes/<session_id> directories and expired git mirrors
         reaped += await self._sweep_stale_dirs(min_age_seconds=idle_ttl_seconds)
+        if self.settings.git_mirror_cache_enabled:
+            reaped += await cleanup_stale_mirrors(
+                self.settings.git_mirror_cache_dir,
+                self.settings.git_mirror_ttl_seconds,
+            )
 
         # 5. Sweep stale Redis tap streams, delta buffers, ignore keys, and activity keys
         stale_keys: list[str] = []

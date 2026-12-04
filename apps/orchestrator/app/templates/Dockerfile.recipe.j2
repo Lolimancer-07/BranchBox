@@ -142,6 +142,15 @@ RUN mkdir -p /app/data /opt/branchbox-seed \
        done
 
 {% if svc_subdir %}
+WORKDIR /app/{{ svc_subdir }}
+{% endif %}
+{% if stack.apt_pkgs %}
+RUN apt-get update && apt-get install -y --no-install-recommends {{ stack.apt_pkgs | join(" ") }} && rm -rf /var/lib/apt/lists/*
+{% endif %}
+{% if stack.setup_cmd %}
+RUN cd {{ "/app/" + svc_subdir if svc_subdir else "/app" }} && ({{ stack.setup_cmd }})
+{% endif %}
+{% if svc_subdir %}
 ENV BRANCHBOX_SUBDIR={{ svc_subdir }}
 {% endif %}
 EXPOSE {{ primary_port }}

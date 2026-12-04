@@ -119,7 +119,17 @@ async def _unix_json_get(path: str) -> tuple[int, dict[str, Any] | None]:
         req = f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii")
         writer.write(req)
         await writer.drain()
-        raw = await asyncio.wait_for(reader.read(512 * 1024), timeout=5.0)
+        raw_buf = bytearray()
+
+        async def _read_all() -> bytes:
+            while len(raw_buf) < 4 * 1024 * 1024:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    break
+                raw_buf.extend(chunk)
+            return bytes(raw_buf)
+
+        raw = await asyncio.wait_for(_read_all(), timeout=5.0)
     finally:
         writer.close()
         await writer.wait_closed()

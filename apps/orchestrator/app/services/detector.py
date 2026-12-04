@@ -4,13 +4,20 @@ import re
 from pathlib import Path
 from typing import Literal
 
+import yaml
+
 from app.schemas import (
+    BackingServiceConfig,
     BuildMode,
     DetectedStack,
+    HealthcheckConfig,
     ResourceProfile,
     ServiceKind,
     ServiceSpec,
+    SessionOverrides,
+    validate_safe_relpath,
 )
+from app.services.compose_translate import COMPOSE_FILE_NAMES, compose_to_services
 from app.services.detectors.branchbox_yml import (
     BranchboxConfigError,
     BranchboxYmlConfig,
@@ -78,6 +85,7 @@ def _finalize_stack(
     repo_dir: Path,
     source: Literal[
         "branchbox_yml",
+        "compose",
         "dockerfile",
         "static_html",
         "procfile",
@@ -90,9 +98,18 @@ def _finalize_stack(
     caps: _RepoCapabilities,
     forced_profile: ResourceProfile | None = None,
     forced_mode: BuildMode | None = None,
+    root_subdir: str = ".",
     dockerfile_path: str | None = None,
     dockerfile_exposed_ports: list[int] | None = None,
     static_root: str = ".",
+    apt_pkgs: list[str] | None = None,
+    setup_cmd: str | None = None,
+    migrate_cmd: str | None = None,
+    seed_cmd: str | None = None,
+    declared_backing_services: list[BackingServiceConfig] | None = None,
+    healthcheck: HealthcheckConfig | None = None,
+    startup_timeout_seconds: int | None = None,
+    loopback_forwarder: bool = True,
 ) -> DetectedStack:
     services_sorted = sorted(services, key=lambda s: (s.priority, s.name))
 
@@ -218,6 +235,15 @@ def _finalize_stack(
         has_node=caps.has_node,
         repo_dir=repo_dir,
         node_workdir=caps.node_workdir,
+        has_ruby=caps.has_ruby,
+        has_php=caps.has_php,
+        has_java=caps.has_java,
+        has_dotnet=caps.has_dotnet,
+        has_elixir=caps.has_elixir,
+        has_deno=caps.has_deno,
+        has_bun=caps.has_bun,
+        has_scala=caps.has_scala,
+        has_dart=caps.has_dart,
     )
     if mode == "static_html" and "Static HTML" not in languages:
         languages.append("Static HTML")
@@ -255,18 +281,28 @@ def _finalize_stack(
         node_root_has_build_script=caps.node_root_has_build,
         python_tool=caps.python_tool,
         python_version_hint=caps.python_version_hint,
+        runtime_versions=dict(caps.runtime_versions),
         python_requirements_files=caps.req_files,
         python_editable_packages=caps.editable_pkgs,
         inferred_python_packages=caps.inferred_python_packages,
         has_compose_file=caps.has_compose_file,
         compose_services_count=caps.compose_services_count,
         static_root=static_root,
+        root_subdir=root_subdir,
         dockerfile_path=dockerfile_path,
         dockerfile_exposed_ports=dockerfile_exposed_ports or [],
         needs_writable_workspace=writable.needs_writable_workspace,
         use_workspace_copy=writable.use_workspace_copy and mode != "native_dockerfile",
         writable_paths=writable.writable_paths,
         has_env_example=caps.has_env_example,
+        apt_pkgs=list(apt_pkgs or []),
+        setup_cmd=setup_cmd,
+        migrate_cmd=migrate_cmd,
+        seed_cmd=seed_cmd,
+        declared_backing_services=list(declared_backing_services or []),
+        healthcheck=healthcheck,
+        startup_timeout_seconds=startup_timeout_seconds,
+        loopback_forwarder=loopback_forwarder,
         primary_web_port=primary_web_port,
         secondary_http_port=secondary_http_port,
         secondary_ws_port=secondary_ws_port,
@@ -327,56 +363,165 @@ def _extract_python_ports(source: str) -> tuple[int | None, list[int]]:
     return primary, extra
 
 
+def _resolve_contained_path(
+    repo_dir: Path,
+    rel_path: str | None,
+    *,
+    expect_dir: bool = False,
+    expect_file: bool = False,
+) -> tuple[Path, str]:
+    """Resolve a user/config path safely inside repo_dir, blocking traversal & symlink escapes."""
+    root_res = repo_dir.resolve()
+    if not rel_path or rel_path.strip() in {".", "./"}:
+        return root_res, "."
+    cleaned = validate_safe_relpath(rel_path, field_name="path", allow_dot=True) or "."
+    if cleaned == ".":
+        return root_res, "."
+    candidate = (root_res / cleaned).resolve()
+    if not candidate.is_relative_to(root_res):
+        raise BranchboxConfigError(f"Path '{rel_path}' escapes repository clone root.")
+    if expect_dir and not candidate.is_dir():
+        raise BranchboxConfigError(f"Configured directory '{cleaned}' does not exist in repository.")
+    if expect_file and not candidate.is_file():
+        raise BranchboxConfigError(f"Configured file '{cleaned}' does not exist in repository.")
+    return candidate, cleaned
+
+
+def _normalize_backing_specs(
+    raw_items: list[str | BackingServiceConfig],
+) -> list[BackingServiceConfig]:
+    out: list[BackingServiceConfig] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        cfg = item if isinstance(item, BackingServiceConfig) else BackingServiceConfig(kind=item)  # type: ignore[arg-type]
+        if cfg.kind not in seen:
+            seen.add(cfg.kind)
+            out.append(cfg)
+    return out
+
+
 def _detect_from_branchbox_yml(
     yml_path: Path,
     repo_dir: Path,
     files: list[Path],
+    *,
+    allow_native_dockerfile: bool = True,
 ) -> DetectedStack:
     cfg = load_branchbox_yml_config(yml_path)
-
-    caps = _scan_repo_capabilities(repo_dir, files)
+    effective_subdir = (
+        (cfg.build.root_subdir if cfg.build else None)
+        or cfg.root_subdir
+        or "."
+    )
+    scan_dir, norm_subdir = _resolve_contained_path(repo_dir, effective_subdir, expect_dir=True)
+    scan_files = files if norm_subdir == "." else _walk_repo_files(scan_dir, max_depth=5)
+    caps = _scan_repo_capabilities(scan_dir, scan_files)
 
     seen_names: set[str] = set()
     services: list[ServiceSpec] = []
     forced_profile: ResourceProfile | None = cfg.resource_profile
 
-    for item in cfg.services:
-        name = _sanitize_service_name(item.name, seen_names)
-        if item.resource_profile == "polyglot_ml":
-            forced_profile = "polyglot_ml"
-        if item.requires_broker:
-            caps.has_mosquitto = True
+    apt_pkgs = list(cfg.apt_pkgs)
+    if cfg.build and cfg.build.apt_pkgs:
+        for pkg in cfg.build.apt_pkgs:
+            if pkg not in apt_pkgs:
+                apt_pkgs.append(pkg)
 
-        cmd_lower = item.cmd.lower()
-        kind: ServiceKind = "custom"
-        if "mosquitto" in cmd_lower or name in {"mosquitto", "broker", "mqtt"}:
-            kind = "broker"
-            caps.has_mosquitto = True
-        elif item.build_cmd and "gcc" in item.build_cmd.lower():
-            kind = "c_binary"
-            caps.has_c = True
-        elif "next" in cmd_lower or "node" in cmd_lower or "vite" in cmd_lower or "npm" in cmd_lower or "pnpm" in cmd_lower:
-            kind = "node_web"
-            caps.has_node = True
-        elif "python" in cmd_lower or "uvicorn" in cmd_lower or "gunicorn" in cmd_lower:
-            caps.has_python = True
-            kind = "python_web" if (item.is_primary_web or "uvicorn" in cmd_lower or "gunicorn" in cmd_lower) else "python_worker"
+    setup_cmd = (cfg.build.setup_cmd if cfg.build else None) or cfg.setup_cmd
+    top_build_cmd = (cfg.build.build_cmd if cfg.build else None) or cfg.build_cmd
+    top_start_cmd = (cfg.build.start_cmd if cfg.build else None) or cfg.start_cmd
+    df_rel = cfg.build.dockerfile if cfg.build else None
+    declared_backing = _normalize_backing_specs(list(cfg.backing_services))
 
-        services.append(
-            ServiceSpec(
-                name=name,
-                cmd=item.cmd,
-                cwd=_normalize_container_cwd(item.cwd),
-                build_cmd=item.build_cmd,
-                port=item.port,
-                secondary_ports=item.secondary_ports,
-                priority=item.priority,
-                is_primary_web=item.is_primary_web,
-                requires_broker=item.requires_broker,
-                kind=kind,
-                env=item.env,
-            )
+    if df_rel and allow_native_dockerfile:
+        df_abs, df_norm = _resolve_contained_path(repo_dir, df_rel, expect_file=True)
+        stack = _detect_from_dockerfile(df_abs, repo_dir, files, caps=caps, relative_name=df_norm)
+        if cfg.port:
+            updated_svcs = [
+                s.model_copy(update={"port": cfg.port}) if s.is_primary_web else s
+                for s in stack.services
+            ]
+            stack = stack.model_copy(update={"services": updated_svcs, "primary_web_port": cfg.port})
+        return stack.model_copy(
+            update={
+                "source": "branchbox_yml",
+                "resource_profile": forced_profile or stack.resource_profile,
+                "root_subdir": norm_subdir,
+                "apt_pkgs": apt_pkgs,
+                "setup_cmd": setup_cmd,
+                "migrate_cmd": cfg.migrate_cmd,
+                "seed_cmd": cfg.seed_cmd,
+                "declared_backing_services": declared_backing,
+                "healthcheck": cfg.healthcheck,
+                "startup_timeout_seconds": cfg.startup_timeout_seconds,
+                "loopback_forwarder": cfg.loopback_forwarder,
+            }
         )
+
+    if cfg.services:
+        for item in cfg.services:
+            name = _sanitize_service_name(item.name, seen_names)
+            if item.resource_profile in {"polyglot_ml", "ml"}:
+                forced_profile = item.resource_profile
+            if item.requires_broker:
+                caps.has_mosquitto = True
+
+            # Verify cwd containment inside repo_dir even if /app-prefixed
+            cwd_rel = item.cwd.removeprefix("/app").lstrip("/") or "."
+            _resolve_contained_path(repo_dir, cwd_rel, expect_dir=False)
+
+            cmd_lower = item.cmd.lower()
+            kind: ServiceKind = "custom"
+            if "mosquitto" in cmd_lower or name in {"mosquitto", "broker", "mqtt"}:
+                kind = "broker"
+                caps.has_mosquitto = True
+            elif item.build_cmd and "gcc" in item.build_cmd.lower():
+                kind = "c_binary"
+                caps.has_c = True
+            elif "next" in cmd_lower or "node" in cmd_lower or "vite" in cmd_lower or "npm" in cmd_lower or "pnpm" in cmd_lower:
+                kind = "node_web"
+                caps.has_node = True
+            elif "python" in cmd_lower or "uvicorn" in cmd_lower or "gunicorn" in cmd_lower:
+                kind = "python_web" if (item.is_primary_web or "uvicorn" in cmd_lower or "gunicorn" in cmd_lower) else "python_worker"
+                caps.has_python = True
+
+            merged_env = {**cfg.env, **item.env}
+            services.append(
+                ServiceSpec(
+                    name=name,
+                    cmd=item.cmd,
+                    cwd=_normalize_container_cwd(item.cwd),
+                    build_cmd=item.build_cmd or top_build_cmd,
+                    port=item.port or (cfg.port if item.is_primary_web else None),
+                    secondary_ports=item.secondary_ports,
+                    priority=item.priority,
+                    is_primary_web=item.is_primary_web,
+                    requires_broker=item.requires_broker,
+                    kind=kind,
+                    env=merged_env,
+                )
+            )
+    else:
+        # v2 config without explicit `services`: infer stack inside scan_dir and apply build/start overrides
+        base_stack = detect_stack(
+            scan_dir,
+            allow_native_dockerfile=allow_native_dockerfile,
+            _ignore_branchbox_yml=True,
+        )
+        services = list(base_stack.services)
+        if norm_subdir != ".":
+            services = [
+                s.model_copy(update={"cwd": _normalize_container_cwd(norm_subdir if s.cwd == "/app" else f"{norm_subdir}/{s.cwd.removeprefix('/app/')}")})
+                for s in services
+            ]
+        if top_start_cmd or top_build_cmd or cfg.port:
+            services = _apply_primary_command_override(
+                services,
+                start_cmd=top_start_cmd,
+                build_cmd=top_build_cmd,
+                port=cfg.port,
+                cwd=_normalize_container_cwd(norm_subdir),
+            )
 
     if caps.has_mosquitto and not any(s.kind == "broker" for s in services):
         broker_name = _sanitize_service_name("mosquitto", seen_names)
@@ -392,12 +537,22 @@ def _detect_from_branchbox_yml(
             )
         )
 
+    eff_hc = cfg.healthcheck or next((s.healthcheck for s in cfg.services if s.healthcheck), None)
     return _finalize_stack(
-        repo_dir=repo_dir,
+        repo_dir=scan_dir,
         source="branchbox_yml",
         services=services,
         caps=caps,
         forced_profile=forced_profile,
+        root_subdir=norm_subdir,
+        apt_pkgs=apt_pkgs,
+        setup_cmd=setup_cmd,
+        migrate_cmd=cfg.migrate_cmd,
+        seed_cmd=cfg.seed_cmd,
+        declared_backing_services=declared_backing,
+        healthcheck=eff_hc,
+        startup_timeout_seconds=cfg.startup_timeout_seconds,
+        loopback_forwarder=cfg.loopback_forwarder,
     )
 
 
@@ -633,6 +788,8 @@ def _detect_from_dockerfile(
     repo_dir: Path,
     files: list[Path],
     caps: _RepoCapabilities | None = None,
+    *,
+    relative_name: str | None = None,
 ) -> DetectedStack:
     caps = caps or _scan_repo_capabilities(repo_dir, files)
     raw = _read_text_safe(dockerfile_path)
@@ -671,7 +828,7 @@ def _detect_from_dockerfile(
         services=[svc],
         caps=caps,
         forced_mode="native_dockerfile",
-        dockerfile_path=dockerfile_path.name,
+        dockerfile_path=relative_name or dockerfile_path.name,
         dockerfile_exposed_ports=exposed_ports,
     )
 
@@ -1061,10 +1218,23 @@ def _detect_heuristic(
             exec_prefix = "npx --no-install "
 
         if "next" in deps:
+            next_bin = (
+                'PATH="./node_modules/.bin:../node_modules/.bin:$PATH"; '
+                'NEXT_CMD=$(command -v next || true); '
+                'NEXT_DEV_FLAGS=""; '
+                'if [ -L node_modules ] && [ -n "$NEXT_CMD" ] && '
+                '"$NEXT_CMD" dev --help 2>&1 | grep -q -- "--webpack"; then '
+                'NEXT_DEV_FLAGS="--webpack"; fi; '
+            )
             cmd = (
+                f"{next_bin}"
                 "if [ -f .next/BUILD_ID ]; then "
-                f"NODE_ENV=production {exec_prefix}next start -H 0.0.0.0 -p 3000; "
-                f"else NODE_ENV=development {exec_prefix}next dev -H 0.0.0.0 -p 3000; fi"
+                'if [ -n "$NEXT_CMD" ]; then NODE_ENV=production "$NEXT_CMD" start -H 0.0.0.0 -p 3000; '
+                f"else NODE_ENV=production {exec_prefix}next start -H 0.0.0.0 -p 3000; fi; "
+                "else "
+                'if [ -n "$NEXT_CMD" ]; then NODE_ENV=development "$NEXT_CMD" dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p 3000; '
+                f"else NODE_ENV=development {exec_prefix}next dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p 3000; fi; "
+                "fi"
             )
             node_env: dict[str, str] = {
                 "PORT": "3000",
@@ -1188,35 +1358,353 @@ def _detect_heuristic(
     )
 
 
+def _apply_primary_command_override(
+    services: list[ServiceSpec],
+    *,
+    start_cmd: str | None,
+    build_cmd: str | None,
+    port: int | None,
+    cwd: str = "/app",
+) -> list[ServiceSpec]:
+    updated = [s.model_copy() for s in services]
+    primary_idx = next((idx for idx, s in enumerate(updated) if s.is_primary_web), None)
+    if primary_idx is None and updated:
+        primary_idx = 0
+    if primary_idx is None:
+        updated.append(
+            ServiceSpec(
+                name="app",
+                cmd=start_cmd or "sh -c 'sleep infinity'",
+                cwd=cwd,
+                build_cmd=build_cmd,
+                port=port or 3000,
+                priority=40,
+                is_primary_web=True,
+                kind="custom",
+                env={"PORT": str(port or 3000), "HOST": "0.0.0.0"},
+            )
+        )
+        return updated
+
+    target = updated[primary_idx]
+    patch: dict[str, object] = {"is_primary_web": True}
+    if start_cmd:
+        patch["cmd"] = start_cmd
+    if build_cmd:
+        patch["build_cmd"] = build_cmd
+    if port:
+        patch["port"] = port
+        env = dict(target.env)
+        env["PORT"] = str(port)
+        patch["env"] = env
+    updated[primary_idx] = target.model_copy(update=patch)
+    return updated
+
+
+def _apply_session_overrides(
+    repo_dir: Path,
+    stack: DetectedStack,
+    overrides: SessionOverrides,
+    *,
+    root_subdir: str = ".",
+) -> DetectedStack:
+    services = [s.model_copy() for s in stack.services]
+    mode = stack.mode
+    source = stack.source
+    dockerfile_path = stack.dockerfile_path
+    primary_web_port = stack.primary_web_port
+
+    if overrides.dockerfile_path:
+        df_abs, df_rel = _resolve_contained_path(repo_dir, overrides.dockerfile_path, expect_file=True)
+        df_stack = _detect_from_dockerfile(df_abs, repo_dir, [], relative_name=df_rel)
+        mode = "native_dockerfile"
+        dockerfile_path = df_rel
+        services = df_stack.services
+        primary_web_port = df_stack.primary_web_port
+
+    if overrides.services:
+        seen_names: set[str] = set()
+        new_svcs: list[ServiceSpec] = []
+        for idx, ov in enumerate(overrides.services):
+            _resolve_contained_path(repo_dir, ov.cwd, expect_dir=False)
+            eff_cwd = _normalize_container_cwd(ov.cwd)
+            if root_subdir != "." and ov.cwd == ".":
+                eff_cwd = _normalize_container_cwd(root_subdir)
+            svc_name = _sanitize_service_name(ov.name, seen_names)
+            is_web = ov.is_primary_web or (idx == 0 and not any(x.is_primary_web for x in overrides.services))
+            new_svcs.append(
+                ServiceSpec(
+                    name=svc_name,
+                    cmd=ov.cmd,
+                    cwd=eff_cwd,
+                    build_cmd=ov.build_cmd or overrides.build_cmd,
+                    port=ov.port or overrides.port or (3000 if is_web else None),
+                    priority=30 + idx,
+                    is_primary_web=is_web,
+                    kind="custom",
+                    env={"PORT": str(ov.port or overrides.port or 3000), "HOST": "0.0.0.0"} if is_web else {},
+                )
+            )
+        services = new_svcs
+        if mode == "native_dockerfile" and not overrides.dockerfile_path:
+            mode = "polyglot_supervisor"
+        elif len(services) > 1:
+            mode = "polyglot_supervisor"
+
+    if overrides.start_cmd or overrides.build_cmd or overrides.port:
+        services = _apply_primary_command_override(
+            services,
+            start_cmd=overrides.start_cmd,
+            build_cmd=overrides.build_cmd,
+            port=overrides.port,
+            cwd=_normalize_container_cwd(root_subdir),
+        )
+        if mode == "static_html" and overrides.start_cmd:
+            mode = "nixpacks"
+        if overrides.port:
+            primary_web_port = overrides.port
+
+    # Force polyglot_supervisor if setup_cmd or extra services or apt_pkgs require supervisor/custom Dockerfile
+    merged_apt = list(stack.apt_pkgs)
+    for pkg in overrides.apt_pkgs:
+        if pkg not in merged_apt:
+            merged_apt.append(pkg)
+
+    merged_backing = list(stack.declared_backing_services)
+    for bs in _normalize_backing_specs(list(overrides.backing_services)):
+        if all(existing.kind != bs.kind for existing in merged_backing):
+            merged_backing.append(bs)
+
+    primary_port_resolved = next((s.port for s in services if s.is_primary_web and s.port), primary_web_port)
+    return stack.model_copy(
+        update={
+            "mode": mode,
+            "source": source,
+            "root_subdir": root_subdir,
+            "dockerfile_path": dockerfile_path,
+            "resource_profile": overrides.resource_profile or stack.resource_profile,
+            "services": services,
+            "primary_web_port": primary_port_resolved,
+            "apt_pkgs": merged_apt,
+            "setup_cmd": overrides.setup_cmd or stack.setup_cmd,
+            "migrate_cmd": overrides.migrate_cmd or stack.migrate_cmd,
+            "seed_cmd": overrides.seed_cmd or stack.seed_cmd,
+            "declared_backing_services": merged_backing,
+            "healthcheck": overrides.healthcheck or stack.healthcheck,
+            "startup_timeout_seconds": overrides.startup_timeout_seconds or stack.startup_timeout_seconds,
+            "loopback_forwarder": overrides.loopback_forwarder,
+        }
+    )
+
+
+def _detect_compose_in_dir(
+    scan_dir: Path,
+    files: list[Path],
+    *,
+    caps: _RepoCapabilities,
+) -> DetectedStack | None:
+    """Translate a security-safe Compose service subset into a supervisor stack."""
+    compose_path: Path | None = None
+    for name in COMPOSE_FILE_NAMES:
+        candidate = scan_dir / name
+        if candidate.is_file():
+            compose_path = candidate
+            break
+    if compose_path is None:
+        return None
+    try:
+        data = yaml.safe_load(compose_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception as exc:
+        print(f"[branchbox] Skipping unreadable compose file {compose_path}: {exc}")
+        return None
+    if not isinstance(data, dict):
+        return None
+    services_map = data.get("services")
+    if not isinstance(services_map, dict) or not services_map:
+        return None
+
+    services, reasons = compose_to_services(repo_dir=scan_dir, services_map=services_map, caps=caps)
+    if not services:
+        # No runnable app service could be translated; defer to heuristic detection.
+        return None
+
+    stack = _finalize_stack(
+        repo_dir=scan_dir,
+        source="compose",
+        services=services,
+        caps=caps,
+        forced_mode="polyglot_supervisor",
+    )
+    return stack
+
+
+def _detect_stack_in_dir(
+    scan_dir: Path,
+    files: list[Path],
+    *,
+    allow_native_dockerfile: bool = True,
+    ignore_branchbox_yml: bool = False,
+) -> DetectedStack:
+    if not ignore_branchbox_yml:
+        for candidate_name in (".branchbox.yml", ".branchbox.yaml"):
+            yml_path = scan_dir / candidate_name
+            if yml_path.is_file():
+                return _detect_from_branchbox_yml(
+                    yml_path,
+                    scan_dir,
+                    files,
+                    allow_native_dockerfile=allow_native_dockerfile,
+                )
+
+    caps = _scan_repo_capabilities(scan_dir, files)
+
+    if allow_native_dockerfile:
+        for df_name in ("Dockerfile", "dockerfile"):
+            df_path = scan_dir / df_name
+            if df_path.is_file() and not _should_prefer_polyglot_over_dockerfile(df_path, caps):
+                return _detect_from_dockerfile(df_path, scan_dir, files, caps=caps)
+
+    compose_stack = _detect_compose_in_dir(scan_dir, files, caps=caps)
+    if compose_stack is not None:
+        return compose_stack
+
+    static_stack = _detect_static_html(scan_dir, files, caps=caps)
+    if static_stack is not None:
+        return static_stack
+
+    procfile_path = scan_dir / "Procfile"
+    if procfile_path.is_file():
+        proc_stack = _detect_from_procfile(procfile_path, scan_dir, files)
+        if proc_stack is not None:
+            return proc_stack
+
+    return _detect_heuristic(scan_dir, files, caps=caps)
+
+
 def detect_stack(
     repo_dir: Path,
     *,
     allow_native_dockerfile: bool = True,
+    overrides: SessionOverrides | None = None,
+    _ignore_branchbox_yml: bool = False,
 ) -> DetectedStack:
-    """Scan repo with priority: .branchbox.yml -> single-container Dockerfile -> Static HTML -> Procfile -> Heuristic/Recipes."""
+    """Scan repo with precedence: overrides > .branchbox.yml -> Dockerfile -> Static -> Procfile -> Heuristic."""
     files = _walk_repo_files(repo_dir, max_depth=5)
 
-    for candidate_name in (".branchbox.yml", ".branchbox.yaml"):
-        yml_path = repo_dir / candidate_name
-        if yml_path.is_file():
-            return _detect_from_branchbox_yml(yml_path, repo_dir, files)
+    # Multi-app monorepo selection override
+    if overrides and len(overrides.selected_apps) >= 2:
+        combined_services: list[ServiceSpec] = []
+        seen_names: set[str] = set()
+        merged_langs: list[str] = []
+        next_port = 3000
+        has_node = False
+        has_py = False
+        has_go = False
+        has_rust = False
+        for idx, rel_app in enumerate(overrides.selected_apps):
+            app_dir, norm_app = _resolve_contained_path(repo_dir, rel_app, expect_dir=True)
+            sub_stack = detect_stack(app_dir, allow_native_dockerfile=False)
+            for lang in sub_stack.languages:
+                if lang not in merged_langs:
+                    merged_langs.append(lang)
+            has_node = has_node or sub_stack.has_node
+            has_py = has_py or sub_stack.has_python
+            has_go = has_go or sub_stack.has_go
+            has_rust = has_rust or sub_stack.has_rust
+            for svc in sub_stack.services:
+                name = _sanitize_service_name(f"{Path(norm_app).name}_{svc.name}", seen_names)
+                is_web = idx == 0 and svc.is_primary_web
+                assigned_port = svc.port
+                if idx > 0 and assigned_port == 3000:
+                    next_port += 1
+                    assigned_port = next_port
+                rel_cwd = norm_app if svc.cwd == "/app" else f"{norm_app}/{svc.cwd.removeprefix('/app/')}"
+                svc_env = dict(svc.env)
+                if assigned_port:
+                    svc_env["PORT"] = str(assigned_port)
+                combined_services.append(
+                    svc.model_copy(
+                        update={
+                            "name": name,
+                            "cwd": _normalize_container_cwd(rel_cwd),
+                            "is_primary_web": is_web,
+                            "port": assigned_port,
+                            "env": svc_env,
+                        }
+                    )
+                )
+        base = DetectedStack(
+            mode="polyglot_supervisor",
+            resource_profile=overrides.resource_profile or ("polyglot_ml" if len(combined_services) >= 3 else "standard"),
+            source="heuristic",
+            languages=merged_langs,
+            has_node=has_node,
+            has_python=has_py,
+            has_go=has_go,
+            has_rust=has_rust,
+            primary_web_port=3000,
+            services=combined_services,
+        )
+        return _apply_session_overrides(repo_dir, base, overrides, root_subdir=".")
 
-    caps = _scan_repo_capabilities(repo_dir, files)
+    # Single subdir override vs root scan
+    selected_subdir = "."
+    if overrides:
+        if overrides.selected_apps:
+            selected_subdir = overrides.selected_apps[0]
+        elif overrides.root_subdir:
+            selected_subdir = overrides.root_subdir
 
-    if allow_native_dockerfile:
-        for df_name in ("Dockerfile", "dockerfile"):
-            df_path = repo_dir / df_name
-            if df_path.is_file() and not _should_prefer_polyglot_over_dockerfile(df_path, caps):
-                return _detect_from_dockerfile(df_path, repo_dir, files, caps=caps)
+    if selected_subdir != ".":
+        scan_dir, norm_subdir = _resolve_contained_path(repo_dir, selected_subdir, expect_dir=True)
+        scan_files = _walk_repo_files(scan_dir, max_depth=5)
+        stack = _detect_stack_in_dir(
+            scan_dir,
+            scan_files,
+            allow_native_dockerfile=allow_native_dockerfile,
+            ignore_branchbox_yml=_ignore_branchbox_yml,
+        )
+        rel_cwd = _normalize_container_cwd(norm_subdir)
+        rewritten_svcs = [
+            s.model_copy(
+                update={
+                    "cwd": rel_cwd
+                    if s.cwd == "/app"
+                    else _normalize_container_cwd(f"{norm_subdir}/{s.cwd.removeprefix('/app/')}")
+                }
+            )
+            for s in stack.services
+        ]
+        df_rel = (
+            f"{norm_subdir}/{stack.dockerfile_path}"
+            if stack.dockerfile_path and not stack.dockerfile_path.startswith(f"{norm_subdir}/")
+            else stack.dockerfile_path
+        )
+        st_root = (
+            norm_subdir
+            if stack.static_root == "."
+            else f"{norm_subdir}/{stack.static_root}"
+        )
+        stack = stack.model_copy(
+            update={
+                "root_subdir": norm_subdir,
+                "dockerfile_path": df_rel,
+                "static_root": st_root,
+                "node_workdir": norm_subdir if stack.node_workdir == "." else f"{norm_subdir}/{stack.node_workdir}",
+                "node_install_dir": norm_subdir if stack.node_install_dir == "." else f"{norm_subdir}/{stack.node_install_dir}",
+                "services": rewritten_svcs,
+            }
+        )
+    else:
+        norm_subdir = "."
+        stack = _detect_stack_in_dir(
+            repo_dir,
+            files,
+            allow_native_dockerfile=allow_native_dockerfile,
+            ignore_branchbox_yml=_ignore_branchbox_yml,
+        )
+        norm_subdir = stack.root_subdir
 
-    static_stack = _detect_static_html(repo_dir, files, caps=caps)
-    if static_stack is not None:
-        return static_stack
-
-    procfile_path = repo_dir / "Procfile"
-    if procfile_path.is_file():
-        proc_stack = _detect_from_procfile(procfile_path, repo_dir, files)
-        if proc_stack is not None:
-            return proc_stack
-
-    return _detect_heuristic(repo_dir, files, caps=caps)
+    if overrides is not None:
+        stack = _apply_session_overrides(repo_dir, stack, overrides, root_subdir=norm_subdir)
+    return stack

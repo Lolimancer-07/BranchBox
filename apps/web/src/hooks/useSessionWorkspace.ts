@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { apiFetch } from "../lib/auth-client";
+import { mark, measure } from "../lib/perf";
 import { BranchBoxStreamClient, WsConnectionState } from "../lib/ws-client";
 import { StreamLogItem } from "../components/MultiBranchLogDrawer";
 import {
@@ -74,6 +75,8 @@ export function useSessionWorkspace(sessionId: string) {
   const seenSeqRef = useRef<Set<number>>(new Set());
   const maxSeqRef = useRef<number>(0);
   const seenDeltaIdsRef = useRef<Set<string>>(new Set());
+  const firstWsEventRef = useRef(false);
+  const firstLogRef = useRef(false);
   const viewModeRef = useRef<ViewMode>(viewMode);
   const lastWorkspaceViewRef = useRef<ViewMode>("split");
 
@@ -148,6 +151,7 @@ export function useSessionWorkspace(sessionId: string) {
 
   const fetchDiff = useCallback(
     async (explicitCompare?: string) => {
+      mark("diff-open-start");
       setDiffLoading(true);
       setDiffError(null);
       try {
@@ -160,6 +164,8 @@ export function useSessionWorkspace(sessionId: string) {
       } catch (err) {
         setDiffError(err instanceof Error ? err.message : "Failed to load diff.");
       } finally {
+        mark("diff-open-end");
+        measure("diff-open", "diff-open-start", "diff-open-end");
         setDiffLoading(false);
       }
     },
@@ -167,6 +173,11 @@ export function useSessionWorkspace(sessionId: string) {
   );
 
   const handleEnvelope = useCallback((env: StreamEnvelope) => {
+    if (!firstWsEventRef.current) {
+      firstWsEventRef.current = true;
+      mark("ws-first-event");
+      measure("ws-first-event", "workspace-mount");
+    }
     if (typeof env.seq === "number" && env.seq > 0) {
       if (seenSeqRef.current.has(env.seq)) {
         return;
@@ -184,6 +195,16 @@ export function useSessionWorkspace(sessionId: string) {
     }
 
     if (env.type === "log") {
+      if (!firstLogRef.current) {
+        firstLogRef.current = true;
+        mark("first-log");
+        if (typeof window !== "undefined") {
+          window.requestAnimationFrame(() => {
+            mark("log-render");
+            measure("log-render", "first-log");
+          });
+        }
+      }
       const line = typeof env.payload === "string" ? env.payload : JSON.stringify(env.payload);
       const id = `${env.seq ?? ""}-${env.timestamp}-${Math.random().toString(36).slice(2, 7)}`;
       setLogs((prev) => {

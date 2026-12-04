@@ -17,8 +17,8 @@ from app.config import Settings
 from app.schemas import DetectedStack, SecurityPosture, ServiceHealth
 from app.services.backing_services import (
     BackingRequirements,
-    pg_container_name,
-    redis_container_name,
+    BackingServiceStatus,
+    backing_container_names,
     start_backing_services,
 )
 from app.services.builder import build_subroute_host
@@ -29,6 +29,7 @@ from app.services.health_prober import (
     upstream_port_redis_key,
     wait_for_polyglot_ready,
 )
+from app.services.migrations import build_migration_plan, migration_env, run_migration_commands
 from app.services.security_policy import parse_mem_limit_bytes, validate_writable_relative_path
 
 logger = logging.getLogger(__name__)
@@ -201,6 +202,7 @@ class SandboxManager:
         hydrated_env: dict[str, str] | None = None,
         backing_reqs: BackingRequirements | None = None,
         backing_notes_out: list[str] | None = None,
+        backing_statuses_out: list[BackingServiceStatus] | None = None,
     ) -> tuple[str, str, str, dict[str, int], SecurityPosture]:
         effective_runtime = await asyncio.to_thread(self.ensure_runtime_policy)
         net_name = await self.create_isolated_network(session_id, instance_id)
@@ -233,10 +235,21 @@ class SandboxManager:
             "NPM_CONFIG_CACHE": "/root/.cache/npm",
             "NPM_CONFIG_LOGS_DIR": "/tmp/npm-logs",
             "NPM_CONFIG_UPDATE_NOTIFIER": "false",
+            "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+            "COREPACK_ENABLE_NETWORK": "0",
+            "COREPACK_ENABLE_STRICT": "0",
+            "pnpm_config_manage_package_manager_versions": "false",
+            "npm_config_manage_package_manager_versions": "false",
             **public_env,
         }
         if stack.use_workspace_copy:
             container_env["BRANCHBOX_WORKSPACE_COPY"] = "1"
+        migration_plan = build_migration_plan(
+            stack,
+            timeout_seconds=self.settings.migration_timeout_seconds,
+            retries=self.settings.migration_retries,
+        )
+        container_env.update(migration_env(migration_plan))
 
         tmpfs_mounts: dict[str, str] = {
             "/tmp": "rw,nosuid,nodev,mode=1777,size=128m",
@@ -245,6 +258,7 @@ class SandboxManager:
             "/var/log/supervisor": "rw,noexec,nosuid,nodev,mode=1777,size=32m",
             "/var/lib/mosquitto": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
             "/root/.cache": "rw,noexec,nosuid,nodev,mode=1777,size=64m",
+            "/root/.local": "rw,noexec,nosuid,nodev,mode=1777,size=32m",
         }
         if stack.mode in {"static_html", "native_dockerfile"}:
             tmpfs_mounts["/var/cache/nginx"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
@@ -421,13 +435,14 @@ class SandboxManager:
             "BRANCH_SLUG": branch_slug,
             "REDIS_URL": self.settings.tap_redis_url,
             "BRANCHBOX_FRAME_ANCESTORS": frame_ancestors,
+            "PUBLIC_SCHEME": self.settings.public_scheme,
             "MAX_CAPTURE_BYTES": str(self.settings.tap_max_capture_bytes),
             "STREAM_MAXLEN": str(self.settings.tap_stream_maxlen),
             "ACTIVITY_HEARTBEAT_SECONDS": str(self.settings.activity_heartbeat_seconds),
         }
 
-        def _run() -> tuple[str, str, list[str]]:
-            for name in (tap_cname, cname, pg_container_name(instance_id), redis_container_name(instance_id)):
+        def _run() -> tuple[str, str, list[str], list[BackingServiceStatus]]:
+            for name in (tap_cname, cname, *backing_container_names(instance_id)):
                 try:
                     existing = self.docker.containers.get(name)
                     existing.remove(force=True)
@@ -444,10 +459,11 @@ class SandboxManager:
 
             run_env = dict(container_env)
             backing_notes: list[str] = []
+            backing_statuses: list[BackingServiceStatus] = []
             if (
-                self.settings.enable_ephemeral_services
+                self.settings.effective_backing_services_enabled()
                 and backing_reqs is not None
-                and (backing_reqs.needs_postgres or backing_reqs.needs_redis)
+                and backing_reqs.requested_kinds
             ):
                 started_backing = start_backing_services(
                     self.docker,
@@ -457,9 +473,13 @@ class SandboxManager:
                     effective_runtime=effective_runtime,
                     requirements=backing_reqs,
                     hydrated_env=hydrated_env,
+                    max_sidecars_per_branch=self.settings.max_backing_sidecars_per_branch,
+                    max_sidecars_total=self.settings.max_backing_sidecars_total,
+                    data_size=self.settings.backing_data_size,
                 )
                 run_env.update(started_backing.env_overrides)
                 backing_notes.extend(started_backing.notes)
+                backing_statuses.extend(started_backing.statuses)
 
             app_container = self.docker.containers.run(
                 image=iname,
@@ -514,18 +534,33 @@ class SandboxManager:
                     app_container.remove(force=True)
                 except Exception as cleanup_exc:
                     logger.debug("App container cleanup failed: %s", cleanup_exc)
-                for aux_name in (tap_cname, pg_container_name(instance_id), redis_container_name(instance_id)):
+                for aux_name in (tap_cname, *backing_container_names(instance_id)):
                     try:
                         self.docker.containers.get(aux_name).remove(force=True)
                     except Exception as cleanup_exc:
                         logger.debug("Auxiliary container %s cleanup failed: %s", aux_name, cleanup_exc)
                 raise
 
-            return str(app_container.id), str(tap_container.id), backing_notes
+            return str(app_container.id), str(tap_container.id), backing_notes, backing_statuses
 
-        container_id, tap_container_id, backing_notes = await asyncio.to_thread(_run)
+        container_id, tap_container_id, backing_notes, backing_statuses = await asyncio.to_thread(_run)
         if backing_notes_out is not None:
             backing_notes_out.extend(backing_notes)
+        if backing_statuses_out is not None:
+            backing_statuses_out.extend(backing_statuses)
+        if stack.mode == "native_dockerfile" and migration_plan.has_commands:
+            native_container = await asyncio.to_thread(self.docker.containers.get, container_id)
+            migrated = await asyncio.to_thread(
+                run_migration_commands,
+                native_container,
+                migration_plan,
+                log=logger.info,
+            )
+            if not migrated:
+                raise SandboxStartupError(
+                    "Migration command failed for native Dockerfile branch. "
+                    "Check the branch logs and the configured migrate_cmd."
+                )
         return container_id, net_name, tap_container_id, tap_port_map, posture
 
     async def wait_until_ready(
@@ -552,14 +587,17 @@ class SandboxManager:
                 traefik_api_url=self.settings.traefik_api_url,
                 traefik_proxy_url=self.settings.traefik_proxy_url,
                 stack=stack,
-                timeout_seconds=self.settings.sandbox_polyglot_readiness_timeout_seconds,
+                timeout_seconds=(
+                    stack.startup_timeout_seconds
+                    or self.settings.sandbox_polyglot_readiness_timeout_seconds
+                ),
                 on_services_update=on_services_update,
                 log_cb=log_cb,
                 redis_client=redis_client,
                 instance_id=instance_id,
             )
 
-        timeout_s = (
+        timeout_s = stack.startup_timeout_seconds or (
             self.settings.sandbox_polyglot_readiness_timeout_seconds
             if stack.mode in {"native_dockerfile", "recipe"}
             else self.settings.sandbox_readiness_timeout_seconds
@@ -644,6 +682,13 @@ class SandboxManager:
                             self.settings.traefik_proxy_url,
                             cname,
                             host_header,
+                            path=stack.healthcheck.path if stack.healthcheck else "/",
+                            expected_status=(
+                                set(stack.healthcheck.expected_status)
+                                if stack.healthcheck
+                                else None
+                            ),
+                            tcp_only=stack.healthcheck.tcp_only if stack.healthcheck else False,
                         )
                         if router_ok and http_ok:
                             resolved_port = cand_port
@@ -744,8 +789,8 @@ class SandboxManager:
     async def cleanup_instance_resources(self, instance_id: str) -> None:
         await self.remove_container_if_exists(self.tap_container_name(instance_id))
         await self.remove_container_if_exists(self.container_name(instance_id))
-        await self.remove_container_if_exists(pg_container_name(instance_id))
-        await self.remove_container_if_exists(redis_container_name(instance_id))
+        for name in backing_container_names(instance_id):
+            await self.remove_container_if_exists(name)
 
         def _remove_labeled() -> None:
             try:

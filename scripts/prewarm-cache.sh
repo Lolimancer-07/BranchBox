@@ -64,8 +64,27 @@ do
   log "  [OK] ${img} (branchbox.prewarmed=true)"
 done
 
-log "Ensuring backing sidecar images (postgres:16-alpine, redis:7-alpine) are cached..."
+log "Ensuring backing sidecar images (postgres:16-alpine, redis:7-alpine, mysql:8-alpine, mongo:7) are cached..."
 docker pull postgres:16-alpine >/dev/null 2>&1 || log "  [WARN] Could not pull postgres:16-alpine (continuing)"
 docker pull redis:7-alpine >/dev/null 2>&1 || log "  [WARN] Could not pull redis:7-alpine (continuing)"
+docker pull mysql:8-alpine >/dev/null 2>&1 || log "  [WARN] Could not pull mysql:8-alpine (continuing)"
+docker pull mongo:7 >/dev/null 2>&1 || log "  [WARN] Could not pull mongo:7 (continuing)"
+
+# Optional registry push if local registry container or PUSH_REGISTRY is active
+if [[ "${PUSH_REGISTRY:-1}" == "1" ]] && docker inspect -f '{{.State.Running}}' branchbox-registry 2>/dev/null | grep -q true; then
+  REG_NET="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' branchbox-registry 2>/dev/null | awk '{print $1}')"
+  if [[ -n "${REG_NET}" ]]; then
+    log "Syncing pre-warmed base images into internal registry (${REG_NET} -> registry:5000)..."
+    for base in branchbox-base-node20 branchbox-base-python-ml branchbox-base-polyglot; do
+      src="${base}:latest"
+      dst="registry:5000/branchbox/${base}:latest"
+      docker tag "${src}" "${dst}" 2>/dev/null || true
+      docker run --rm --network "${REG_NET}" -v /var/run/docker.sock:/var/run/docker.sock docker:27-cli push "${dst}" >/dev/null 2>&1 \
+        && log "  [OK] Pushed ${dst}" \
+        || log "  [WARN] Registry push skipped for ${dst}"
+      docker rmi "${dst}" >/dev/null 2>&1 || true
+    done
+  fi
+fi
 
 log "All pre-warmed base images built and cached cleanly."

@@ -12,6 +12,7 @@ from app.services.backing_services import (
 )
 from app.services.detector import detect_stack
 from app.services.detectors.capabilities import _detect_python_version_hint
+from app.services.health_prober import probe_http_via_traefik
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -200,3 +201,128 @@ def test_start_backing_services_skips_cleanly_when_images_not_cached() -> None:
     assert started.postgres_running is False
     assert started.redis_running is False
     assert any("not cached locally" in note for note in started.notes)
+
+
+async def test_probe_http_via_traefik_rejects_websocket_426_as_primary_http() -> None:
+    import httpx
+
+    def _make_handler(status_code: int) -> httpx.MockTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "/api/http/routers/" in request.url.path:
+                return httpx.Response(200, json={"status": "enabled"})
+            return httpx.Response(status_code, text="resp")
+
+        return httpx.MockTransport(handler)
+
+    async with httpx.AsyncClient(transport=_make_handler(426)) as client_426:
+        router_ok, http_ok, code, _err = await probe_http_via_traefik(
+            client_426,
+            "http://traefik:8080",
+            "http://traefik:80",
+            "branchbox-x",
+            "example.localtest.me",
+        )
+        assert router_ok is True
+        assert http_ok is False
+        assert code == 426
+
+    async with httpx.AsyncClient(transport=_make_handler(200)) as client_200:
+        router_ok, http_ok, code, _err = await probe_http_via_traefik(
+            client_200,
+            "http://traefik:8080",
+            "http://traefik:80",
+            "branchbox-x",
+            "example.localtest.me",
+        )
+        assert router_ok is True
+        assert http_ok is True
+        assert code == 200
+
+
+async def test_docker_proxy_unix_json_get_reassembles_chunked_stream() -> None:
+    import asyncio
+    import json
+
+    dp = _load_module("docker_proxy_test", "apps/docker-proxy/proxy.py")
+    payload = json.dumps({"Config": {"Labels": {"branchbox.managed": "true"}}, "Pad": "x" * 70000}).encode("utf-8")
+    raw_resp = (
+        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+    ).encode("ascii") + payload
+
+    class _SplitReader:
+        def __init__(self, data: bytes, chunk_size: int = 8192) -> None:
+            self._data = data
+            self._pos = 0
+            self._chunk_size = chunk_size
+
+        async def read(self, n: int = 65536) -> bytes:
+            if self._pos >= len(self._data):
+                return b""
+            end = min(self._pos + min(n, self._chunk_size), len(self._data))
+            out = self._data[self._pos : end]
+            self._pos = end
+            await asyncio.sleep(0)
+            return out
+
+    class _DummyWriter:
+        def write(self, _d: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_conn(_sock: str):
+        return _SplitReader(raw_resp), _DummyWriter()
+
+    orig_open = dp.asyncio.open_unix_connection
+    dp.asyncio.open_unix_connection = fake_conn
+    try:
+        code, info = await dp._unix_json_get("/containers/abc/json")
+    finally:
+        dp.asyncio.open_unix_connection = orig_open
+
+    assert code == 200
+    assert isinstance(info, dict)
+    assert info["Config"]["Labels"]["branchbox.managed"] == "true"
+
+
+def test_all_jinja_templates_compile_and_render_cleanly(tmp_path: Path) -> None:
+    from app.services.builder import _JINJA_ENV
+
+    templates_dir = REPO_ROOT / "apps" / "orchestrator" / "app" / "templates"
+    for tmpl_path in templates_dir.glob("*.j2"):
+        _JINJA_ENV.get_template(tmpl_path.name)
+
+    (tmp_path / "package.json").write_text(
+        '{"name": "app", "packageManager": "pnpm@10.33.0", "dependencies": {"next": "15.0.0"}, "scripts": {"dev": "next dev", "build": "next build", "start": "next start"}}',
+        encoding="utf-8",
+    )
+    stack = detect_stack(tmp_path)
+    rendered_std = _JINJA_ENV.get_template("Dockerfile.standard.j2").render(
+        stack=stack,
+        prewarmed_base="",
+        prewarmed_has_node=False,
+        python_base_image="python:3.12-slim",
+        primary_port=3000,
+        start_cmd_json='"npm start"',
+    )
+    rendered_poly = _JINJA_ENV.get_template("Dockerfile.polyglot.j2").render(
+        stack=stack,
+        prewarmed_base="",
+        prewarmed_has_supervisor=False,
+        prewarmed_has_c_mosquitto=False,
+        prewarmed_has_node=False,
+        python_base_image="python:3.12-slim",
+        polyglot_pyproject_dirs=[],
+        exposed_ports=[3000],
+    )
+    assert "npm install -g --force" in rendered_std
+    assert "pnpm_config_manage_package_manager_versions=false" in rendered_poly
+    web_svc = next(s for s in stack.services if s.is_primary_web)
+    assert "--webpack" in web_svc.cmd

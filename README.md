@@ -79,13 +79,17 @@ flowchart TB
 | Node.js / Next.js / Vite / Go / Rust | Supported | Native recipes + Nixpacks detection. |
 | Polyglot `supervisord` Stacks | Supported | Multi-process orchestration via `.branchbox.yml` or heuristic directory detection. |
 | Local SQLite State | Supported | Bound `tmpfs` mounts (`/app/data`, `/app/instance`, configurable `writable_paths`). |
-| External Managed Postgres / Redis / Mongo Sidecars & Schema Migrations | **Not Implemented (Non-Goal)** | BranchBox does not provision per-branch Postgres/Redis/Mongo containers or execute Prisma/Alembic/Django DB migrations automatically. Apps must either use embedded SQLite / in-memory stores or bundle local services explicitly. |
+| External Managed Postgres / Redis / Mongo / MySQL Sidecars | Supported (ephemeral) | Per-branch isolated sidecars on the branch network (Postgres, Redis, MongoDB, MySQL) with per-branch and host-wide capacity limits, container-name isolation, and status reporting. Apps may also declare backing services via `.branchbox.yml`. |
+| Schema Migrations (`migrate_cmd` / `seed_cmd`) | Supported | Bounded `migrate`/`seed` command execution from validated `.branchbox.yml`/overrides or native Dockerfiles via `branchbox-entry.sh` / `docker exec`. |
+| Safe-Subset Compose Translation | Supported | Security-safe Compose subset (build context, command, env, ports, working_dir) translated to supervisor services; host binds, privileged mode, `network_mode: host`, and app-to-app `depends_on` mark services unsupported. |
+| Build Timing Metrics & Diagnostics | Supported | Stage timings (`clone`, `detect`, `queue`, `build`, `start`, `health_probe`, `running`) with JSON stage logging, error taxonomy, secret scrubbing, and `/api/system/metrics`. |
 
 ### `.branchbox.yml` Configuration Schema
 
 `.branchbox.yml` is strictly validated (`extra="forbid"` — unsupported keys fail provisioning immediately with `invalid_config`):
 
 ```yaml
+version: 2
 resource_profile: polyglot_ml # standard | polyglot_ml
 services:
   - name: api
@@ -99,7 +103,18 @@ services:
     port: 3000
     priority: 40
     is_primary_web: true
+backing_services:
+  - kind: postgres
+    version: "16"
+    database: branchbox
+build:
+  dockerfile: Dockerfile
+  start_cmd: "sh -c 'sleep infinity'"
+migrate_cmd: "python manage.py migrate"
+seed_cmd: "python manage.py loaddata seed.json"
 ```
+
+Migration commands are bounded (default 120s timeout, 2 retries, 5 attempts max) and run before the app process starts.
 
 ---
 

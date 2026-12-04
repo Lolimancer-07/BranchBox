@@ -116,6 +116,9 @@ BRANCH_SLUG = os.environ.get("BRANCH_SLUG", "unknown").strip()
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0").strip()
 MAX_CAPTURE_BYTES = _env_int("MAX_CAPTURE_BYTES", 65536)
 STREAM_MAXLEN = _env_int("STREAM_MAXLEN", 500)
+EVENT_QUEUE_MAX = _env_int("EVENT_QUEUE_MAX", 1024)
+EVENT_BATCH_MAX = _env_int("EVENT_BATCH_MAX", 64)
+EVENT_BATCH_WINDOW_SECONDS = float(os.environ.get("EVENT_BATCH_WINDOW_SECONDS", "0.05"))
 WS_THROTTLE_SECONDS = float(os.environ.get("WS_THROTTLE_SECONDS", "0.1"))
 ACTIVITY_HEARTBEAT_SECONDS = float(os.environ.get("ACTIVITY_HEARTBEAT_SECONDS", "30"))
 AUTO_PROBE_PORTS = (3000, 8000, 5000, 5173, 8080, 4173, 8501, 7860, 80)
@@ -290,6 +293,10 @@ class TapState:
         self.primary_upstream_port: int = UPSTREAM_PORT
         self._last_upstream_sync: float = 0.0
         self._port_watch_task: asyncio.Task[None] | None = None
+        self._batch_task: asyncio.Task[None] | None = None
+        self.event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=EVENT_QUEUE_MAX)
+        self.events_emitted = 0
+        self.events_dropped = 0
         self.pending_tasks: set[asyncio.Task[None]] = set()
         self.ws_last_emit: dict[str, float] = {}
         self.last_activity_report: float = 0.0
@@ -297,6 +304,10 @@ class TapState:
     def start_port_watcher(self) -> None:
         if self._port_watch_task is None or self._port_watch_task.done():
             self._port_watch_task = asyncio.create_task(self._watch_upstream_port())
+
+    def start_event_batcher(self) -> None:
+        if self._batch_task is None or self._batch_task.done():
+            self._batch_task = asyncio.create_task(self._event_batcher())
 
     async def _watch_upstream_port(self) -> None:
         deadline = time.monotonic() + 180.0
@@ -361,6 +372,14 @@ class TapState:
         if self._port_watch_task and not self._port_watch_task.done():
             self._port_watch_task.cancel()
             await asyncio.gather(self._port_watch_task, return_exceptions=True)
+        if self._batch_task and not self._batch_task.done():
+            self._batch_task.cancel()
+            await asyncio.gather(self._batch_task, return_exceptions=True)
+        remaining: list[dict[str, Any]] = []
+        while not self.event_queue.empty():
+            remaining.append(self.event_queue.get_nowait())
+        if remaining:
+            await self._flush_batch(remaining)
         if self.pending_tasks:
             await asyncio.gather(*list(self.pending_tasks), return_exceptions=True)
         await self.http_client.close()
@@ -390,23 +409,58 @@ class TapState:
             logger.debug("Could not push activity heartbeat to Redis: %s", exc)
 
     def emit_event_async(self, event: dict[str, Any]) -> None:
-        if len(self.pending_tasks) >= 256:
+        try:
+            self.event_queue.put_nowait(event)
+            self.events_emitted += 1
+        except asyncio.QueueFull:
+            self.events_dropped += 1
+            if self.events_dropped == 1 or self.events_dropped % 100 == 0:
+                logger.warning(
+                    "Tap event queue full; dropped=%d emitted=%d",
+                    self.events_dropped,
+                    self.events_emitted,
+                )
+
+    async def _event_batcher(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                first = await self.event_queue.get()
+                batch = [first]
+                deadline = loop.time() + EVENT_BATCH_WINDOW_SECONDS
+                while len(batch) < EVENT_BATCH_MAX:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        batch.append(await asyncio.wait_for(self.event_queue.get(), timeout=remaining))
+                    except TimeoutError:
+                        break
+                await self._flush_batch(batch)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Tap event batch failed: %s", exc)
+
+    async def _flush_batch(self, batch: list[dict[str, Any]]) -> None:
+        if not batch:
             return
-        task = asyncio.create_task(self._push_to_redis(event))
-        self.pending_tasks.add(task)
-        task.add_done_callback(self.pending_tasks.discard)
+        try:
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for event in batch:
+                    raw = json.dumps(event, separators=(",", ":"), default=str)
+                    pipe.xadd(
+                        self.stream_key,
+                        {"event": raw},
+                        maxlen=STREAM_MAXLEN,
+                        approximate=True,
+                    )
+                await pipe.execute()
+        except Exception as exc:
+            logger.debug("Could not append tap event batch to Redis stream: %s", exc)
 
     async def _push_to_redis(self, event: dict[str, Any]) -> None:
-        try:
-            raw = json.dumps(event, separators=(",", ":"), default=str)
-            await self.redis.xadd(
-                self.stream_key,
-                {"event": raw},
-                maxlen=STREAM_MAXLEN,
-                approximate=True,
-            )
-        except Exception as exc:
-            logger.debug("Could not append tap event to Redis stream: %s", exc)
+        await self._flush_batch([event])
 
     def allow_ws_tap(self, topic: str) -> bool:
         now = time.monotonic()
@@ -591,6 +645,22 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
                 continue
             fwd_headers[k] = v
 
+        # Preserve edge-provided forwarding metadata and fill in missing values so
+        # apps behind the tap see the public scheme/host and client address.
+        public_scheme = os.environ.get("PUBLIC_SCHEME", "http")
+        fwd_headers["X-Forwarded-Proto"] = (
+            request.headers.get("X-Forwarded-Proto") or public_scheme
+        )
+        fwd_headers["X-Forwarded-Host"] = (
+            request.headers.get("X-Forwarded-Host") or request.headers.get("Host", "")
+        )
+        peer_ip = request.remote or ""
+        prior_forwarded = request.headers.get("X-Forwarded-For", "")
+        if peer_ip:
+            fwd_headers["X-Forwarded-For"] = (
+                f"{prior_forwarded}, {peer_ip}" if prior_forwarded else peer_ip
+            )
+
         req_body = await request.read()
 
         t0 = time.perf_counter()
@@ -606,7 +676,7 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
                     data=req_body if req_body else None,
                     allow_redirects=False,
                 ) as upstream_resp:
-                    out_headers = CIMultiDict()
+                    out_headers: CIMultiDict[str] = CIMultiDict()
                     for k, v in upstream_resp.headers.items():
                         kl = k.lower()
                         if kl in HOP_BY_HOP_RESPONSE_HEADERS:
@@ -714,6 +784,7 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
 async def main() -> None:
     state = TapState()
     state.start_port_watcher()
+    state.start_event_batcher()
     mappings = parse_port_mappings()
     runners: list[web.AppRunner] = []
 

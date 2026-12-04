@@ -28,8 +28,8 @@ COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/nod
 COPY --from=node:22-bookworm-slim /usr/local/include/node /usr/local/include/node
 RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    {% if stack.node_package_manager == "pnpm" %}&& npm install -g pnpm --no-audit --no-fund \
-    {% elif stack.node_package_manager == "yarn" %}&& npm install -g yarn --no-audit --no-fund \
+    {% if stack.node_package_manager == "pnpm" %}&& npm install -g --force pnpm --no-audit --no-fund \
+    {% elif stack.node_package_manager == "yarn" %}&& npm install -g --force yarn --no-audit --no-fund \
     {% endif %}&& node --version && npm --version
 {% endif %}
 
@@ -84,6 +84,16 @@ RUN --mount=type=cache,target=/root/.npm \
 {% if not (stack.has_node and stack.node_is_monorepo) %}
 COPY . /app
 {% endif %}
+{% if stack.apt_pkgs %}
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends {{ stack.apt_pkgs | join(" ") }} \
+    && rm -rf /var/lib/apt/lists/*
+{% endif %}
+{% if stack.setup_cmd %}
+RUN cd {{ "/app" if stack.root_subdir == "." else "/app/" + stack.root_subdir }} && ({{ stack.setup_cmd }})
+{% endif %}
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
 RUN chmod +x /usr/local/bin/branchbox-entry.sh \
     && mkdir -p /app/data /opt/branchbox-seed \
@@ -127,7 +137,7 @@ ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
     NEXT_PUBLIC_TELEMETRY_WS_URL=${NEXT_PUBLIC_TELEMETRY_WS_URL} \
     NEXT_PUBLIC_MQTT_WS_URL=${NEXT_PUBLIC_MQTT_WS_URL}
 RUN --mount=type=cache,target={{ node_dir }}/.next/cache \
-    {% if stack.node_is_monorepo and stack.node_root_has_build_script %}(cd {{ install_dir }} && {{ node_build_cmd }}){% if stack.node_has_build_script and node_dir != install_dir %} || (cd {{ node_dir }} && {{ node_build_cmd }}){% endif %}{% else %}(cd {{ node_dir }} && {{ node_build_cmd }}){% endif %} || (echo "[branchbox] WARN: frontend build failed; falling back to dev/runtime server" && rm -rf {{ node_dir }}/.next/BUILD_ID {{ node_dir }}/.next/server {{ node_dir }}/.next/static {{ node_dir }}/dist || true)
+    {% if stack.node_is_monorepo and stack.node_root_has_build_script %}(cd {{ install_dir }} && {{ node_build_cmd }}){% if stack.node_has_build_script and node_dir != install_dir %} || (cd {{ node_dir }} && {{ node_build_cmd }}){% endif %}{% else %}(cd {{ node_dir }} && {{ node_build_cmd }}){% endif %} || (echo "[branchbox] WARN: frontend build failed; falling back to dev/runtime server" && find {{ node_dir }}/.next -mindepth 1 -maxdepth 1 ! -name cache -exec rm -rf {} + 2>/dev/null || true && rm -rf {{ node_dir }}/dist || true)
 {% endif %}
 
 {% if not prewarmed_has_supervisor %}
@@ -148,5 +158,11 @@ COPY .branchbox/branchbox.conf /etc/supervisor/conf.d/branchbox.conf
 {% if exposed_ports %}
 EXPOSE {{ exposed_ports | join(" ") }}
 {% endif %}
+
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+    COREPACK_ENABLE_NETWORK=0 \
+    COREPACK_ENABLE_STRICT=0 \
+    pnpm_config_manage_package_manager_versions=false \
+    npm_config_manage_package_manager_versions=false
 
 CMD ["/usr/local/bin/branchbox-entry.sh", "/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/branchbox.conf"]

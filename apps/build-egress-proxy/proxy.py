@@ -63,11 +63,31 @@ DEFAULT_ALLOWLIST = ",".join(
         "index.rubygems.org",
         "repo1.maven.org",
         "repo.maven.apache.org",
+        "maven-central.storage-download.googleapis.com",
         "services.gradle.org",
         "plugins.gradle.org",
         "repo.packagist.org",
+        "packagist.org",
         "getcomposer.org",
-        # GitHub & Container Registries / CDNs
+        # .NET / NuGet
+        "nuget.org",
+        "api.nuget.org",
+        "globalcdn.nuget.org",
+        "dotnetcli.azureedge.net",
+        "dotnetbuilds.azureedge.net",
+        "packages.microsoft.com",
+        # Elixir / Hex
+        "hex.pm",
+        "repo.hex.pm",
+        "builds.hex.pm",
+        # Dart / pub.dev
+        "pub.dev",
+        "pub.dartlang.org",
+        # Deno / Bun / Scala
+        "deno.land",
+        "jsr.io",
+        "bun.sh",
+        "scala-lang.org",
         "github.com",
         "objects.githubusercontent.com",
         "codeload.github.com",

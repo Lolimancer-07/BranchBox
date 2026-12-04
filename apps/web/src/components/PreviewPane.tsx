@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { SessionData, SessionStatus, statusBadgeStyle } from "./types";
+import { mark, measure } from "../lib/perf";
 
 interface PreviewPaneProps {
   session: SessionData | null;
@@ -151,6 +152,10 @@ export function PreviewPane({ session, isDestroying, onDestroy }: PreviewPanePro
               title={`BranchBox Preview ${session.slug}`}
               sandbox="allow-scripts allow-same-origin allow-forms"
               referrerPolicy="no-referrer"
+              onLoad={() => {
+                mark("preview-iframe-load");
+                measure("preview-iframe-load", "workspace-mount");
+              }}
               className="h-full w-full flex-1 border-0 bg-[#FFFFFF]"
             />
             <div className="flex items-center justify-between border-t border-[#E4E4E7] bg-[#FFFFFF] px-4 py-1 text-[11px] text-[#52525B]">

@@ -57,6 +57,12 @@ jobs:
         run: npm test
       - name: Next.js production build
         run: npm run build
+      - name: Initial workspace JS budget
+        working-directory: .
+        env:
+          BENCH_ENFORCE_BUDGET: "1"
+          BENCH_INITIAL_JS_BUDGET_KB: "300"
+        run: ./scripts/bench-frontend.sh
 
   compose-and-containers:
     name: Validate Compose Stacks & Container Builds
@@ -71,3 +77,34 @@ jobs:
         run: |
           docker compose -f docker-compose.yml --env-file .env.example build \
             docker-proxy build-egress-proxy build-worker orchestrator tap-sidecar
+
+  compatibility:
+    name: Compatibility Corpus Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install --upgrade pip && python -m pip install pyyaml
+      - name: Validate corpus manifest shape
+        run: |
+          python - <<'PY'
+          import yaml
+
+          with open("compat/corpus.yml", "r", encoding="utf-8") as fh:
+              data = yaml.safe_load(fh) or {}
+          assert data.get("version") == 1, data.get("version")
+          entries = data.get("entries") or []
+          assert entries, "compat/corpus.yml must declare at least one entry"
+          tiers = {e.get("tier") for e in entries}
+          assert tiers <= {"A", "B", "C"}, tiers
+          for e in entries:
+              assert e.get("repo"), e
+              assert e.get("branch"), e
+              assert isinstance(e.get("timeout_seconds"), int) and e["timeout_seconds"] > 0, e
+          print(f"compat/corpus.yml OK ({len(entries)} entries, tiers={sorted(tiers)})")
+          PY
+      - name: Validate corpus runner syntax
+        run: bash -n scripts/run-compat-corpus.sh

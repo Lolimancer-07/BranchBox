@@ -90,6 +90,18 @@ class FakePipeline:
         self.ops.append(("publish", (channel, message), {}))
         return self
 
+    def zadd(self, key: str, mapping: dict[str, float]) -> FakePipeline:
+        self.ops.append(("zadd", (key, mapping), {}))
+        return self
+
+    def sadd(self, key: str, *members: str) -> FakePipeline:
+        self.ops.append(("sadd", (key, *members), {}))
+        return self
+
+    def srem(self, key: str, *members: str) -> FakePipeline:
+        self.ops.append(("srem", (key, *members), {}))
+        return self
+
     async def execute(self) -> list[Any]:
         results = []
         for method_name, args, kwargs in self.ops:
@@ -147,13 +159,19 @@ class FakeRedis:
         val = self._kv.get(key)
         return None if val is None else str(val)
 
-    async def set(self, key: str, value: Any, ex: int | None = None) -> bool:
+    async def set(self, key: str, value: Any, ex: int | None = None, nx: bool = False) -> bool:
+        self._evict_if_expired(key)
+        if nx and key in self._kv:
+            return False
         self._kv[key] = str(value)
         if ex is not None:
             self._expires[key] = time.time() + ex
         else:
             self._expires.pop(key, None)
         return True
+
+    async def mget(self, keys: list[str]) -> list[str | None]:
+        return [await self.get(key) for key in keys]
 
     async def delete(self, *keys: str) -> int:
         removed = 0
@@ -226,6 +244,29 @@ class FakeRedis:
             del z[m]
         return len(to_del)
 
+    async def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        z = self._zsets.setdefault(key, {})
+        added = 0
+        for member, score in mapping.items():
+            if member not in z:
+                added += 1
+            z[str(member)] = float(score)
+        return added
+
+    async def zrem(self, key: str, *members: str) -> int:
+        z = self._zsets.get(key, {})
+        removed = 0
+        for member in members:
+            if member in z:
+                del z[member]
+                removed += 1
+        return removed
+
+    async def zrevrange(self, key: str, start: int, end: int, withscores: bool = False) -> list[Any]:
+        z = sorted(self._zsets.get(key, {}).items(), key=lambda item: item[1], reverse=True)
+        sl = z[start:] if end == -1 else z[start : end + 1]
+        return sl if withscores else [m for m, _ in sl]
+
     async def zcard(self, key: str) -> int:
         return len(self._zsets.get(key, {}))
 
@@ -234,8 +275,15 @@ class FakeRedis:
         sl = z[start:] if end == -1 else z[start : end + 1]
         return sl if withscores else [m for m, _ in sl]
 
-    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> list[Any]:
-        del script, numkeys
+    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> list[Any] | int:
+        del script
+        if numkeys == 1 and len(keys_and_args) == 2:
+            key = str(keys_and_args[0])
+            token = str(keys_and_args[1])
+            if self._kv.get(key) == token:
+                del self._kv[key]
+                return 1
+            return 0
         key = str(keys_and_args[0])
         window_start = float(keys_and_args[1])
         now_ts = float(keys_and_args[2])

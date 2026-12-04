@@ -58,6 +58,37 @@ elif [ -n "${BRANCHBOX_SUBDIR:-}" ] && [ -d "/app/${BRANCHBOX_SUBDIR}" ]; then
     cd "/app/${BRANCHBOX_SUBDIR}"
 fi
 
+run_branchbox_command() {
+    label="$1"
+    command="$2"
+    timeout_s="${3:-120}"
+    retries="${4:-2}"
+    attempt=1
+    while [ "$attempt" -le "$retries" ]; do
+        echo "[branchbox] Running ${label} command (attempt ${attempt}/${retries})"
+        if timeout "$timeout_s" sh -c "$command"; then
+            echo "[branchbox] ${label} command completed"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        if [ "$attempt" -le "$retries" ]; then
+            sleep 2
+        fi
+    done
+    echo "[branchbox] ${label} command failed after ${retries} attempt(s)"
+    return 1
+}
+
+if [ -n "${BRANCHBOX_MIGRATE_CMD:-}" ]; then
+    run_branchbox_command "migrate" "$BRANCHBOX_MIGRATE_CMD" \
+        "${BRANCHBOX_MIGRATE_TIMEOUT:-120}" "${BRANCHBOX_MIGRATE_RETRIES:-2}" || exit 1
+fi
+
+if [ -n "${BRANCHBOX_SEED_CMD:-}" ]; then
+    run_branchbox_command "seed" "$BRANCHBOX_SEED_CMD" \
+        "${BRANCHBOX_MIGRATE_TIMEOUT:-120}" "${BRANCHBOX_MIGRATE_RETRIES:-2}" || exit 1
+fi
+
 if [ "$#" -gt 0 ]; then
     exec "$@"
 fi

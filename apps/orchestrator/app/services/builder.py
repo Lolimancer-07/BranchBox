@@ -178,6 +178,8 @@ async def shallow_clone_repo(
     log_cb: Callable[[str], Awaitable[None]],
     *,
     timeout_seconds: int = 60,
+    token: str = "",
+    allow_submodules: bool = False,
 ) -> str:
     if dest_dir.exists():
         await asyncio.to_thread(shutil.rmtree, dest_dir, True)
@@ -187,21 +189,31 @@ async def shallow_clone_repo(
     env["GIT_TERMINAL_PROMPT"] = "0"
 
     await log_cb(f"[git] Cloning {clone_url} (branch: {branch}) into {dest_dir}")
-    rc = await _run_streaming_command(
+    cmd = ["git"]
+    clean_tok = token.strip()
+    if clean_tok and clone_url.startswith("https://"):
+        import base64
+
+        basic = base64.b64encode(f"x-access-token:{clean_tok}".encode()).decode("ascii")
+        cmd.extend(["-c", f"http.extraHeader=Authorization: Basic {basic}"])
+    cmd.extend(
         [
-            "git",
             "clone",
             "--progress",
             "--depth",
             "1",
             "--single-branch",
             "--no-tags",
+            *(["--recurse-submodules", "--shallow-submodules"] if allow_submodules else []),
             "--branch",
             branch,
             "--",
             clone_url,
             str(dest_dir),
-        ],
+        ]
+    )
+    rc = await _run_streaming_command(
+        cmd,
         env=env,
         log_cb=log_cb,
         timeout_seconds=timeout_seconds,
@@ -263,6 +275,9 @@ async def build_with_nixpacks(
     build_worker_token: str = "",
     require_build_worker: bool = False,
     build_secrets: dict[str, str] | None = None,
+    cache_registry: str = "",
+    cache_key: str = "",
+    telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     await asyncio.to_thread(_ensure_fast_dockerignore, clone_dir, exclude_vcs=True)
     await asyncio.to_thread(_scrub_env_files, clone_dir)
@@ -282,6 +297,9 @@ async def build_with_nixpacks(
             nix_build_cmd=build_cmd,
             nix_pkgs=pkgs,
             build_secrets=build_secrets,
+            cache_registry=cache_registry,
+            cache_key=cache_key,
+            telemetry_out=telemetry_out,
         )
         await log_cb(f"[nixpacks] Image '{image_name}' built successfully")
         return
@@ -574,6 +592,9 @@ async def _build_via_worker(
     nix_start_cmd: str | None = None,
     nix_build_cmd: str | None = None,
     nix_pkgs: list[str] | None = None,
+    cache_registry: str = "",
+    cache_key: str = "",
+    telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     tmp_tar = Path(tempfile.mkstemp(prefix="bb-ctx-", suffix=".tar.gz")[1])
     try:
@@ -592,6 +613,8 @@ async def _build_via_worker(
             "nix_start_cmd": nix_start_cmd,
             "nix_build_cmd": nix_build_cmd,
             "nix_pkgs": nix_pkgs or [],
+            "cache_registry": cache_registry,
+            "cache_key": cache_key,
         }
         headers: dict[str, str] = {}
         if build_worker_token.strip():
@@ -628,6 +651,10 @@ async def _build_via_worker(
                         elif ev.get("type") == "done":
                             done_ok = bool(ev.get("ok"))
                             done_err = str(ev.get("error") or "")
+                            if telemetry_out is not None:
+                                for tk in ("image_load_ms", "image_bytes", "registry_cache_used", "registry_fail_open"):
+                                    if tk in ev:
+                                        telemetry_out[tk] = ev[tk]
                     if not done_ok:
                         raise BuildError(done_err or f"Isolated build failed for '{image_name}'.")
     finally:
@@ -649,6 +676,9 @@ async def _build_with_buildx(
     build_worker_url: str = "",
     build_worker_token: str = "",
     require_build_worker: bool = False,
+    cache_registry: str = "",
+    cache_key: str = "",
+    telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     await asyncio.to_thread(_ensure_fast_dockerignore, clone_dir, exclude_vcs=exclude_vcs_context)
     await asyncio.to_thread(_scrub_env_files, clone_dir)
@@ -665,6 +695,9 @@ async def _build_with_buildx(
             timeout_seconds=timeout_seconds,
             build_args=build_args,
             build_secrets=build_secrets,
+            cache_registry=cache_registry,
+            cache_key=cache_key,
+            telemetry_out=telemetry_out,
         )
         return
 
@@ -758,6 +791,9 @@ async def build_fast_standard_image(
     build_worker_url: str = "",
     build_worker_token: str = "",
     require_build_worker: bool = False,
+    cache_registry: str = "",
+    cache_key: str = "",
+    telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     use_cold = force_cold or bool(build_worker_url.strip())
     prewarmed_base = await asyncio.to_thread(
@@ -781,6 +817,9 @@ async def build_fast_standard_image(
         build_worker_url=build_worker_url,
         build_worker_token=build_worker_token,
         require_build_worker=require_build_worker,
+        cache_registry=cache_registry,
+        cache_key=cache_key,
+        telemetry_out=telemetry_out,
     )
     await log_cb(f"[fast-build] Image '{image_name}' built successfully")
 
@@ -895,6 +934,9 @@ async def build_polyglot_image(
     build_worker_url: str = "",
     build_worker_token: str = "",
     require_build_worker: bool = False,
+    cache_registry: str = "",
+    cache_key: str = "",
+    telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     use_cold = force_cold or bool(build_worker_url.strip())
     prewarmed_base = await asyncio.to_thread(
@@ -920,6 +962,9 @@ async def build_polyglot_image(
         build_worker_url=build_worker_url,
         build_worker_token=build_worker_token,
         require_build_worker=require_build_worker,
+        cache_registry=cache_registry,
+        cache_key=cache_key,
+        telemetry_out=telemetry_out,
     )
     await log_cb(f"[polyglot] Image '{image_name}' built successfully")
 
@@ -935,6 +980,9 @@ async def build_static_html_image(
     build_worker_url: str = "",
     build_worker_token: str = "",
     require_build_worker: bool = False,
+    cache_registry: str = "",
+    cache_key: str = "",
+    telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     def _prep() -> Path:
         meta_dir = clone_dir / ".branchbox"
@@ -961,6 +1009,9 @@ async def build_static_html_image(
         build_worker_url=build_worker_url,
         build_worker_token=build_worker_token,
         require_build_worker=require_build_worker,
+        cache_registry=cache_registry,
+        cache_key=cache_key,
+        telemetry_out=telemetry_out,
     )
     await log_cb(f"[static-html] Image '{image_name}' built successfully")
 
@@ -978,6 +1029,9 @@ async def build_native_dockerfile_image(
     build_worker_token: str = "",
     require_build_worker: bool = False,
     build_secrets: dict[str, str] | None = None,
+    cache_registry: str = "",
+    cache_key: str = "",
+    telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     df_name = stack.dockerfile_path or "Dockerfile"
     df_path = clone_dir / df_name
@@ -1006,6 +1060,9 @@ async def build_native_dockerfile_image(
         build_worker_url=build_worker_url,
         build_worker_token=build_worker_token,
         require_build_worker=require_build_worker,
+        cache_registry=cache_registry,
+        cache_key=cache_key,
+        telemetry_out=telemetry_out,
     )
     await log_cb(f"[dockerfile] Native image '{image_name}' built successfully")
 
@@ -1023,6 +1080,9 @@ async def build_recipe_image(
     build_worker_url: str = "",
     build_worker_token: str = "",
     require_build_worker: bool = False,
+    cache_registry: str = "",
+    cache_key: str = "",
+    telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     use_cold = force_cold or bool(build_worker_url.strip())
     prewarmed_base: str | None = None
@@ -1092,5 +1152,8 @@ async def build_recipe_image(
         build_worker_url=build_worker_url,
         build_worker_token=build_worker_token,
         require_build_worker=require_build_worker,
+        cache_registry=cache_registry,
+        cache_key=cache_key,
+        telemetry_out=telemetry_out,
     )
     await log_cb(f"[recipe] Image '{image_name}' built successfully")
