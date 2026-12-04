@@ -1,19 +1,30 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from app.schemas import BackingServiceConfig
+from app.config import Settings
+from app.schemas import BackingServiceConfig, DetectedStack
 from app.services import compose_translate, detector, git_provider, health_prober
 from app.services.backing_services import BackingRequirements, resolve_backing_image
 from app.services.builder import _JINJA_ENV
 from app.services.diagnostics import classify_failure, scrub_diagnostic_text
-from app.services.sandbox_manager import SandboxStartupError
+from app.services.sandbox_manager import (
+    SandboxManager,
+    SandboxStartupError,
+    apply_runtime_resource_env,
+)
 from app.services.security_policy import SecurityPolicyError
+from docker.errors import NotFound
 from fastapi.testclient import TestClient
 
 
@@ -201,3 +212,226 @@ def test_private_token_endpoints_respect_private_repos_flag(isolated_app: Any) -
         resp = tc.post(path, headers=auth_headers, json=payload)
         assert resp.status_code == 422
         assert "PRIVATE_REPOS_ENABLED=false" in resp.json()["detail"]
+
+
+def test_bb_node_build_helper_retries_next_without_typecheck_and_restores_config(tmp_path: Path) -> None:
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node binary not available on test runner")
+
+    helper_path = (
+        Path(__file__).resolve().parents[1]
+        / "apps"
+        / "orchestrator"
+        / "app"
+        / "templates"
+        / "bb_node_build.mjs"
+    )
+
+    ts_app = tmp_path / "next-ts-app"
+    (ts_app / "node_modules" / "next").mkdir(parents=True)
+    (ts_app / "package.json").write_text(
+        json.dumps({"name": "next-ts-app", "dependencies": {"next": "16.3.4"}}),
+        encoding="utf-8",
+    )
+    (ts_app / "node_modules" / "next" / "package.json").write_text(
+        json.dumps({"name": "next", "version": "16.3.4"}),
+        encoding="utf-8",
+    )
+    orig_ts = 'const nextConfig = { images: { unoptimized: true } };\nexport default nextConfig;\n'
+    (ts_app / "next.config.ts").write_text(orig_ts, encoding="utf-8")
+    (ts_app / "build.mjs").write_text(
+        """
+import fs from "node:fs";
+import path from "node:path";
+
+const cfg = fs.readFileSync(path.join(process.cwd(), "next.config.ts"), "utf8");
+if (!cfg.includes("ignoreBuildErrors: true")) {
+  console.error("TypeScript error simulated on strict pass");
+  process.exit(1);
+}
+if (!String(process.env.NODE_OPTIONS || "").includes("--max-old-space-size=1536")) {
+  console.error("Expected --max-old-space-size=1536 in NODE_OPTIONS");
+  process.exit(2);
+}
+fs.mkdirSync(path.join(process.cwd(), ".next"), { recursive: true });
+fs.writeFileSync(path.join(process.cwd(), ".next", "BUILD_ID"), "fake-build-id\\n", "utf8");
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "NODE_OPTIONS"}
+    res = subprocess.run(
+        [node_bin, str(helper_path), "--dir", str(ts_app), "--cmd", "node build.mjs"],
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+    assert (ts_app / ".next" / "BUILD_ID").read_text(encoding="utf-8").strip() == "fake-build-id"
+    assert (ts_app / "next.config.ts").read_text(encoding="utf-8") == orig_ts
+    assert not (ts_app / "next.config.branchbox_orig.ts").exists()
+    assert "Next.js production fallback build succeeded" in res.stdout
+
+    mjs_app = tmp_path / "next-mjs-app"
+    (mjs_app / "node_modules" / "next").mkdir(parents=True)
+    (mjs_app / "package.json").write_text(
+        json.dumps({"name": "next-mjs-app", "dependencies": {"next": "16.3.4"}}),
+        encoding="utf-8",
+    )
+    (mjs_app / "node_modules" / "next" / "package.json").write_text(
+        json.dumps({"name": "next", "version": "16.3.4"}),
+        encoding="utf-8",
+    )
+    orig_mjs = 'export default { images: { unoptimized: true } };\n'
+    (mjs_app / "next.config.mjs").write_text(orig_mjs, encoding="utf-8")
+    (mjs_app / "build.mjs").write_text(
+        """
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const mod = await import(pathToFileURL(path.join(process.cwd(), "next.config.mjs")).href + `?t=${Date.now()}`);
+const resolved = mod.default;
+if (!resolved?.typescript?.ignoreBuildErrors) {
+  process.exit(1);
+}
+if (!resolved?.images?.unoptimized || "eslint" in resolved) {
+  process.exit(3);
+}
+fs.mkdirSync(path.join(process.cwd(), ".next"), { recursive: true });
+fs.writeFileSync(path.join(process.cwd(), ".next", "BUILD_ID"), "mjs-build-id\\n", "utf8");
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    res_mjs = subprocess.run(
+        [node_bin, str(helper_path), "--dir", str(mjs_app), "--cmd", "node build.mjs"],
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        timeout=20,
+        check=False,
+    )
+    assert res_mjs.returncode == 0, res_mjs.stderr or res_mjs.stdout
+    assert (mjs_app / ".next" / "BUILD_ID").read_text(encoding="utf-8").strip() == "mjs-build-id"
+    assert (mjs_app / "next.config.mjs").read_text(encoding="utf-8") == orig_mjs
+    assert not (mjs_app / "next.config.branchbox_orig.mjs").exists()
+
+
+def test_polyglot_ml_mem_limit_defaults_to_3g() -> None:
+    settings = Settings()
+    assert settings.polyglot_ml_mem_limit == "3g"
+    assert settings.get_resource_limits("polyglot_ml").mem_limit == "3g"
+
+
+def test_apply_runtime_resource_env_and_sandbox_manager_injection(tmp_path: Path) -> None:
+    polyglot_stack = DetectedStack(
+        mode="polyglot_supervisor",
+        resource_profile="polyglot_ml",
+        has_node=True,
+        has_python=True,
+        has_ml=True,
+    )
+    env_poly: dict[str, str] = {}
+    apply_runtime_resource_env(env_poly, polyglot_stack, 3 * 1024 * 1024 * 1024)
+    assert env_poly["NODE_OPTIONS"] == "--max-old-space-size=1536"
+    assert env_poly["OMP_NUM_THREADS"] == "2"
+    assert env_poly["OPENBLAS_NUM_THREADS"] == "2"
+    assert env_poly["MKL_NUM_THREADS"] == "2"
+    assert env_poly["NUMEXPR_NUM_THREADS"] == "2"
+    assert env_poly["TORCH_NUM_THREADS"] == "2"
+
+    std_stack = DetectedStack(mode="nixpacks", resource_profile="standard", has_node=True)
+    env_std: dict[str, str] = {"NODE_OPTIONS": "--inspect"}
+    apply_runtime_resource_env(env_std, std_stack, 512 * 1024 * 1024)
+    assert env_std["NODE_OPTIONS"] == "--inspect --max-old-space-size=281"
+    assert "OMP_NUM_THREADS" not in env_std
+
+    custom_env = {"NODE_OPTIONS": "--max-old-space-size=768", "OMP_NUM_THREADS": "4"}
+    apply_runtime_resource_env(custom_env, polyglot_stack, 3 * 1024 * 1024 * 1024)
+    assert custom_env["NODE_OPTIONS"] == "--max-old-space-size=768"
+    assert custom_env["OMP_NUM_THREADS"] == "4"
+    assert custom_env["OPENBLAS_NUM_THREADS"] == "2"
+
+    captured_runs: list[dict[str, Any]] = []
+
+    class _StubNet:
+        def __init__(self) -> None:
+            self.attrs: dict[str, Any] = {"Containers": {}}
+
+        def reload(self) -> None:
+            return None
+
+        def connect(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _StubNetworks:
+        def __init__(self) -> None:
+            self._nets: dict[str, _StubNet] = {}
+
+        def get(self, name: str) -> _StubNet:
+            if name in self._nets:
+                return self._nets[name]
+            if name.startswith("branchbox-iso-"):
+                raise NotFound(name)
+            return _StubNet()
+
+        def create(self, name: str, *_a: Any, **_kw: Any) -> _StubNet:
+            net = _StubNet()
+            self._nets[name] = net
+            return net
+
+    class _StubContainers:
+        def get(self, name: str) -> Any:
+            raise NotFound(name)
+
+        def list(self, **_kw: Any) -> list[Any]:
+            return []
+
+        def run(self, **kwargs: Any) -> Any:
+            captured_runs.append(kwargs)
+            return SimpleNamespace(id="app-container-1")
+
+        def create(self, **_kw: Any) -> Any:
+            return SimpleNamespace(id="tap-container-1", start=lambda: None)
+
+    stub_docker = SimpleNamespace(
+        info=lambda: {"Runtimes": {"runc": {}}},
+        networks=_StubNetworks(),
+        images=SimpleNamespace(get=lambda ref: SimpleNamespace(id=ref)),
+        containers=_StubContainers(),
+        api=SimpleNamespace(create_endpoint_config=lambda **kw: kw),
+    )
+
+    settings = Settings(
+        SANDBOX_BASE_DIR=tmp_path / "sb",
+        SANDBOX_RUNTIME="runc",
+        REQUIRE_GVISOR=False,
+        PREVIEW_DOMAIN="localtest.me",
+    )
+    mgr = SandboxManager(settings=settings, docker_client=stub_docker)  # type: ignore[arg-type]
+
+    asyncio.run(
+        mgr.start_branch_container(
+            session_id="sess1",
+            instance_id="sess1-0",
+            owner="acme",
+            repo="uav",
+            branch_name="main",
+            branch_slug="main-uav-sess1",
+            stack=polyglot_stack,
+            secondary_urls={},
+            public_env={},
+            hydrated_env={"OPENBLAS_NUM_THREADS": "3"},
+        )
+    )
+
+    assert len(captured_runs) == 1
+    run_call = captured_runs[0]
+    assert run_call["mem_limit"] == "3g"
+    assert run_call["environment"]["NODE_OPTIONS"] == "--max-old-space-size=1536"
+    assert run_call["environment"]["OMP_NUM_THREADS"] == "2"
+    assert run_call["environment"]["OPENBLAS_NUM_THREADS"] == "3"

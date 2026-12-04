@@ -491,6 +491,11 @@ def _write_entrypoint_script(meta_dir: Path) -> Path:
         pip_dst = meta_dir / "bb_pip_install.py"
         pip_dst.write_text(pip_src.read_text(encoding="utf-8"), encoding="utf-8")
         os.chmod(pip_dst, 0o644)
+    node_build_src = TEMPLATES_DIR / "bb_node_build.mjs"
+    if node_build_src.is_file():
+        node_build_dst = meta_dir / "bb_node_build.mjs"
+        node_build_dst.write_text(node_build_src.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(node_build_dst, 0o644)
     return entry_path
 
 

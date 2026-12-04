@@ -275,12 +275,16 @@ def _has_snapshot_access(
 
 
 @app.get("/api/auth/config", response_model=AuthConfigResponse)
-async def get_auth_config() -> AuthConfigResponse:
+async def get_auth_config(
+    auth_service: AuthService = Depends(get_auth_service),
+) -> AuthConfigResponse:
+    cfg = auth_service.settings
     return AuthConfigResponse(
         auth_required=True,
-        allow_insecure_local=(settings.allow_insecure_local and settings.public_scheme == "http"),
-        passcode_enabled=bool(settings.auth_access_token.strip() or settings.admin_bypass_token.strip()),
-        preview_domain=settings.preview_domain,
+        public_access_enabled=cfg.allow_public_access,
+        allow_insecure_local=(cfg.allow_insecure_local and cfg.public_scheme == "http"),
+        passcode_enabled=bool(cfg.auth_access_token.strip() or cfg.admin_bypass_token.strip()),
+        preview_domain=cfg.preview_domain,
     )
 
 

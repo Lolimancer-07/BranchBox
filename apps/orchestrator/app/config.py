@@ -178,7 +178,7 @@ class Settings(BaseSettings):
     sandbox_pids_limit: int = Field(default=256, ge=32, alias="SANDBOX_PIDS_LIMIT")
 
     # Polyglot / ML profile (TensorFlow, PyTorch, or 3+ concurrent services)
-    polyglot_ml_mem_limit: str = Field(default="2g", alias="POLYGLOT_ML_MEM_LIMIT")
+    polyglot_ml_mem_limit: str = Field(default="3g", alias="POLYGLOT_ML_MEM_LIMIT")
     polyglot_ml_nano_cpus: int = Field(default=2_000_000_000, ge=500_000_000, alias="POLYGLOT_ML_NANO_CPUS")
     polyglot_ml_pids_limit: int = Field(default=512, ge=64, alias="POLYGLOT_ML_PIDS_LIMIT")
 
@@ -215,6 +215,7 @@ class Settings(BaseSettings):
     # Access control, host/origin allowlists & trust boundaries
     auth_secret: str = Field(default="", alias="AUTH_SECRET")
     auth_access_token: str = Field(default="", alias="AUTH_ACCESS_TOKEN")
+    allow_public_access: bool = Field(default=True, alias="ALLOW_PUBLIC_ACCESS")
     allow_insecure_local: bool = Field(default=False, alias="ALLOW_INSECURE_LOCAL")
     auth_cookie_ttl_seconds: int = Field(default=86400, ge=300, alias="AUTH_COOKIE_TTL_SECONDS")
     ws_token_ttl_seconds: int = Field(default=300, ge=30, alias="WS_TOKEN_TTL_SECONDS")

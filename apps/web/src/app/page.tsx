@@ -14,7 +14,6 @@ import {
   Terminal,
 } from "lucide-react";
 import { AuthGate } from "../components/AuthGate";
-import { DemoShowcaseCards } from "../components/DemoShowcaseCards";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { RepoForm } from "../components/RepoForm";
 import {
@@ -180,6 +179,9 @@ function HomeDashboard({
             <circle cx="14" cy="6.5" r="2.4" fill="#0891B2" />
           </svg>
           <span className="text-sm font-semibold tracking-tight text-[#18181B]">branchbox</span>
+          <span className="hidden rounded border border-[#E4E4E7] bg-[#F4F4F5] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#52525B] sm:inline">
+            ephemeral runner
+          </span>
         </div>
 
         <div className="flex items-center gap-2.5">
@@ -191,7 +193,7 @@ function HomeDashboard({
           )}
           {health && !healthOffline && (
             <span className="hidden font-mono text-[11px] text-[#52525B] md:inline">
-              build slots: {health.max_concurrent_builds} · ttl: {health.sandbox_ttl_minutes}m
+              {health.max_concurrent_builds} build slot{health.max_concurrent_builds === 1 ? "" : "s"} · {health.sandbox_ttl_minutes}m TTL
             </span>
           )}
           <button
@@ -214,9 +216,9 @@ function HomeDashboard({
             />
             <span>
               {healthOffline
-                ? "Orchestrator Offline"
+                ? "System Offline"
                 : systemHealthy
-                ? "Control Plane Online"
+                ? "System Online"
                 : health
                 ? "System Degraded"
                 : "Connecting..."}
@@ -226,23 +228,27 @@ function HomeDashboard({
             )}
           </button>
 
-          <span className="hidden rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-0.5 font-mono text-[10.5px] text-[#52525B] sm:inline">
-            {userId}
-          </span>
-          <button
-            type="button"
-            onClick={() => void onLogout()}
-            title="Sign out"
-            className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#52525B] hover:border-[#DC2626]/40 hover:text-[#B91C1C]"
-          >
-            <LogOut className="h-3 w-3" />
-            <span className="hidden sm:inline">Sign out</span>
-          </button>
+          {!userId.startsWith("guest:") && !userId.startsWith("local:") && (
+            <>
+              <span className="hidden rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-0.5 font-mono text-[10.5px] text-[#52525B] sm:inline">
+                {userId}
+              </span>
+              <button
+                type="button"
+                onClick={() => void onLogout()}
+                title="Sign out"
+                className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#52525B] hover:border-[#DC2626]/40 hover:text-[#B91C1C]"
+              >
+                <LogOut className="h-3 w-3" />
+                <span className="hidden sm:inline">Sign out</span>
+              </button>
+            </>
+          )}
         </div>
       </header>
 
-      <main className="flex flex-1 flex-col items-center justify-center gap-5 bg-[#F4F4F5] p-6">
-        <div className="w-full max-w-3xl rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-6 sm:p-8">
+      <main className="flex flex-1 flex-col items-center justify-center gap-5 bg-[#F4F4F5] px-4 py-8 sm:p-6">
+        <div className="w-full max-w-3xl rounded-xl border border-[#E4E4E7] bg-[#FFFFFF] p-6 shadow-sm sm:p-8">
           {healthOffline && (
             <div
               role="status"
@@ -263,48 +269,46 @@ function HomeDashboard({
             </div>
           )}
 
-          <div className="mb-5">
-            <div className="inline-flex items-center gap-1.5 rounded border border-[#0891B2]/30 bg-[#0891B2]/10 px-2 py-0.5 font-mono text-[10.5px] font-medium text-[#0891B2]">
-              Ephemeral Branch Sandbox &amp; Live Runner
+          <div className="mb-6">
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#0891B2]/30 bg-[#0891B2]/10 px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[#0891B2]">
+              Ephemeral Branch Sandboxes
             </div>
-            <h1 className="mt-2.5 text-lg font-semibold tracking-tight text-[#18181B]">
-              Run any GitHub branch live in an isolated sandbox
+            <h1 className="mt-3 text-xl font-semibold tracking-tight text-[#18181B]">
+              Launch any Git branch in an isolated live environment
             </h1>
-            <p className="mt-1 text-xs leading-relaxed text-[#52525B]">
-              Paste any public GitHub repository URL, pick a branch, and launch an isolated Docker
-              sandbox routed over{" "}
-              <code className="rounded bg-[#F4F4F5] px-1 py-0.5 font-mono text-[11px] text-[#18181B]">
+            <p className="mt-1.5 text-xs leading-relaxed text-[#52525B]">
+              Paste any repository URL from GitHub, GitLab, Bitbucket, or Codeberg, choose a branch,
+              and spin up an isolated sandbox on{" "}
+              <code className="rounded bg-[#F4F4F5] px-1.5 py-0.5 font-mono text-[11px] text-[#18181B]">
                 *.{health?.base_domain || "localtest.me"}
               </code>
-              . Optionally compare another branch side-by-side or inspect Monaco Git diffs anytime.
+              . Compare branches side-by-side, replay API calls, and inspect code diffs live.
             </p>
           </div>
 
           <RepoForm onSessionCreated={handleSessionCreated} />
 
           <div className="mt-6 grid grid-cols-1 gap-3 border-t border-[#E4E4E7] pt-5 text-[11px] text-[#52525B] sm:grid-cols-3">
-            <div className="rounded border border-[#E4E4E7] bg-[#F4F4F5] p-3">
-              <div className="font-mono font-medium text-[#18181B]">1. Isolated Sandboxes</div>
-              <div className="mt-1">
-                Every branch runs in an ephemeral gVisor container with internal networking and resource caps.
+            <div className="rounded-md border border-[#E4E4E7] bg-[#F4F4F5]/70 p-3.5">
+              <div className="font-mono font-medium text-[#18181B]">1. Isolated Containers</div>
+              <div className="mt-1 leading-relaxed">
+                Each branch runs in an internal-network sandbox with read-only rootfs, dropped capabilities, and automatic TTL cleanup.
               </div>
             </div>
-            <div className="rounded border border-[#E4E4E7] bg-[#F4F4F5] p-3">
-              <div className="font-mono font-medium text-[#18181B]">2. Polyglot Supervisor</div>
-              <div className="mt-1">
-                Auto-compiles C sims, Mosquitto MQTT, Python ML workers, and Node.js apps in one sandbox.
+            <div className="rounded-md border border-[#E4E4E7] bg-[#F4F4F5]/70 p-3.5">
+              <div className="font-mono font-medium text-[#18181B]">2. Full-Stack &amp; Polyglot</div>
+              <div className="mt-1 leading-relaxed">
+                Supports Dockerfiles, Compose stacks, Next.js, Python, Go, and Rust with automatic runtime detection and env hydration.
               </div>
             </div>
-            <div className="rounded border border-[#E4E4E7] bg-[#F4F4F5] p-3">
-              <div className="font-mono font-medium text-[#18181B]">3. Browser Linux Shell</div>
-              <div className="mt-1">
-                Compare branches side-by-side, inspect Git diffs, or open an interactive Linux PTY terminal.
+            <div className="rounded-md border border-[#E4E4E7] bg-[#F4F4F5]/70 p-3.5">
+              <div className="font-mono font-medium text-[#18181B]">3. Compare &amp; Debug Live</div>
+              <div className="mt-1 leading-relaxed">
+                Preview branches side-by-side, diff HTTP responses in real time, inspect Git diffs, and attach an interactive PTY shell.
               </div>
             </div>
           </div>
         </div>
-
-        <DemoShowcaseCards onSessionCreated={handleSessionCreated} />
 
         {sessions.length > 0 && (
           <div className="w-full max-w-3xl rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-5">

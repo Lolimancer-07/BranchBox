@@ -825,11 +825,12 @@ class PaginatedLogsResponse(BaseModel):
 class AuthLoginRequest(BaseModel):
     access_key: str = Field(default="", max_length=512)
     username: str = Field(default="", max_length=64)
-    mode: Literal["passcode", "local_dev"] = "passcode"
+    mode: Literal["passcode", "local_dev", "guest"] = "passcode"
 
 
 class AuthConfigResponse(BaseModel):
     auth_required: bool = True
+    public_access_enabled: bool = True
     allow_insecure_local: bool = False
     passcode_enabled: bool = True
     preview_domain: str = "localtest.me"

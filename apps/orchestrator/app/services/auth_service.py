@@ -232,6 +232,10 @@ class AuthService:
             uid = f"user:{safe_user}" if safe_user else f"user:{secrets.token_hex(8)}"
             return uid, "user", ("sessions", "terminal")
 
+        if mode == "guest" and self.settings.allow_public_access:
+            uid = f"guest:{safe_user}" if safe_user else f"guest:{secrets.token_hex(8)}"
+            return uid, "user", ("sessions", "terminal")
+
         if (
             mode == "local_dev"
             and self.settings.allow_insecure_local

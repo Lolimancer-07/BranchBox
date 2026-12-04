@@ -136,8 +136,9 @@ ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
     NEXT_PUBLIC_WS_URL=${NEXT_PUBLIC_WS_URL} \
     NEXT_PUBLIC_TELEMETRY_WS_URL=${NEXT_PUBLIC_TELEMETRY_WS_URL} \
     NEXT_PUBLIC_MQTT_WS_URL=${NEXT_PUBLIC_MQTT_WS_URL}
+COPY .branchbox/bb_node_build.mjs /tmp/bb_node_build.mjs
 RUN --mount=type=cache,target={{ node_dir }}/.next/cache \
-    {% if stack.node_is_monorepo and stack.node_root_has_build_script %}(cd {{ install_dir }} && {{ node_build_cmd }}){% if stack.node_has_build_script and node_dir != install_dir %} || (cd {{ node_dir }} && {{ node_build_cmd }}){% endif %}{% else %}(cd {{ node_dir }} && {{ node_build_cmd }}){% endif %} || (echo "[branchbox] WARN: frontend build failed; falling back to dev/runtime server" && find {{ node_dir }}/.next -mindepth 1 -maxdepth 1 ! -name cache -exec rm -rf {} + 2>/dev/null || true && rm -rf {{ node_dir }}/dist || true)
+    node /tmp/bb_node_build.mjs --dir "{{ node_dir }}" --cmd "{{ node_build_cmd }}"{% if stack.node_is_monorepo and stack.node_root_has_build_script %} --alt-dir "{{ install_dir }}" --alt-cmd "{{ node_build_cmd }}"{% endif %}
 {% endif %}
 
 {% if not prewarmed_has_supervisor %}

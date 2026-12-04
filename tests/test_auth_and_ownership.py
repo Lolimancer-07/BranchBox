@@ -234,3 +234,31 @@ def test_ws_capability_token_scopes_and_terminal_guard(isolated_app) -> None:
     with pytest.raises(WebSocketDisconnect):
         with tc.websocket_connect(f"/ws/sessions/{sess.session_id}/terminal?token={stream_only_token}"):
             pass
+
+
+def test_guest_public_access_mode_and_isolation(isolated_app, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    app, settings, orchestrator, *_ = isolated_app
+    tc1 = TestClient(app)
+    tc2 = TestClient(app)
+
+    # Default allow_public_access=True issues unique isolated guest sessions
+    assert tc1.get("/api/auth/config").json()["public_access_enabled"] is True
+    g1 = tc1.post("/api/auth/login", json={"mode": "guest"})
+    g2 = tc2.post("/api/auth/login", json={"mode": "guest"})
+    assert g1.status_code == 200
+    assert g2.status_code == 200
+    u1 = g1.json()["user_id"]
+    u2 = g2.json()["user_id"]
+    assert u1.startswith("guest:") and u2.startswith("guest:") and u1 != u2
+
+    sess = _make_session("sess-guest-1", u1)
+    asyncio.run(orchestrator._save_session(sess))
+    assert tc1.get(f"/api/sessions/{sess.session_id}").status_code == 200
+    assert tc2.get(f"/api/sessions/{sess.session_id}").status_code == 403
+
+    # Disabling ALLOW_PUBLIC_ACCESS rejects guest mode cleanly
+    monkeypatch.setattr(settings, "allow_public_access", False)
+    assert tc1.get("/api/auth/config").json()["public_access_enabled"] is False
+    assert tc1.post("/api/auth/login", json={"mode": "guest"}).status_code == 401

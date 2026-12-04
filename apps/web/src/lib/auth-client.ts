@@ -95,6 +95,24 @@ export async function loginWithPasscode(accessKey: string, username = ""): Promi
   return user;
 }
 
+export async function loginGuest(): Promise<AuthUserResponse> {
+  const res = await fetch(`${getApiHttpBase()}/api/auth/login`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      access_key: "",
+      username: "",
+      mode: "guest",
+    }),
+  });
+  const user = await readApiJson<AuthUserResponse>(res, "Could not initialize workspace session.");
+  if (user.csrf_token) {
+    setCsrfToken(user.csrf_token);
+  }
+  return user;
+}
+
 export async function loginLocalDev(username = "local-dev"): Promise<AuthUserResponse> {
   const res = await fetch(`${getApiHttpBase()}/api/auth/login`, {
     method: "POST",

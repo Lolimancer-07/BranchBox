@@ -526,6 +526,7 @@ export interface CreateSnapshotResponse {
 
 export interface AuthConfigResponse {
   auth_required: boolean;
+  public_access_enabled?: boolean;
   allow_insecure_local: boolean;
   passcode_enabled: boolean;
   preview_domain: string;

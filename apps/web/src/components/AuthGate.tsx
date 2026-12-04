@@ -5,6 +5,7 @@ import { KeyRound, Lock, ShieldCheck } from "lucide-react";
 import {
   fetchAuthConfig,
   fetchCurrentUser,
+  loginGuest,
   loginLocalDev,
   loginWithPasscode,
   logoutSession,
@@ -24,27 +25,44 @@ export function AuthGate({ children }: AuthGateProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const initializeAuth = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [me, cfg] = await Promise.all([
+        fetchCurrentUser(),
+        fetchAuthConfig().catch(() => null),
+      ]);
+      setConfig(cfg);
+      if (me) {
+        setUser(me);
+        return;
+      }
+      if (cfg?.public_access_enabled) {
+        const guest = await loginGuest();
+        setUser(guest);
+        return;
+      }
+      setUser(null);
+    } catch (err) {
+      setUser(null);
+      setError(err instanceof Error ? err.message : "Could not initialize session.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     void (async () => {
-      try {
-        const [me, cfg] = await Promise.all([
-          fetchCurrentUser(),
-          fetchAuthConfig().catch(() => null),
-        ]);
-        if (!active) return;
-        setUser(me);
-        setConfig(cfg);
-      } catch {
-        if (active) setUser(null);
-      } finally {
-        if (active) setLoading(false);
+      if (active) {
+        await initializeAuth();
       }
     })();
     return () => {
       active = false;
     };
-  }, []);
+  }, [initializeAuth]);
 
   const handlePasscodeSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -92,6 +110,26 @@ export function AuthGate({ children }: AuthGateProps) {
   }
 
   if (!user) {
+    if (config?.public_access_enabled) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-[#F4F4F5] p-6">
+          <div className="w-full max-w-sm rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-6 text-center shadow-sm">
+            <h1 className="text-sm font-semibold text-[#18181B]">Starting BranchBox Workspace</h1>
+            <p className="mt-1.5 text-xs text-[#52525B]">
+              {error ?? "Control plane is warming up. Please retry in a moment."}
+            </p>
+            <button
+              type="button"
+              onClick={() => void initializeAuth()}
+              className="mt-4 inline-flex items-center justify-center rounded bg-[#0891B2] px-4 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#0E7490]"
+            >
+              Retry Connection
+            </button>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F4F4F5] p-6">
         <div className="w-full max-w-md rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-6 shadow-sm">
@@ -123,14 +161,14 @@ export function AuthGate({ children }: AuthGateProps) {
 
             <div>
               <label className="mb-1 block text-[11px] font-medium text-[#18181B]">
-                Access Key / Admin Key
+                Access Key
               </label>
               <div className="relative">
                 <input
                   type="password"
                   value={accessKey}
                   onChange={(e) => setAccessKey(e.target.value)}
-                  placeholder="Enter AUTH_ACCESS_TOKEN or ADMIN_BYPASS_TOKEN"
+                  placeholder="Enter access key"
                   className="w-full rounded border border-[#E4E4E7] bg-[#FFFFFF] px-3 py-2 pr-9 font-mono text-xs text-[#18181B] focus:border-[#0891B2] focus:outline-none"
                 />
                 <KeyRound className="pointer-events-none absolute right-2.5 top-2.5 h-4 w-4 text-[#71717A]" />

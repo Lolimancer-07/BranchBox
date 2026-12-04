@@ -35,6 +35,33 @@ from app.services.security_policy import parse_mem_limit_bytes, validate_writabl
 
 logger = logging.getLogger(__name__)
 
+_BLAS_THREAD_CAP_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "TORCH_NUM_THREADS",
+)
+
+
+def apply_runtime_resource_env(
+    container_env: dict[str, str],
+    stack: DetectedStack,
+    mem_limit_bytes: int,
+) -> None:
+    """Apply conservative default V8 heap and BLAS/Torch thread caps within container RAM limits."""
+    if stack.has_node:
+        mem_limit_mb = mem_limit_bytes // (1024 * 1024)
+        max_old_space_mb = max(256, min(1536, int(mem_limit_mb * 0.55)))
+        existing_node_opts = container_env.get("NODE_OPTIONS", "").strip()
+        if not existing_node_opts:
+            container_env["NODE_OPTIONS"] = f"--max-old-space-size={max_old_space_mb}"
+        elif "--max-old-space-size" not in existing_node_opts:
+            container_env["NODE_OPTIONS"] = f"{existing_node_opts} --max-old-space-size={max_old_space_mb}"
+    if stack.has_python or stack.has_ml:
+        for var_name in _BLAS_THREAD_CAP_VARS:
+            container_env.setdefault(var_name, "2")
+
 
 class SandboxStartupError(RuntimeError):
     """Raised when a sandbox container or tap sidecar fails to start or become healthy."""
@@ -251,6 +278,7 @@ class SandboxManager:
             retries=self.settings.migration_retries,
         )
         container_env.update(migration_env(migration_plan))
+        apply_runtime_resource_env(container_env, stack, mem_limit_bytes)
 
         tmpfs_mounts: dict[str, str] = {
             "/tmp": "rw,nosuid,nodev,mode=1777,size=128m",

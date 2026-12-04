@@ -463,7 +463,7 @@ export function OverridesEditor({
           rows={2}
           value={draft.env_overrides_text}
           onChange={(e) => onChange({ ...draft, env_overrides_text: e.target.value })}
-          placeholder="NODE_ENV=development&#10;NEXT_PUBLIC_DEMO=true"
+          placeholder="NODE_ENV=development&#10;NEXT_PUBLIC_APP_ENV=preview"
           className="w-full rounded border border-[#E4E4E7] p-2 font-mono text-[11px] text-[#18181B]"
         />
       </div>

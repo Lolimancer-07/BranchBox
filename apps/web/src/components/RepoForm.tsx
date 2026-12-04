@@ -37,19 +37,6 @@ interface RepoFormProps {
   compact?: boolean;
 }
 
-const SAMPLE_REPOS = [
-  {
-    label: "express-hello-world",
-    url: "https://github.com/render-examples/express-hello-world",
-  },
-  {
-    label: "nodejs-getting-started",
-    url: "https://github.com/heroku/nodejs-getting-started",
-  },
-] as const;
-
-const SAMPLE_REPO = SAMPLE_REPOS[0].url;
-
 export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: RepoFormProps) {
   const [repoUrl, setRepoUrl] = useState("");
   const [loadedRepoUrl, setLoadedRepoUrl] = useState<string | null>(null);
@@ -267,11 +254,6 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
     }
   }
 
-  function handleSampleFill(url: string = SAMPLE_REPO) {
-    setRepoUrl(url);
-    void handleFetchBranches(url);
-  }
-
   function handleClearUrl() {
     setRepoUrl("");
     setBranches([]);
@@ -328,29 +310,19 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
             placeholder="https://github.com/owner/repo (or GitLab / Bitbucket / Codeberg)"
             aria-label="Git repository URL"
             className={`h-10 w-full rounded-md border border-[#E4E4E7] bg-[#FFFFFF] pl-9 font-mono text-xs text-[#18181B] placeholder:text-[#52525B]/60 focus:border-[#0891B2] focus:outline-none focus:ring-1 focus:ring-[#0891B2] ${
-              repoUrl ? "pr-28" : "pr-20"
+              repoUrl ? "pr-9" : "pr-3"
             }`}
           />
-          <div className="absolute right-2 flex items-center gap-1">
-            {repoUrl && !isLaunching && (
-              <button
-                type="button"
-                onClick={handleClearUrl}
-                title="Clear repository URL"
-                className="rounded p-1 text-[#52525B] transition-colors hover:bg-[#F4F4F5] hover:text-[#18181B]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
+          {repoUrl && !isLaunching && (
             <button
               type="button"
-              onClick={() => handleSampleFill(SAMPLE_REPO)}
-              disabled={isFetchingBranches || isLaunching}
-              className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-0.5 text-[11px] font-medium text-[#52525B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
+              onClick={handleClearUrl}
+              title="Clear repository URL"
+              className="absolute right-2 rounded p-1 text-[#52525B] transition-colors hover:bg-[#F4F4F5] hover:text-[#18181B]"
             >
-              Sample
+              <X className="h-3.5 w-3.5" />
             </button>
-          </div>
+          )}
         </div>
 
         <button
@@ -370,26 +342,7 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
         </button>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#52525B]">
-        {!compact && (!branchesMatchInput || branches.length === 0) ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span>Quick try:</span>
-            {SAMPLE_REPOS.map((preset) => (
-              <button
-                key={preset.url}
-                type="button"
-                onClick={() => handleSampleFill(preset.url)}
-                disabled={isFetchingBranches || isLaunching}
-                className="rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-0.5 font-mono text-[10.5px] text-[#18181B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <div />
-        )}
-
+      <div className="flex flex-wrap items-center justify-end gap-2 text-[11px] text-[#52525B]">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
