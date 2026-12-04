@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from app.schemas import BranchInstance, DiffResponse, RuntimeDeltaEvent, SandboxSession
 from app.services.snapshot_service import SnapshotService, redact_delta_event
@@ -173,3 +175,28 @@ def test_snapshot_http_privacy_token_and_diff_error_propagation(isolated_app) ->
         headers={"X-CSRF-Token": alice_csrf, "Origin": "http://localhost:3002"},
     )
     assert del_ok.status_code == 200
+
+
+def test_snapshot_init_db_falls_back_on_readonly_db_error(tmp_path: Path) -> None:
+    ro_dir = tmp_path / "readonly-data"
+    ro_dir.mkdir()
+    primary_db = ro_dir / "branchbox.db"
+    fallback_dir = tmp_path / "fallback"
+    svc = SnapshotService(db_path=primary_db, fallback_dir=fallback_dir)
+
+    orig_init_at = SnapshotService._init_db_at
+
+    async def _failing_primary_init(self: SnapshotService, path: Path) -> None:
+        if path == primary_db:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        await orig_init_at(self, path)
+
+    with patch.object(SnapshotService, "_init_db_at", _failing_primary_init):
+        asyncio.run(svc.init_db())
+
+    assert svc.db_path == fallback_dir / "branchbox.db"
+    assert svc.db_path.is_file()
+
+    sess = _make_sample_session("user:bob")
+    rec = asyncio.run(svc.create_snapshot(session=sess, diff_summary=None, deltas=[], owner_id="user:bob"))
+    assert rec.owner_id == "user:bob"

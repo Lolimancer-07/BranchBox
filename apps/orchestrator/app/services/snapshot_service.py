@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import secrets
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,8 @@ from app.schemas import (
     SnapshotRecord,
     SnapshotSummary,
 )
+
+logger = logging.getLogger(__name__)
 
 CREATE_SNAPSHOTS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -130,6 +134,27 @@ class SnapshotService:
         await db.execute("PRAGMA busy_timeout=5000;")
         return db
 
+    async def _init_db_at(self, db_path: Path) -> None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(db_path, timeout=10.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000;")
+            await db.execute("PRAGMA journal_mode=WAL;")
+            await db.execute(CREATE_SNAPSHOTS_TABLE_SQL)
+            # Migrate legacy snapshot tables seamlessly if new columns are absent
+            async with db.execute("PRAGMA table_info(snapshots)") as cur:
+                cols = {row[1] for row in await cur.fetchall()}
+            for col_def in (
+                ("owner_id", "TEXT NOT NULL DEFAULT 'system'"),
+                ("is_public", "INTEGER NOT NULL DEFAULT 0"),
+                ("share_token", "TEXT"),
+                ("expires_at", "TEXT"),
+            ):
+                if col_def[0] not in cols:
+                    await db.execute(f"ALTER TABLE snapshots ADD COLUMN {col_def[0]} {col_def[1]}")
+            await db.execute(CREATE_SNAPSHOTS_INDEX_SQL)
+            await db.execute(CREATE_SNAPSHOTS_OWNER_INDEX_SQL)
+            await db.commit()
+
     async def init_db(self) -> None:
         if self._initialized:
             return
@@ -137,31 +162,21 @@ class SnapshotService:
             if self._initialized:
                 return
             target = self._requested_db_path
+            fallback_target = self._fallback_dir / "branchbox.db"
             try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                target = self._fallback_dir / "branchbox.db"
-                target.parent.mkdir(parents=True, exist_ok=True)
-            self.db_path = target
-
-            async with aiosqlite.connect(self.db_path, timeout=10.0) as db:
-                await db.execute("PRAGMA busy_timeout=5000;")
-                await db.execute("PRAGMA journal_mode=WAL;")
-                await db.execute(CREATE_SNAPSHOTS_TABLE_SQL)
-                # Migrate legacy snapshot tables seamlessly if new columns are absent
-                async with db.execute("PRAGMA table_info(snapshots)") as cur:
-                    cols = {row[1] for row in await cur.fetchall()}
-                for col_def in (
-                    ("owner_id", "TEXT NOT NULL DEFAULT 'system'"),
-                    ("is_public", "INTEGER NOT NULL DEFAULT 0"),
-                    ("share_token", "TEXT"),
-                    ("expires_at", "TEXT"),
-                ):
-                    if col_def[0] not in cols:
-                        await db.execute(f"ALTER TABLE snapshots ADD COLUMN {col_def[0]} {col_def[1]}")
-                await db.execute(CREATE_SNAPSHOTS_INDEX_SQL)
-                await db.execute(CREATE_SNAPSHOTS_OWNER_INDEX_SQL)
-                await db.commit()
+                await self._init_db_at(target)
+                self.db_path = target
+            except (OSError, sqlite3.Error) as exc:
+                if target == fallback_target:
+                    raise
+                logger.warning(
+                    "Snapshot DB at %s is not writable (%s); falling back to %s",
+                    target,
+                    exc,
+                    fallback_target,
+                )
+                await self._init_db_at(fallback_target)
+                self.db_path = fallback_target
             self._initialized = True
 
     async def purge_expired(self) -> int:

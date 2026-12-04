@@ -292,6 +292,8 @@ services:
       INTERNAL_PROBE_USE_HTTP: "true"
       REDIS_URL: redis://orchestrator:${REDIS_ORCHESTRATOR_PASSWORD:?REDIS_ORCHESTRATOR_PASSWORD is required in .env.prod}@redis:6379/0
       TAP_REDIS_URL: redis://tap:${REDIS_TAP_PASSWORD:?REDIS_TAP_PASSWORD is required in .env.prod}@redis:6379/0
+      LARGE_MEM_LIMIT: ${LARGE_MEM_LIMIT:-2g}
+      POLYGLOT_ML_MEM_LIMIT: ${POLYGLOT_ML_MEM_LIMIT:-3g}
       SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runsc}
       REQUIRE_GVISOR: ${REQUIRE_GVISOR:-true}
       SANDBOX_READINESS_TIMEOUT_SECONDS: ${SANDBOX_READINESS_TIMEOUT_SECONDS:-45}
@@ -366,6 +368,7 @@ services:
       NODE_ENV: production
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
       ORCHESTRATOR_INTERNAL_URL: ${ORCHESTRATOR_INTERNAL_URL:-http://orchestrator:8000}
+      NODE_OPTIONS: ${WEB_NODE_OPTIONS:---max-old-space-size=512}
     networks:
       - branchbox-net
     labels:
