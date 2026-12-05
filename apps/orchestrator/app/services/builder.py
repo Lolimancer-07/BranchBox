@@ -582,7 +582,7 @@ async def _registry_has_prewarmed_base(cache_registry: str, base_tag: str) -> bo
     cache_k = (clean_reg, base_tag)
     now = time.monotonic()
     cached = _REGISTRY_BASE_CACHE.get(cache_k)
-    if cached is not None and (now - cached[0]) < 60.0:
+    if cached is not None and (now - cached[0]) < (60.0 if cached[1] else 15.0):
         return cached[1]
     scheme = "http"
     reg_host = clean_reg
@@ -643,7 +643,7 @@ async def _resolve_worker_prewarmed_base(
     if candidate is None:
         return None
     cached = _REGISTRY_BASE_CACHE.get((clean_reg, candidate))
-    if cached is not None and not cached[1] and (time.monotonic() - cached[0]) < 300.0:
+    if cached is not None and not cached[1] and (time.monotonic() - cached[0]) < 15.0:
         return None
     # Note: orchestrator sits on branchbox-build-ctrl (isolated from registry:5000 on branchbox-build-sandbox),
     # so only mark negative if local registry probe specifically succeeded/failed or worker build fails.

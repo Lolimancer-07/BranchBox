@@ -46,6 +46,8 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel uv \
         "uvicorn[standard]" \
         tensorflow)
 
+RUN pip install --no-cache-dir --upgrade "fastapi>=0.165.2" "opentelemetry-api>=1.46.1"
+
 RUN printf '%s\n' \
     '#!/bin/bash' \
     'set -o pipefail' \
