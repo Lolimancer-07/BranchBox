@@ -1196,3 +1196,41 @@ async def test_polyglot_does_not_retry_cold_on_user_build_command_error(tmp_path
             cache_registry="registry:5000",
         )
     assert calls == [False]
+
+
+def test_detector_streamlit_disables_cors_xsrf_and_skips_pages_and_nested_helpers(tmp_path: Any) -> None:
+    from app.services.detector import detect_stack
+
+    (tmp_path / "requirements.txt").write_text("streamlit\npandas\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("import streamlit as st\nst.title('Main')\n", encoding="utf-8")
+    (tmp_path / "pages").mkdir()
+    (tmp_path / "pages" / "1_Charts.py").write_text("import streamlit as st\nst.write('chart')\n", encoding="utf-8")
+    (tmp_path / "src" / "utils").mkdir(parents=True)
+    (tmp_path / "src" / "utils" / "theme.py").write_text(
+        "import streamlit as st\ndef apply():\n    st.markdown('<style></style>')\n",
+        encoding="utf-8",
+    )
+
+    stack = detect_stack(tmp_path)
+    assert [s.name for s in stack.services] == ["app"]
+    svc = stack.services[0]
+    assert svc.port == 3000
+    assert "--server.enableCORS false" in svc.cmd
+    assert "--server.enableXsrfProtection false" in svc.cmd
+    assert "--browser.gatherUsageStats false" in svc.cmd
+    assert svc.env.get("STREAMLIT_SERVER_ENABLE_CORS") == "false"
+    assert svc.env.get("STREAMLIT_SERVER_ENABLE_XSRF_PROTECTION") == "false"
+
+
+def test_detector_deduplicates_python_web_default_ports(tmp_path: Any) -> None:
+    from app.services.detector import detect_stack
+
+    (tmp_path / "requirements.txt").write_text("fastapi\nflask\nuvicorn\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n", encoding="utf-8")
+    (tmp_path / "admin.py").write_text("from flask import Flask\napp = Flask(__name__)\n", encoding="utf-8")
+
+    stack = detect_stack(tmp_path)
+    ports = [s.port for s in stack.services if s.kind == "python_web"]
+    assert len(ports) == 2
+    assert len(set(ports)) == 2
+    assert 3000 in ports

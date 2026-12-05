@@ -1236,7 +1236,10 @@ def _detect_heuristic(
             has_root_py_candidate
             and is_web_app
             and len(rel_parts) > 1
-            and rel_parts[0].lower() in {"utils", "helpers", "components", "lib"}
+            and any(
+                part.lower() in {"utils", "helpers", "components", "lib", "pages", "styles", "themes"}
+                for part in rel_parts[:-1]
+            )
         ):
             continue
         filtered_py.append((f, txt, is_web_app))
@@ -1250,6 +1253,20 @@ def _detect_heuristic(
         or (rust_svc is not None and rust_svc.is_primary_web)
     ) and not caps.has_mosquitto and not caps.has_c and not caps.has_ml:
         filtered_py = [item for item in filtered_py if not item[2]]
+
+    used_py_ports: set[int] = {s.port for s in services if s.port}
+
+    def _alloc_py_web_port(preferred: int | None) -> int:
+        if preferred is not None and preferred not in used_py_ports:
+            used_py_ports.add(preferred)
+            return preferred
+        for cand in (3000, 8000, 8001, 8080, 8501, 5000, 5001, 8081):
+            if cand not in used_py_ports:
+                used_py_ports.add(cand)
+                return cand
+        fallback = max(used_py_ports, default=8500) + 1
+        used_py_ports.add(fallback)
+        return fallback
 
     for f, txt, is_web_app in filtered_py:
         caps.has_python = True
@@ -1279,16 +1296,18 @@ def _detect_heuristic(
         is_django = f.name == "manage.py" and ("django" in txt.lower() or caps.has_django)
 
         if is_django:
-            port = port or 3000
+            port = _alloc_py_web_port(port)
             cmd = (
                 f"python3 -u {exec_target} migrate --noinput && "
                 f"python3 -u {exec_target} runserver 0.0.0.0:${{PORT:-{port}}}"
             )
         elif is_streamlit:
-            port = port or 3000
+            port = _alloc_py_web_port(port)
             cmd = (
                 f"streamlit run {exec_target} --server.address 0.0.0.0 "
-                f"--server.port ${{PORT:-{port}}} --server.headless true"
+                f"--server.port ${{PORT:-{port}}} --server.headless true "
+                f"--server.enableCORS false --server.enableXsrfProtection false "
+                f"--browser.gatherUsageStats false"
             )
         elif "__main__" in txt:
             cmd = f"python3 -u {exec_target}"
@@ -1300,13 +1319,13 @@ def _detect_heuristic(
                 re.M,
             )
             var_name = app_m.group(1) if app_m else "app"
-            port = port or 3000
+            port = _alloc_py_web_port(port)
             cmd = f"uvicorn {mod}:{var_name} --host 0.0.0.0 --port ${{PORT:-{port}}}"
         elif "Flask(" in txt or "Quart(" in txt:
             mod = exec_target[:-3].replace("/", ".")
             app_m = re.search(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:Flask|Quart)\(", txt, re.M)
             var_name = app_m.group(1) if app_m else "app"
-            port = port or 3000
+            port = _alloc_py_web_port(port)
             if "Quart(" in txt and "uvicorn" in caps.python_deps:
                 cmd = f"uvicorn {mod}:{var_name} --host 0.0.0.0 --port ${{PORT:-{port}}}"
             elif "gunicorn" in caps.python_deps:
@@ -1315,6 +1334,8 @@ def _detect_heuristic(
                 cmd = f"flask --app {mod}:{var_name} run --host 0.0.0.0 --port ${{PORT:-{port}}}"
         else:
             cmd = f"python3 -u {exec_target}"
+            if port is not None:
+                used_py_ports.add(port)
 
         priority = 35 if (is_web_app and "paho.mqtt" not in txt and "websockets.serve" not in txt) else 30
         kind: ServiceKind = "python_web" if priority == 35 else "python_worker"
@@ -1325,6 +1346,9 @@ def _detect_heuristic(
             "HOST": "0.0.0.0",
             "FLASK_RUN_HOST": "0.0.0.0",
             "STREAMLIT_SERVER_ADDRESS": "0.0.0.0",
+            "STREAMLIT_SERVER_ENABLE_CORS": "false",
+            "STREAMLIT_SERVER_ENABLE_XSRF_PROTECTION": "false",
+            "STREAMLIT_BROWSER_GATHER_USAGE_STATS": "false",
             "GRADIO_SERVER_NAME": "0.0.0.0",
             "GRADIO_SERVER_PORT": str(port or 3000),
             "UAV_TWIN_WS_HOST": "0.0.0.0",

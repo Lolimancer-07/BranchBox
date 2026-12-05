@@ -215,7 +215,11 @@ def _default_python_cmd(context_dir: Path, port: int = 8000) -> str:
             var_name = m.group(1) if m else "app"
             return f"flask --app {mod}:{var_name} run --host 0.0.0.0 --port ${{PORT:-{port}}}"
         if "streamlit" in txt:
-            return f"streamlit run {cand} --server.address 0.0.0.0 --server.port ${{PORT:-{port}}} --server.headless true"
+            return (
+                f"streamlit run {cand} --server.address 0.0.0.0 --server.port ${{PORT:-{port}}} "
+                f"--server.headless true --server.enableCORS false "
+                f"--server.enableXsrfProtection false --browser.gatherUsageStats false"
+            )
         return f"python3 -u {cand}"
     return f"uvicorn main:app --host 0.0.0.0 --port ${{PORT:-{port}}}"
 
