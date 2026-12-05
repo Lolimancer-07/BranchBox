@@ -11,13 +11,15 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 
 from aiohttp import ClientSession, ClientTimeout, web
 
 _SAFE_REGISTRY_RE = re.compile(r"^[a-zA-Z0-9._-]+(?::\d{1,5})?$")
 _SAFE_CACHE_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
 BUILD_CACHE_REGISTRY = os.environ.get("BUILD_CACHE_REGISTRY", "").strip()
+BUILDKIT_EXPORT_CACHE = os.environ.get("BUILDKIT_EXPORT_CACHE", "false").strip().lower() in {"1", "true", "yes"}
+DOCKER_PULL_REGISTRY = os.environ.get("DOCKER_PULL_REGISTRY", "").strip()
 
 BUILDKIT_ADDR = os.environ.get("BUILDKIT_ADDR", "tcp://buildkitd:1234")
 DOCKER_PROXY_URL = os.environ.get("DOCKER_PROXY_URL", "http://docker-proxy:2375")
@@ -110,8 +112,90 @@ async def _registry_has_manifest(registry_host: str, image_path: str, tag: str =
                 return resp.status == 200
     except Exception:
         return False
+
+
+async def _delete_ephemeral_registry_manifest(registry_host: str, image_path: str, tag: str) -> None:
+    try:
+        accept = (
+            "application/vnd.oci.image.index.v1+json, "
+            "application/vnd.oci.image.manifest.v1+json, "
+            "application/vnd.docker.distribution.manifest.v2+json, "
+            "application/vnd.docker.distribution.manifest.list.v2+json"
+        )
+        async with ClientSession(timeout=ClientTimeout(total=3.0)) as session:
+            async with session.head(
+                f"http://{registry_host}/v2/{image_path}/manifests/{tag}",
+                headers={"Accept": accept},
+            ) as head_resp:
+                digest = (head_resp.headers.get("Docker-Content-Digest") or "").strip()
+                if digest:
+                    async with session.delete(
+                        f"http://{registry_host}/v2/{image_path}/manifests/{digest}"
+                    ):
+                        pass
+    except Exception as exc:
+        import logging
+
+        logging.getLogger("branchbox.build_worker").debug("Manifest cleanup skipped: %s", exc)
+
+
+async def _pull_and_retag_from_registry(
+    *,
+    pull_registry: str,
+    pull_tag: str,
+    image_name: str,
+) -> tuple[bool, str]:
+    repo, tag = image_name.rsplit(":", 1) if ":" in image_name else (image_name, "latest")
+    pull_repo = f"{pull_registry.rstrip('/')}/branchbox/builds"
+    pull_ref = f"{pull_repo}:{pull_tag}"
+    proxy_base = DOCKER_PROXY_URL.rstrip("/")
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=180)) as session:
+            async with session.post(
+                f"{proxy_base}/images/create",
+                params={"fromImage": pull_repo, "tag": pull_tag},
+            ) as pull_resp:
+                pull_body = await pull_resp.text()
+                if pull_resp.status >= 400 or '"error"' in pull_body.lower():
+                    return False, f"Image pull failed ({pull_resp.status}): {pull_body[:240]}"
+
+            encoded_src = quote(pull_ref, safe=":/")
+            async with session.post(
+                f"{proxy_base}/images/{encoded_src}/tag",
+                params={"repo": repo, "tag": tag},
+            ) as tag_resp:
+                tag_body = await tag_resp.text()
+                if tag_resp.status >= 400:
+                    return False, f"Image retag failed ({tag_resp.status}): {tag_body[:240]}"
+
+            async with session.delete(f"{proxy_base}/images/{encoded_src}"):
+                pass
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
 async def handle_health(_request: web.Request) -> web.Response:
     return web.json_response({"status": "ok", "buildkit_addr": BUILDKIT_ADDR})
+
+
+_NIXPACKS_CACHE_ID_RE = re.compile(r"(--mount=type=cache,)id=[^,\s]+,")
+_NIXPACKS_NIX_ENV_RE = re.compile(r"^RUN\s+(nix-env\s+-if\s+.*)$", re.MULTILINE)
+
+
+def _optimize_nixpacks_dockerfile(dockerfile_path: Path) -> None:
+    """Share BuildKit cache mounts across temp dirs and cache Nix tarballs/store fetches."""
+    try:
+        raw = dockerfile_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    updated = _NIXPACKS_CACHE_ID_RE.sub(r"\1", raw)
+    if "--mount=type=cache,target=/root/.cache/nix" not in updated:
+        updated = _NIXPACKS_NIX_ENV_RE.sub(
+            r"RUN --mount=type=cache,target=/root/.cache/nix \1",
+            updated,
+            count=1,
+        )
+    if updated != raw:
+        dockerfile_path.write_text(updated, encoding="utf-8")
 
 
 async def _run_cmd_stream(
@@ -120,6 +204,7 @@ async def _run_cmd_stream(
     env: dict[str, str],
     resp: web.StreamResponse,
     timeout_seconds: int,
+    error_lines_out: list[str] | None = None,
 ) -> int:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -136,6 +221,17 @@ async def _run_cmd_stream(
                 break
             line = line_b.decode("utf-8", errors="replace").rstrip("\r\n")
             if line:
+                if error_lines_out is not None:
+                    low = line.lower()
+                    if (
+                        "error:" in low
+                        or "failed to solve:" in low
+                        or "did not complete successfully" in low
+                        or "failed to resolve source metadata" in low
+                    ):
+                        error_lines_out.append(line.strip())
+                        if len(error_lines_out) > 8:
+                            del error_lines_out[: len(error_lines_out) - 8]
                 await resp.write((json.dumps({"type": "log", "line": line}) + "\n").encode("utf-8"))
         return await proc.wait()
 
@@ -273,6 +369,7 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
                 return resp
             dockerfile_dir = context_dir / ".nixpacks"
             dockerfile_name = "Dockerfile"
+            await asyncio.to_thread(_optimize_nixpacks_dockerfile, dockerfile_dir / dockerfile_name)
         else:
             df_full = (context_dir / dockerfile_rel).resolve()
             if not df_full.is_relative_to(context_dir.resolve()) or not df_full.is_file():
@@ -284,7 +381,7 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
 
         secret_files: list[Path] = []
         proxy_url = _resolve_egress_proxy_url(BUILD_EGRESS_PROXY_URL)
-        buildctl_cmd = [
+        base_buildctl_cmd = [
             "buildctl",
             "--addr",
             BUILDKIT_ADDR,
@@ -307,74 +404,168 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             f"build-arg:https_proxy={proxy_url}",
             "--opt",
             "build-arg:NO_PROXY=localhost,127.0.0.1",
-            "--output",
-            f"type=docker,name={image_name},dest={out_tar}",
         ]
         for k, v in sorted(build_args.items()):
-            buildctl_cmd.extend(["--opt", f"build-arg:{k}={v}"])
+            base_buildctl_cmd.extend(["--opt", f"build-arg:{k}={v}"])
 
         for sec_id, sec_val in sorted(secrets_map.items()):
             sec_path = tmp_dir / f"secret_{sec_id}"
             sec_path.write_text(str(sec_val), encoding="utf-8")
             os.chmod(sec_path, 0o600)
             secret_files.append(sec_path)
-            buildctl_cmd.extend(["--secret", f"id={sec_id},src={sec_path}"])
+            base_buildctl_cmd.extend(["--secret", f"id={sec_id},src={sec_path}"])
 
         registry_cache_used = False
         if registry_ok and cache_key and _SAFE_CACHE_KEY_RE.match(cache_key):
             cache_ref = f"{cache_registry}/branchbox/cache:{cache_key}"
-            buildctl_cmd.extend(
-                [
-                    "--import-cache",
-                    f"type=registry,ref={cache_ref}",
-                    "--export-cache",
-                    f"type=registry,ref={cache_ref},mode=max,ignore-error=true",
-                ]
-            )
-            registry_cache_used = True
-
-        rc = await _run_cmd_stream(buildctl_cmd, env=env, resp=resp, timeout_seconds=timeout_seconds)
-        if rc != 0 or not out_tar.is_file():
-            await resp.write((json.dumps({"type": "done", "ok": False, "error": f"buildctl failed with exit code {rc}"}) + "\n").encode("utf-8"))
-            await resp.write_eof()
-            return resp
-
-        image_bytes = out_tar.stat().st_size
-        await resp.write(
-            (
-                json.dumps(
-                    {
-                        "type": "log",
-                        "line": f"[build-worker] Streaming '{image_name}' ({image_bytes / (1024 * 1024):.1f} MB) into Docker runtime via policy proxy...",
-                    }
+            if await _registry_has_manifest(cache_registry, "branchbox/cache", cache_key):
+                base_buildctl_cmd.extend(
+                    [
+                        "--import-cache",
+                        f"type=registry,ref={cache_ref}",
+                    ]
                 )
-                + "\n"
-            ).encode()
+                registry_cache_used = True
+            if BUILDKIT_EXPORT_CACHE:
+                base_buildctl_cmd.extend(
+                    [
+                        "--export-cache",
+                        f"type=registry,ref={cache_ref},mode=min,ignore-error=true",
+                    ]
+                )
+                registry_cache_used = True
+
+        has_registry_base = False
+        if mode != "nixpacks":
+            try:
+                df_preview = df_full.read_text(encoding="utf-8", errors="replace")
+                has_registry_base = bool(cache_registry and f"{cache_registry}/branchbox/" in df_preview)
+            except OSError:
+                has_registry_base = False
+
+        loaded_via_registry = False
+        image_bytes = 0
+        image_load_ms = 0.0
+        use_registry_delivery = bool(
+            has_registry_base
+            and registry_ok
+            and DOCKER_PULL_REGISTRY
+            and _SAFE_REGISTRY_RE.match(DOCKER_PULL_REGISTRY)
         )
+        if use_registry_delivery:
+            raw_pull_tag = re.sub(r"[^A-Za-z0-9_.-]", "-", image_name.split(":", 1)[0])[:64].strip("-") or "build"
+            reg_push_ref = f"{cache_registry}/branchbox/builds:{raw_pull_tag}"
+            push_cmd = [
+                *base_buildctl_cmd,
+                "--output",
+                f"type=image,name={reg_push_ref},push=true,compression=zstd,compression-level=1",
+            ]
+            err_lines: list[str] = []
+            rc = await _run_cmd_stream(
+                push_cmd,
+                env=env,
+                resp=resp,
+                timeout_seconds=timeout_seconds,
+                error_lines_out=err_lines,
+            )
+            if rc != 0:
+                detail = err_lines[-1][:240] if err_lines else ""
+                err_msg = f"buildctl failed with exit code {rc}: {detail}" if detail else f"buildctl failed with exit code {rc}"
+                await resp.write((json.dumps({"type": "done", "ok": False, "error": err_msg}) + "\n").encode("utf-8"))
+                await resp.write_eof()
+                return resp
 
-        load_started = time.monotonic()
+            await resp.write(
+                (
+                    json.dumps(
+                        {
+                            "type": "log",
+                            "line": f"[build-worker] Pulling '{image_name}' delta layers via local registry ({DOCKER_PULL_REGISTRY})...",
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            )
+            load_started = time.monotonic()
+            loaded_via_registry, pull_err = await _pull_and_retag_from_registry(
+                pull_registry=DOCKER_PULL_REGISTRY,
+                pull_tag=raw_pull_tag,
+                image_name=image_name,
+            )
+            asyncio.create_task(_delete_ephemeral_registry_manifest(cache_registry, "branchbox/builds", raw_pull_tag))
+            if loaded_via_registry:
+                image_load_ms = round((time.monotonic() - load_started) * 1000.0, 2)
+            else:
+                await resp.write(
+                    (
+                        json.dumps(
+                            {
+                                "type": "log",
+                                "line": f"[build-worker] Registry delta pull unavailable ({pull_err}); falling back to tarball stream...",
+                            }
+                        )
+                        + "\n"
+                    ).encode()
+                )
 
-        async def _tar_chunks():
-            with out_tar.open("rb") as f:
-                while True:
-                    chunk = f.read(256 * 1024)
-                    if not chunk:
-                        break
-                    yield chunk
+        if not loaded_via_registry:
+            tar_cmd = [
+                *base_buildctl_cmd,
+                "--output",
+                f"type=docker,name={image_name},dest={out_tar}",
+            ]
+            tar_err_lines: list[str] = []
+            rc = await _run_cmd_stream(
+                tar_cmd,
+                env=env,
+                resp=resp,
+                timeout_seconds=timeout_seconds,
+                error_lines_out=tar_err_lines,
+            )
+            if rc != 0 or not out_tar.is_file():
+                detail = tar_err_lines[-1][:240] if tar_err_lines else ""
+                err_msg = f"buildctl failed with exit code {rc}: {detail}" if detail else f"buildctl failed with exit code {rc}"
+                await resp.write((json.dumps({"type": "done", "ok": False, "error": err_msg}) + "\n").encode("utf-8"))
+                await resp.write_eof()
+                return resp
 
-        async with ClientSession(timeout=ClientTimeout(total=180)) as session:
-            async with session.post(
-                f"{DOCKER_PROXY_URL.rstrip('/')}/images/load",
-                data=_tar_chunks(),
-                headers={"Content-Type": "application/x-tar"},
-            ) as load_resp:
-                load_body = await load_resp.text()
-                if load_resp.status >= 400 or '"error"' in load_body.lower():
-                    await resp.write((json.dumps({"type": "done", "ok": False, "error": f"Image load failed ({load_resp.status}): {load_body[:300]}"}) + "\n").encode("utf-8"))
-                    await resp.write_eof()
-                    return resp
+            image_bytes = out_tar.stat().st_size
+            await resp.write(
+                (
+                    json.dumps(
+                        {
+                            "type": "log",
+                            "line": f"[build-worker] Streaming '{image_name}' ({image_bytes / (1024 * 1024):.1f} MB) into Docker runtime via policy proxy...",
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            )
 
-        image_load_ms = round((time.monotonic() - load_started) * 1000.0, 2)
+            load_started = time.monotonic()
+
+            async def _tar_chunks():
+                with out_tar.open("rb") as f:
+                    while True:
+                        chunk = await asyncio.to_thread(f.read, 1024 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
+
+            async with ClientSession(timeout=ClientTimeout(total=180)) as session:
+                async with session.post(
+                    f"{DOCKER_PROXY_URL.rstrip('/')}/images/load",
+                    data=_tar_chunks(),
+                    headers={"Content-Type": "application/x-tar"},
+                ) as load_resp:
+                    load_body = await load_resp.text()
+                    if load_resp.status >= 400 or '"error"' in load_body.lower():
+                        await resp.write((json.dumps({"type": "done", "ok": False, "error": f"Image load failed ({load_resp.status}): {load_body[:300]}"}) + "\n").encode("utf-8"))
+                        await resp.write_eof()
+                        return resp
+
+            image_load_ms = round((time.monotonic() - load_started) * 1000.0, 2)
+
         await resp.write(
             (
                 json.dumps(

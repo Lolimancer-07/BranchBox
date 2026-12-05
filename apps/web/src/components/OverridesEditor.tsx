@@ -10,11 +10,11 @@ const BACKING_KINDS: { kind: BackingServiceKind; label: string }[] = [
 ];
 
 const RESOURCE_PROFILES: { value: ResourceProfile; label: string }[] = [
-  { value: "small", label: "Small (512MB)" },
-  { value: "standard", label: "Standard (1GB)" },
-  { value: "large", label: "Large (2GB)" },
-  { value: "ml", label: "ML (2GB / CUDA)" },
-  { value: "polyglot_ml", label: "Polyglot ML (2GB / 2vCPU)" },
+  { value: "small", label: "Small (256MB / 0.5vCPU)" },
+  { value: "standard", label: "Standard (512MB / 1vCPU)" },
+  { value: "large", label: "Large (1GB / 1vCPU)" },
+  { value: "ml", label: "ML (3GB / 2vCPU)" },
+  { value: "polyglot_ml", label: "Polyglot ML (3GB / 2vCPU)" },
 ];
 
 export interface OverridesDraft {

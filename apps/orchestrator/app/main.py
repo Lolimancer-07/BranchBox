@@ -146,6 +146,8 @@ async def lifespan(app: FastAPI):
 
     reaper.start()
     resource_monitor.start()
+    if settings.warm_pool_enabled:
+        warm_pool.start_background_prewarm(orchestrator)
 
     app.state.settings = settings
     app.state.redis = redis_client
@@ -162,6 +164,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await warm_pool.stop()
         await resource_monitor.stop()
         await reaper.stop()
         await orchestrator.shutdown()

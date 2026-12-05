@@ -109,6 +109,7 @@ class SandboxManager:
             api_url = f"{http_scheme}://{api_host}"
             secondary_urls["api"] = api_url
             public_env["NEXT_PUBLIC_API_URL"] = api_url
+            public_env["VITE_API_URL"] = api_url
 
         if stack.secondary_ws_port:
             ws_host = build_subroute_host("ws", branch_slug, domain)
@@ -116,6 +117,7 @@ class SandboxManager:
             secondary_urls["ws"] = ws_url
             public_env["NEXT_PUBLIC_WS_URL"] = ws_url
             public_env["NEXT_PUBLIC_TELEMETRY_WS_URL"] = ws_url
+            public_env["VITE_WS_URL"] = ws_url
 
         if stack.mqtt_ws_port:
             mqtt_host = build_subroute_host("mqtt", branch_slug, domain)
@@ -124,6 +126,37 @@ class SandboxManager:
             public_env["NEXT_PUBLIC_MQTT_WS_URL"] = mqtt_url
 
         return secondary_urls, public_env
+
+    def build_placeholder_public_env(
+        self,
+        public_env: dict[str, str],
+        stack: DetectedStack,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Return deterministic build-time NEXT_PUBLIC_*/VITE_* placeholders and runtime URL replacements."""
+        if not (stack.mode == "polyglot_supervisor" and stack.has_node and public_env):
+            return dict(public_env), {}
+        placeholder_urls = {
+            "NEXT_PUBLIC_API_URL": f"{self.settings.public_scheme}://bb-api.branchbox.invalid",
+            "VITE_API_URL": f"{self.settings.public_scheme}://bb-api.branchbox.invalid",
+            "NEXT_PUBLIC_WS_URL": f"{self.settings.ws_scheme}://bb-ws.branchbox.invalid",
+            "NEXT_PUBLIC_TELEMETRY_WS_URL": f"{self.settings.ws_scheme}://bb-ws.branchbox.invalid",
+            "VITE_WS_URL": f"{self.settings.ws_scheme}://bb-ws.branchbox.invalid",
+            "NEXT_PUBLIC_MQTT_WS_URL": f"{self.settings.ws_scheme}://bb-mqtt.branchbox.invalid",
+        }
+        build_env: dict[str, str] = {}
+        replacements: dict[str, str] = {}
+        for key, real_val in public_env.items():
+            ph_url = placeholder_urls.get(key)
+            if ph_url:
+                build_env[key] = ph_url
+                replacements[ph_url] = real_val
+                ph_host = urlparse(ph_url).netloc
+                real_host = urlparse(real_val).netloc
+                if ph_host and real_host:
+                    replacements[ph_host] = real_host
+            else:
+                build_env[key] = real_val
+        return build_env, replacements
 
     def _find_traefik_container(self):
         try:
@@ -470,6 +503,13 @@ class SandboxManager:
             "STREAM_MAXLEN": str(self.settings.tap_stream_maxlen),
             "ACTIVITY_HEARTBEAT_SECONDS": str(self.settings.activity_heartbeat_seconds),
         }
+        _, url_replacements = self.build_placeholder_public_env(public_env, stack)
+        if url_replacements:
+            tap_env["BRANCHBOX_URL_REPLACEMENTS"] = json.dumps(
+                url_replacements,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
 
         def _run() -> tuple[str, str, list[str], list[BackingServiceStatus]]:
             for name in (tap_cname, cname, *backing_container_names(instance_id)):

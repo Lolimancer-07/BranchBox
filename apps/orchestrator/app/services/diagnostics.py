@@ -62,6 +62,9 @@ _HOST_PATH_RE = re.compile(
     r"(?:/tmp/branchbox-[A-Za-z0-9_.-]+(?:/[^\s:\"']+)*|/home/[^\s:\"']+|/Users/[^\s:\"']+)"
 )
 _URI_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^@\s]+@)")
+_OOM_PATTERN = re.compile(
+    r"\b(?:oom(?:[- _]?kill(?:ed)?)?|out of memory|exit(?:ed)?(?:\s+with)?(?:\s+status|\s+code)?\s*:?\s*137|sigkill)\b"
+)
 
 
 def scrub_diagnostic_text(text: str, *, secret_values: Sequence[str] = ()) -> str:
@@ -277,9 +280,11 @@ def classify_failure(
                 code = "build_failed"
         elif "PolyglotStartupError" in exc_name or "SandboxStartupError" in exc_name:
             stage = "health_probe"
-            if any(k in lower for k in ("127.0.0.1", "loopback", "bound to localhost")):
+            if "crashed repeatedly" in safe_msg.lower() or "entered fatal state" in safe_msg.lower():
+                code = "startup_failed"
+            elif any(k in lower for k in ("only listening on 127.0.0.1", "must listen on 0.0.0.0", "bound to localhost")):
                 code = "loopback_bind"
-            elif any(k in lower for k in ("oom", "137", "out of memory")):
+            elif _OOM_PATTERN.search(lower):
                 code = "oom_killed"
             elif any(k in lower for k in ("no listening tcp port", "port_not_found", "no web port")):
                 code = "port_not_found"

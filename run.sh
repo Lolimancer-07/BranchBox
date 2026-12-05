@@ -144,7 +144,7 @@ ensure_env_and_dirs() {
   fi
 }
 
-CORE_SERVICES=(traefik redis docker-proxy build-egress-proxy buildkitd build-worker orchestrator web)
+CORE_SERVICES=(traefik redis docker-proxy build-egress-proxy registry buildkitd build-worker orchestrator web)
 
 build_images() {
   log "Building tap sidecar image (branchbox-tap:latest)..."

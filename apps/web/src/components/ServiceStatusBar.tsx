@@ -4,6 +4,7 @@ import {
   BuildMode,
   DetectedStack,
   ResourceProfile,
+  SecurityPosture,
   ServiceHealth,
   SupervisorState,
 } from "./types";
@@ -11,9 +12,38 @@ import {
 interface ServiceStatusBarProps {
   mode?: BuildMode;
   resourceProfile?: ResourceProfile;
+  securityPosture?: SecurityPosture | null;
   detectedStack?: DetectedStack | null;
   services: ServiceHealth[];
   secondaryUrls?: Record<string, string>;
+}
+
+function formatResourceLabel(
+  resourceProfile?: ResourceProfile,
+  posture?: SecurityPosture | null
+): string {
+  if (posture) {
+    const rawMem = posture.mem_limit.trim().toLowerCase();
+    const memText = rawMem.endsWith("g")
+      ? `${rawMem.slice(0, -1)} GB`
+      : rawMem.endsWith("m")
+        ? `${rawMem.slice(0, -1)} MB`
+        : posture.mem_limit;
+    const vcpus = (posture.nano_cpus / 1_000_000_000).toFixed(1);
+    return `${memText} · ${vcpus} vCPU`;
+  }
+  switch (resourceProfile) {
+    case "polyglot_ml":
+    case "ml":
+      return "3 GB · 2.0 vCPU";
+    case "large":
+      return "1 GB · 1.0 vCPU";
+    case "small":
+      return "256 MB · 0.5 vCPU";
+    case "standard":
+    default:
+      return "512 MB · 1.0 vCPU";
+  }
 }
 
 function getServiceDotClass(state: SupervisorState): string {
@@ -36,6 +66,7 @@ function getServiceDotClass(state: SupervisorState): string {
 export function ServiceStatusBar({
   mode,
   resourceProfile,
+  securityPosture,
   detectedStack,
   services,
   secondaryUrls,
@@ -48,7 +79,8 @@ export function ServiceStatusBar({
     return null;
   }
 
-  const memoryLabel = resourceProfile === "polyglot_ml" ? "2 GB · 2.0 vCPU" : "512 MB · 0.5 vCPU";
+  const isHeavyProfile = resourceProfile === "polyglot_ml" || resourceProfile === "ml";
+  const memoryLabel = formatResourceLabel(resourceProfile, securityPosture);
   const secondaryEntries = Object.entries(secondaryUrls ?? {});
 
   const modeLabels: Record<BuildMode, string> = {
@@ -70,7 +102,7 @@ export function ServiceStatusBar({
 
         <span
           className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
-            resourceProfile === "polyglot_ml"
+            isHeavyProfile
               ? "border-[#0891B2]/40 bg-[#0891B2]/10 text-[#0891B2]"
               : "border-[#E4E4E7] bg-[#FFFFFF] text-[#52525B]"
           }`}

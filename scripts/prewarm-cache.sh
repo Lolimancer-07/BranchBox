@@ -75,14 +75,19 @@ if [[ "${PUSH_REGISTRY:-1}" == "1" ]] && docker inspect -f '{{.State.Running}}' 
   REG_NET="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' branchbox-registry 2>/dev/null | awk '{print $1}')"
   if [[ -n "${REG_NET}" ]]; then
     log "Syncing pre-warmed base images into internal registry (${REG_NET} -> registry:5000)..."
+    tmp_tar_dir="$(mktemp -d)"
+    trap 'rm -rf "${tmp_tar_dir}"' RETURN
     for base in branchbox-base-node20 branchbox-base-python-ml branchbox-base-polyglot; do
       src="${base}:latest"
       dst="registry:5000/branchbox/${base}:latest"
-      docker tag "${src}" "${dst}" 2>/dev/null || true
-      docker run --rm --network "${REG_NET}" -v /var/run/docker.sock:/var/run/docker.sock docker:27-cli push "${dst}" >/dev/null 2>&1 \
-        && log "  [OK] Pushed ${dst}" \
-        || log "  [WARN] Registry push skipped for ${dst}"
-      docker rmi "${dst}" >/dev/null 2>&1 || true
+      if docker save "${src}" -o "${tmp_tar_dir}/${base}.tar" && \
+         docker run --rm --network "${REG_NET}" -v "${tmp_tar_dir}:/tars:ro" \
+           gcr.io/go-containerregistry/crane:debug push "/tars/${base}.tar" "${dst}" --insecure >/dev/null 2>&1; then
+        log "  [OK] Pushed ${dst}"
+      else
+        log "  [WARN] Registry push skipped for ${dst}"
+      fi
+      rm -f "${tmp_tar_dir}/${base}.tar"
     done
   fi
 fi

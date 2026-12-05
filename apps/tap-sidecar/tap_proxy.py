@@ -125,6 +125,41 @@ AUTO_PROBE_PORTS = (3000, 8000, 5000, 5173, 8080, 4173, 8501, 7860, 80)
 logger = logging.getLogger("branchbox.tap_proxy")
 
 
+def _parse_url_replacements() -> list[tuple[bytes, bytes]]:
+    raw = os.environ.get("BRANCHBOX_URL_REPLACEMENTS", "").strip()
+    if not raw:
+        return []
+    try:
+        mapping = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(mapping, dict):
+        return []
+    pairs = [
+        (str(k).encode("utf-8"), str(v).encode("utf-8"))
+        for k, v in mapping.items()
+        if isinstance(k, str) and isinstance(v, str) and k and k != v
+    ]
+    pairs.sort(key=lambda item: len(item[0]), reverse=True)
+    return pairs
+
+
+URL_REPLACEMENTS: list[tuple[bytes, bytes]] = _parse_url_replacements()
+
+
+def apply_url_replacements(body: bytes, content_type: str) -> bytes:
+    if not URL_REPLACEMENTS or b"branchbox.invalid" not in body:
+        return body
+    ct = content_type.lower()
+    if ct and not any(tok in ct for tok in ("html", "javascript", "ecmascript", "json", "text/")):
+        return body
+    updated = body
+    for src, dst in URL_REPLACEMENTS:
+        if src in updated:
+            updated = updated.replace(src, dst)
+    return updated
+
+
 def parse_port_mappings() -> list[tuple[int, int]]:
     mappings: list[tuple[int, int]] = [(LISTEN_PORT, UPSTREAM_PORT)]
     seen_listen = {LISTEN_PORT}
@@ -287,6 +322,10 @@ class TapState:
             auto_decompress=True,
             timeout=ClientTimeout(total=60, connect=10),
         )
+        self.probe_client: ClientSession = ClientSession(
+            auto_decompress=True,
+            timeout=ClientTimeout(total=3.0, connect=1.0),
+        )
         self.stream_key = f"branchbox:tap:{SESSION_ID}:{BRANCH_SLUG}"
         self.activity_key = f"branchbox:activity:{SESSION_ID}"
         self.upstream_port_key = f"branchbox:upstream_port:{INSTANCE_ID}" if INSTANCE_ID else ""
@@ -346,7 +385,8 @@ class TapState:
             candidates = [self.primary_upstream_port] + [
                 p for p in AUTO_PROBE_PORTS if p != self.primary_upstream_port
             ]
-            for port in candidates:
+
+            async def _can_connect(port: int) -> bool:
                 try:
                     conn = asyncio.open_connection(UPSTREAM_HOST, port)
                     _reader, writer = await asyncio.wait_for(conn, timeout=0.35)
@@ -355,6 +395,14 @@ class TapState:
                         await writer.wait_closed()
                     except Exception as close_exc:
                         logger.debug("Probe socket close error on port %s: %s", port, close_exc)
+                    return True
+                except Exception as conn_exc:
+                    logger.debug("Probe connect to %s:%s failed: %s", UPSTREAM_HOST, port, conn_exc)
+                    return False
+
+            results = await asyncio.gather(*(_can_connect(p) for p in candidates))
+            for port, ok in zip(candidates, results, strict=True):
+                if ok:
                     self.primary_upstream_port = port
                     if self.upstream_port_key:
                         try:
@@ -362,9 +410,6 @@ class TapState:
                         except Exception as redis_exc:
                             logger.debug("Could not cache probed port %s in Redis: %s", port, redis_exc)
                     break
-                except Exception as conn_exc:
-                    logger.debug("Probe connect to %s:%s failed: %s", UPSTREAM_HOST, port, conn_exc)
-                    continue
 
         return self.primary_upstream_port
 
@@ -383,6 +428,7 @@ class TapState:
         if self.pending_tasks:
             await asyncio.gather(*list(self.pending_tasks), return_exceptions=True)
         await self.http_client.close()
+        await self.probe_client.close()
         await self.redis.aclose()
 
     def touch_activity_async(self) -> None:
@@ -509,8 +555,16 @@ def build_event(
 
 
 def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primary: bool = False):
+    force_localhost_host = False
+
     def _current_port() -> int:
         return state.primary_upstream_port if is_primary else default_upstream_port
+
+    def _rewrite_host_header(headers: dict[str, str], value: str) -> None:
+        for existing in list(headers):
+            if existing.lower() == "host":
+                del headers[existing]
+        headers["Host"] = value
 
     async def handle_ws(request: web.Request) -> web.StreamResponse:
         raw_proto = request.headers.get("Sec-WebSocket-Protocol", "")
@@ -525,9 +579,12 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
 
         upstream_ws = None
         last_exc: Exception | None = None
-        for attempt in range(2 if is_primary else 1):
+        port_refreshed = False
+        for _attempt in range(2 if is_primary else 1):
             port = _current_port()
             ws_url = f"ws://{UPSTREAM_HOST}:{port}{request.raw_path}"
+            if force_localhost_host:
+                _rewrite_host_header(fwd_headers, f"localhost:{port}")
             try:
                 upstream_ws = await state.http_client.ws_connect(
                     ws_url,
@@ -538,9 +595,11 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
                 break
             except Exception as exc:
                 last_exc = exc
-                if is_primary and attempt == 0:
+                if is_primary and not port_refreshed:
+                    port_refreshed = True
                     await state.refresh_primary_upstream_port(force=True, probe_fallback=True)
                     continue
+                break
         if upstream_ws is None:
             return web.Response(status=502, text=f"Upstream WebSocket failed: {last_exc}")
 
@@ -631,6 +690,7 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
         return client_ws
 
     async def handle_request(request: web.Request) -> web.StreamResponse:
+        nonlocal force_localhost_host
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return await handle_ws(request)
 
@@ -665,11 +725,15 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
 
         t0 = time.perf_counter()
         last_exc: Exception | None = None
-        for attempt in range(2 if is_primary else 1):
+        port_refreshed = False
+        for _attempt in range(3):
             target_port = _current_port()
             target_url = f"http://{UPSTREAM_HOST}:{target_port}{request.raw_path}"
+            if force_localhost_host:
+                _rewrite_host_header(fwd_headers, f"localhost:{target_port}")
             try:
-                async with state.http_client.request(
+                client = state.probe_client if is_probe else state.http_client
+                async with client.request(
                     method=request.method,
                     url=target_url,
                     headers=fwd_headers,
@@ -724,7 +788,14 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
                             )
                         return stream_resp
 
-                    raw_resp_body = await upstream_resp.read()
+                    raw_resp_body = apply_url_replacements(await upstream_resp.read(), resp_ct)
+                    if (
+                        upstream_resp.status == 403
+                        and not force_localhost_host
+                        and b"Blocked request. This host" in raw_resp_body
+                    ):
+                        force_localhost_host = True
+                        continue
                     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
                     if not is_probe and should_capture_http(
@@ -758,9 +829,11 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
                     )
             except Exception as exc:
                 last_exc = exc
-                if is_primary and attempt == 0:
+                if is_primary and not port_refreshed:
+                    port_refreshed = True
                     await state.refresh_primary_upstream_port(force=True, probe_fallback=True)
                     continue
+                break
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if not is_probe:

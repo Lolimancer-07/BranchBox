@@ -490,3 +490,709 @@ async def test_warm_pool_manager_and_prewarm_endpoint(isolated_app: Any) -> None
     body = admin_res.json()
     assert body["status"] == "ok"
     assert body["warm_pool_ready"] == 1
+
+
+@pytest.mark.asyncio
+async def test_fast_clone_with_mirror_cache_and_cooldown(tmp_path: Any) -> None:
+    import subprocess
+
+    upstream = tmp_path / "upstream.git"
+    work = tmp_path / "upstream-work"
+    subprocess.run(["git", "init", "-b", "main", str(work)], check=True, stdout=subprocess.DEVNULL)
+    (work / "index.js").write_text("console.log('hi');\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "config", "user.email", "test@branchbox.dev"], check=True)
+    subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "clone", "--bare", str(work), str(upstream)], check=True, stderr=subprocess.DEVNULL)
+
+    cache_dir = tmp_path / "mirrors"
+    logs: list[str] = []
+
+    async def log_cb(line: str) -> None:
+        logs.append(line)
+
+    sha1, hit1 = await repo_cache.fast_clone_with_mirror_cache(
+        clone_url=f"file://{upstream}",
+        branch="main",
+        dest_dir=tmp_path / "dest1",
+        cache_dir=cache_dir,
+        owner_scope="alice",
+        log_cb=log_cb,
+        fetch_cooldown_seconds=60.0,
+    )
+    assert hit1 is False
+    assert len(sha1) == 40
+    assert (tmp_path / "dest1" / "index.js").is_file()
+
+    sha2, hit2 = await repo_cache.fast_clone_with_mirror_cache(
+        clone_url=f"file://{upstream}",
+        branch="main",
+        dest_dir=tmp_path / "dest2",
+        cache_dir=cache_dir,
+        owner_scope="alice",
+        log_cb=log_cb,
+        fetch_cooldown_seconds=60.0,
+    )
+    assert hit2 is True
+    assert sha2 == sha1
+    assert any("skipping fetch" in ln for ln in logs)
+
+
+@pytest.mark.asyncio
+async def test_reaper_keeps_fresh_build_cache_images_until_ttl(fake_redis: Any, tmp_path: Any) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from app.config import Settings
+    from app.services.reaper import SandboxReaper
+
+    class CacheDocker:
+        def __init__(self) -> None:
+            self.removed: list[str] = []
+            self.containers = SimpleNamespace(list=lambda **_kw: [])
+            now_iso = datetime.now(UTC).isoformat()
+            old_iso = "2020-01-01T00:00:00Z"
+            self._imgs = [
+                SimpleNamespace(id="sha256:freshcache", tags=["branchbox-cache-fresh:latest"], labels={}, attrs={"Created": now_iso}),
+                SimpleNamespace(id="sha256:oldcache", tags=["branchbox-cache-old:latest"], labels={}, attrs={"Created": old_iso}),
+                SimpleNamespace(id="sha256:orphaninst", tags=["branchbox-inst-1:latest"], labels={}, attrs={"Created": now_iso}),
+            ]
+            self.images = SimpleNamespace(
+                list=lambda: self._imgs,
+                remove=lambda image, force=True: self.removed.append(image),
+                prune=lambda **_kw: None,
+            )
+
+    docker = CacheDocker()
+    settings = Settings(SANDBOX_BASE_DIR=tmp_path, CACHE_IMAGE_TTL_SECONDS=1800)
+    orch = SimpleNamespace(redis=fake_redis)
+    sm = SimpleNamespace()
+    reaper = SandboxReaper(settings=settings, docker_client=docker, sandbox_manager=sm, session_orchestrator=orch)  # type: ignore[arg-type]
+
+    removed_normal = await reaper._prune_unused_branchbox_images(force_cache_prune=False)
+    assert removed_normal == 2
+    assert "sha256:freshcache" not in docker.removed
+    assert "sha256:oldcache" in docker.removed
+    assert "sha256:orphaninst" in docker.removed
+
+
+@pytest.mark.asyncio
+async def test_worker_prewarmed_base_skips_light_node_and_uses_registry_polyglot() -> None:
+    from app.services import builder
+
+    builder._REGISTRY_BASE_CACHE.clear()
+
+    light_node = DetectedStack(has_node=True, node_package_manager="npm")
+    assert (
+        await builder._resolve_worker_prewarmed_base(
+            stack=light_node,
+            mode="fast_standard",
+            build_worker_url="http://build-worker:8090",
+            cache_registry="registry:5000",
+            force_cold=False,
+            docker_client=None,
+        )
+        is None
+    )
+
+    poly = DetectedStack(has_node=True, has_python=True, has_c=True)
+    resolved = await builder._resolve_worker_prewarmed_base(
+        stack=poly,
+        mode="polyglot",
+        build_worker_url="http://build-worker:8090",
+        cache_registry="registry:5000",
+        force_cold=False,
+        docker_client=None,
+    )
+    assert resolved == PREWARMED_BASE_POLYGLOT
+
+    builder.mark_worker_prewarmed_unavailable("registry:5000", PREWARMED_BASE_POLYGLOT)
+    assert (
+        await builder._resolve_worker_prewarmed_base(
+            stack=poly,
+            mode="polyglot",
+            build_worker_url="http://build-worker:8090",
+            cache_registry="registry:5000",
+            force_cold=False,
+            docker_client=None,
+        )
+        is None
+    )
+    builder._REGISTRY_BASE_CACHE.clear()
+
+
+def test_polyglot_placeholder_public_env_and_tap_replacement(tmp_path: Any) -> None:
+    import importlib.util
+    import json
+    import sys
+
+    from app.config import Settings
+    from app.services.sandbox_manager import SandboxManager
+
+    settings = Settings(SANDBOX_BASE_DIR=tmp_path)
+    sm = SandboxManager(settings=settings, docker_client=FakeDocker())  # type: ignore[arg-type]
+    stack = DetectedStack(
+        mode="polyglot_supervisor",
+        has_node=True,
+        secondary_http_port=8000,
+        secondary_ws_port=8765,
+    )
+    _, pub_a = sm.compute_secondary_routes("main--uav-aaaa1111", stack)
+    _, pub_b = sm.compute_secondary_routes("main--uav-bbbb2222", stack)
+    build_a, rep_a = sm.build_placeholder_public_env(pub_a, stack)
+    build_b, _ = sm.build_placeholder_public_env(pub_b, stack)
+
+    assert build_a == build_b
+    assert (
+        compute_build_key(
+            canonical_repo_url="https://github.com/acme/uav",
+            commit_sha="deadbeef",
+            stack=stack,
+            public_env=build_a,
+            owner_id="user:alice",
+            is_private=False,
+        )
+        == compute_build_key(
+            canonical_repo_url="https://github.com/acme/uav",
+            commit_sha="deadbeef",
+            stack=stack,
+            public_env=build_b,
+            owner_id="user:bob",
+            is_private=False,
+        )
+    )
+
+    tap_path = tmp_path / ".." / "apps" / "tap-sidecar" / "tap_proxy.py"
+    if not tap_path.exists():
+        from pathlib import Path
+
+        tap_path = Path(__file__).resolve().parents[1] / "apps" / "tap-sidecar" / "tap_proxy.py"
+    old_env = __import__("os").environ.get("BRANCHBOX_URL_REPLACEMENTS")
+    __import__("os").environ["BRANCHBOX_URL_REPLACEMENTS"] = json.dumps(rep_a)
+    try:
+        spec = importlib.util.spec_from_file_location("branchbox_tap_proxy_test", tap_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["branchbox_tap_proxy_test"] = mod
+        spec.loader.exec_module(mod)
+        bundle = b'const api="http://bb-api.branchbox.invalid";const ws="ws://bb-ws.branchbox.invalid";'
+        rewritten = mod.apply_url_replacements(bundle, "application/javascript")
+        assert pub_a["NEXT_PUBLIC_API_URL"].encode() in rewritten
+        assert pub_a["NEXT_PUBLIC_WS_URL"].encode() in rewritten
+        assert b"branchbox.invalid" not in rewritten
+    finally:
+        if old_env is None:
+            __import__("os").environ.pop("BRANCHBOX_URL_REPLACEMENTS", None)
+        else:
+            __import__("os").environ["BRANCHBOX_URL_REPLACEMENTS"] = old_env
+
+
+@pytest.mark.asyncio
+async def test_warm_pool_background_prebuild_invokes_orchestrator(tmp_path: Any) -> None:
+    from app.config import Settings
+
+    calls: list[tuple[str, str, str]] = []
+
+    class FakeOrch:
+        async def prebuild_repo_branch(self, *, repo_url: str, branch: str, preset_id: str = "preset") -> tuple[str, bool]:
+            calls.append((preset_id, repo_url, branch))
+            return "k123", False
+
+    settings = Settings(
+        SANDBOX_BASE_DIR=tmp_path,
+        WARM_POOL_ENABLED=True,
+        WARM_POOL_TARGET_COUNT=2,
+    )
+    docker = FakeDocker()
+    manager = WarmPoolManager(settings=settings, docker_client=docker)  # type: ignore[arg-type]
+    await manager.run_prewarm(orchestrator=FakeOrch())  # type: ignore[arg-type]
+    assert manager._prewarm_task is not None
+    await manager._prewarm_task
+    assert len(calls) >= 2
+    assert any("express-hello-world" in repo for _, repo, _ in calls)
+    assert any(branch == "crc/add-confetti" for _, _, branch in calls)
+
+
+def test_bb_pip_install_uses_batch_unpinned_uv_before_per_pkg_fallback(tmp_path: Any, monkeypatch: Any) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    mod_path = (
+        Path(__file__).resolve().parents[1]
+        / "apps"
+        / "orchestrator"
+        / "app"
+        / "templates"
+        / "bb_pip_install.py"
+    )
+    spec = importlib.util.spec_from_file_location("bb_pip_install_mod", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    req_file = tmp_path / "requirements.txt"
+    req_file.write_text(
+        "earthengine-api==0.1.415\ngeemap==0.34.5\nuvicorn[standard]==0.30.6\n",
+        encoding="utf-8",
+    )
+
+    uv_calls: list[list[str]] = []
+    pip_calls: list[list[str]] = []
+
+    def fake_uv(args: list[str]) -> int:
+        uv_calls.append(args)
+        return 1 if args[:1] == ["-r"] else 0
+
+    def fake_pip(args: list[str]) -> int:
+        pip_calls.append(args)
+        return 0
+
+    monkeypatch.setattr(mod, "_run_uv_pip", fake_uv)
+    monkeypatch.setattr(mod, "_run_pip", fake_pip)
+
+    mod.install_requirements_file(req_file)
+
+    assert len(uv_calls) == 2
+    assert uv_calls[0] == ["-r", str(req_file)]
+    assert uv_calls[1] == ["earthengine-api", "geemap", "uvicorn[standard]"]
+    assert pip_calls == []
+
+
+def test_format_supervisor_cmd_encodes_multiline_scripts() -> None:
+    import base64
+
+    from app.services.builder import _format_supervisor_cmd
+
+    multiline = "python -c \"\nimport http.server\nprint('hi')\n\""
+    formatted = _format_supervisor_cmd(multiline)
+    assert "\n" not in formatted
+    assert "\r" not in formatted
+    assert "%" not in formatted
+    assert base64.b64encode(multiline.encode()).decode("ascii") in formatted
+
+
+def test_vite_secondary_routes_use_placeholder_replacements(tmp_path: Any) -> None:
+    from app.config import Settings
+    from app.services.sandbox_manager import SandboxManager
+
+    settings = Settings(SANDBOX_BASE_DIR=tmp_path, BRANCHBOX_DOMAIN="localtest.me")
+    mgr = SandboxManager(settings=settings, docker_client=FakeDocker())  # type: ignore[arg-type]
+    stack = DetectedStack(
+        mode="polyglot_supervisor",
+        has_node=True,
+        has_python=True,
+        primary_web_port=3000,
+        secondary_http_port=8000,
+        secondary_ws_port=8765,
+    )
+    sec_urls, pub_env = mgr.compute_secondary_routes("main--repo-1", stack)
+    assert sec_urls["api"].endswith(":8000") or "api--main--repo-1.localtest.me" in sec_urls["api"]
+    assert pub_env["VITE_API_URL"] == sec_urls["api"]
+    assert pub_env["VITE_WS_URL"] == sec_urls["ws"]
+
+    build_env, replacements = mgr.build_placeholder_public_env(pub_env, stack)
+    assert build_env["VITE_API_URL"] == "http://bb-api.branchbox.invalid"
+    assert build_env["VITE_WS_URL"] == "ws://bb-ws.branchbox.invalid"
+    assert replacements["http://bb-api.branchbox.invalid"] == sec_urls["api"]
+    assert replacements["ws://bb-ws.branchbox.invalid"] == sec_urls["ws"]
+
+
+def test_vite_uses_direct_binary_before_pnpm_exec(tmp_path: Any) -> None:
+    from app.services.detector import detect_stack
+
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "package.json").write_text(
+        '{"name":"ui","packageManager":"pnpm@10.0.0","dependencies":{"vite":"5.4.8","react":"18.3.1"},"scripts":{"dev":"vite","build":"vite build"}}',
+        encoding="utf-8",
+    )
+    stack = detect_stack(tmp_path)
+    web_svc = next(s for s in stack.services if s.is_primary_web)
+    assert "VITE_CMD=$(command -v vite || true)" in web_svc.cmd
+    assert '"$VITE_CMD" preview --host 0.0.0.0 --port 3000' in web_svc.cmd
+    assert "pnpm exec vite preview" in web_svc.cmd
+
+
+def test_build_worker_skips_sync_export_cache_by_default() -> None:
+    import importlib.util
+    from pathlib import Path
+
+    worker_path = Path(__file__).resolve().parents[1] / "apps" / "build-worker" / "worker.py"
+    spec = importlib.util.spec_from_file_location("bb_build_worker_mod", worker_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.BUILDKIT_EXPORT_CACHE is False
+
+
+def test_repair_contained_symlinks_fixes_dangling_host_links_only_within_clone(tmp_path: Any) -> None:
+    import tarfile
+    from pathlib import Path
+
+    from app.services.builder import _create_sanitized_context_tar, _repair_contained_symlinks
+
+    target_dir = tmp_path / "data-ingestion"
+    target_dir.mkdir()
+    (target_dir / "__init__.py").write_text("", encoding="utf-8")
+
+    dangling_in_repo = tmp_path / "data_ingestion"
+    dangling_in_repo.symlink_to("/home/dev/other_machine/data-ingestion")
+
+    dangling_external = tmp_path / "escape_link"
+    dangling_external.symlink_to("/nonexistent_host_dir/etc/passwd")
+
+    count = _repair_contained_symlinks(tmp_path)
+    assert count == 1
+    assert dangling_in_repo.exists()
+    assert (dangling_in_repo / "__init__.py").is_file()
+    assert dangling_in_repo.readlink() == Path("data-ingestion")
+    assert not dangling_external.exists()
+
+    ctx_tar = tmp_path.parent / f"{tmp_path.name}-ctx.tar.gz"
+    _create_sanitized_context_tar(tmp_path, ctx_tar)
+    with tarfile.open(ctx_tar, "r:*") as tf:
+        names = tf.getnames()
+    assert "data_ingestion" in names
+    assert "escape_link" not in names
+
+
+def test_diagnostics_does_not_misclassify_sha256_137_as_oom() -> None:
+    from app.services.diagnostics import classify_failure
+    from app.services.sandbox_manager import SandboxStartupError
+
+    sha_detail = classify_failure(
+        SandboxStartupError("Source contains parsing errors in supervisord"),
+        failing_stage="health_probe",
+        logs=["#32 writing layer sha256:f5bdaf4b82cc46acd8ee1137640212c3c5a682cc6f4da47dc done"],
+    )
+    assert sha_detail.error_code == "startup_failed"
+
+    real_oom = classify_failure(
+        SandboxStartupError("Container exited with exit code 137"),
+        failing_stage="health_probe",
+        logs=["Container died with status exited (137)"],
+    )
+    assert real_oom.error_code == "oom_killed"
+
+    crash_loop = classify_failure(
+        SandboxStartupError("Supervised service 'main' crashed repeatedly during startup. Last output: NameError: name 'Any' is not defined"),
+        failing_stage="health_probe",
+        logs=["[branchbox] Started safe loopback forwarder (eth0:45815 -> 127.0.0.1:45815)"],
+    )
+    assert crash_loop.error_code == "startup_failed"
+
+
+@pytest.mark.asyncio
+async def test_wait_for_polyglot_ready_runs_degraded_when_primary_web_healthy_or_fails_if_primary_crashes(monkeypatch: Any) -> None:
+    from app.schemas import ServiceHealth, ServiceSpec
+    from app.services import health_prober
+
+    class FakeContainer:
+        def logs(self, tail: int = 80) -> bytes:
+            return b"[main] NameError: name 'Any' is not defined\n[web] NameError: primary failed\n"
+
+    class FakeContainers:
+        def get(self, _cid: str) -> FakeContainer:
+            return FakeContainer()
+
+    class FakeDockerClient:
+        containers = FakeContainers()
+
+    async def noop_update(_h: Any) -> None:
+        pass
+
+    async def noop_log(_m: str) -> None:
+        pass
+
+    # 1. Secondary 'main' crashes repeatedly while primary 'web' is healthy -> degrades cleanly and runs!
+    pids_secondary = iter([101, 102, 103, 104])
+
+    async def fake_inspect_secondary_crash(**_kwargs: Any) -> tuple[str, list[ServiceHealth], bool, int | None, list[int]]:
+        pid = next(pids_secondary)
+        return (
+            "running",
+            [
+                ServiceHealth(name="main", state="RUNNING", pid=pid, port=8000, port_open=False),
+                ServiceHealth(name="web", state="RUNNING", pid=200, port=3000, port_open=True, http_ok=True, is_primary_web=True),
+            ],
+            True,
+            3000,
+            [],
+        )
+
+    monkeypatch.setattr(health_prober, "inspect_polyglot_health", fake_inspect_secondary_crash)
+    stack = DetectedStack(
+        mode="polyglot_supervisor",
+        primary_web_port=3000,
+        services=[
+            ServiceSpec(name="main", cmd="uvicorn main:app", cwd="/app/backend", port=8000, kind="python_web"),
+            ServiceSpec(name="web", cmd="vite preview", cwd="/app/frontend", port=3000, is_primary_web=True, kind="node_web"),
+        ],
+    )
+    health_res = await health_prober.wait_for_polyglot_ready(
+        docker_client=FakeDockerClient(),  # type: ignore[arg-type]
+        container_id="cid-1",
+        router_name="r1",
+        host_header="h1",
+        traefik_api_url="http://traefik:8080",
+        traefik_proxy_url="http://traefik:80",
+        stack=stack,
+        timeout_seconds=120,
+        on_services_update=noop_update,
+        log_cb=noop_log,
+    )
+    by_name = {s.name: s for s in health_res}
+    assert by_name["web"].state == "RUNNING"
+    assert by_name["main"].state == "FATAL"
+    assert "NameError: name 'Any' is not defined" in (by_name["main"].detail or "")
+
+    # 2. Primary 'web' crashes repeatedly -> fails fast with PolyglotStartupError!
+    pids_primary = iter([201, 202, 203, 204])
+
+    async def fake_inspect_primary_crash(**_kwargs: Any) -> tuple[str, list[ServiceHealth], bool, int | None, list[int]]:
+        pid = next(pids_primary)
+        return (
+            "running",
+            [
+                ServiceHealth(name="web", state="RUNNING", pid=pid, port=3000, port_open=False, http_ok=False, is_primary_web=True),
+            ],
+            False,
+            None,
+            [],
+        )
+
+    monkeypatch.setattr(health_prober, "inspect_polyglot_health", fake_inspect_primary_crash)
+    with pytest.raises(health_prober.PolyglotStartupError) as exc_info:
+        await health_prober.wait_for_polyglot_ready(
+            docker_client=FakeDockerClient(),  # type: ignore[arg-type]
+            container_id="cid-2",
+            router_name="r2",
+            host_header="h2",
+            traefik_api_url="http://traefik:8080",
+            traefik_proxy_url="http://traefik:80",
+            stack=stack,
+            timeout_seconds=120,
+            on_services_update=noop_update,
+            log_cb=noop_log,
+        )
+    assert "crashed repeatedly during startup" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_tap_proxy_retries_localhost_host_for_vite_allowed_hosts() -> None:
+    import importlib.util
+    from pathlib import Path
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    tap_path = Path(__file__).resolve().parents[1] / "apps" / "tap-sidecar" / "tap_proxy.py"
+    spec = importlib.util.spec_from_file_location("tap_proxy_vite_mod", tap_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    seen_hosts: list[str] = []
+
+    async def upstream_handler(request: web.Request) -> web.Response:
+        host = request.headers.get("Host", "")
+        seen_hosts.append(host)
+        if not host.startswith("localhost"):
+            return web.Response(status=403, text='Blocked request. This host ("demo.localtest.me") is not allowed.')
+        return web.Response(status=200, text="<html>ok</html>", content_type="text/html")
+
+    upstream_app = web.Application()
+    upstream_app.router.add_get("/", upstream_handler)
+    upstream_server = TestServer(upstream_app)
+    await upstream_server.start_server()
+    try:
+        old_host = mod.UPSTREAM_HOST
+        mod.UPSTREAM_HOST = "127.0.0.1"
+        state = mod.TapState()
+        state.primary_upstream_port = upstream_server.port
+        proxy_app = web.Application()
+        proxy_app.router.add_route("*", "/{tail:.*}", mod.make_proxy_handler(state, upstream_server.port, is_primary=True))
+        try:
+            async with TestClient(TestServer(proxy_app)) as client:
+                resp = await client.get("/", headers={"Host": "demo.localtest.me"})
+                assert resp.status == 200
+                assert "<html>ok</html>" in await resp.text()
+                resp2 = await client.get("/", headers={"Host": "demo.localtest.me"})
+                assert resp2.status == 200
+                assert seen_hosts[0] == "demo.localtest.me"
+                assert seen_hosts[1].startswith("localhost:")
+                assert seen_hosts[2].startswith("localhost:")
+        finally:
+            await state.close()
+            mod.UPSTREAM_HOST = old_host
+    finally:
+        await upstream_server.close()
+
+
+def test_detector_ignores_agent_skills_mobile_wrappers_and_wasm_rust_crates(tmp_path: Any) -> None:
+    from app.services.builder import can_use_fast_standard
+    from app.services.detector import detect_stack
+
+    (tmp_path / "package.json").write_text(
+        '{"name":"magick-web","packageManager":"pnpm@10.0.0","dependencies":{"next":"15.0.0","react":"19.0.0"},"scripts":{"dev":"next dev","build":"next build","start":"next start"}}',
+        encoding="utf-8",
+    )
+    (tmp_path / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n", encoding="utf-8")
+
+    # Agent skill metadata with requirements.txt should not mark repo as Python
+    skill_dir = tmp_path / ".agents" / "skills" / "ui-styling" / "scripts"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "requirements.txt").write_text("pillow\n", encoding="utf-8")
+
+    # Rust WASM/FFI library crate + target/ build artifacts should not trigger rust_web
+    engine_dir = tmp_path / "engine" / "crates" / "studio-codecs"
+    engine_dir.mkdir(parents=True)
+    (tmp_path / "engine" / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/studio-codecs"]\n', encoding="utf-8")
+    (engine_dir / "Cargo.toml").write_text('[package]\nname = "studio-codecs"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "engine" / "target" / "release").mkdir(parents=True)
+    (tmp_path / "engine" / "target" / "release" / "libstudio.a").write_bytes(b"0" * 64)
+
+    # Android Capacitor wrapper should not poison web app with Java
+    android_dir = tmp_path / "android" / "app" / "src"
+    android_dir.mkdir(parents=True)
+    (tmp_path / "android" / "build.gradle.kts").write_text("plugins {}\n", encoding="utf-8")
+    (android_dir / "MainActivity.java").write_text("class MainActivity {}\n", encoding="utf-8")
+
+    stack = detect_stack(tmp_path)
+    assert stack.has_python is False
+    assert stack.python_requirements_files == []
+    assert "Java" not in stack.languages
+    assert all(svc.kind != "rust_web" for svc in stack.services)
+    assert stack.mode == "nixpacks"
+    assert can_use_fast_standard(tmp_path, stack) is True
+
+
+def test_create_sanitized_context_tar_skips_cargo_target_gradle_and_agent_dirs(tmp_path: Any) -> None:
+    import tarfile
+
+    from app.services.builder import _create_sanitized_context_tar
+
+    (tmp_path / "package.json").write_text('{"name":"app"}\n', encoding="utf-8")
+    (tmp_path / "engine").mkdir()
+    (tmp_path / "engine" / "Cargo.toml").write_text('[package]\nname="x"\n', encoding="utf-8")
+    (tmp_path / "engine" / "target" / "release").mkdir(parents=True)
+    (tmp_path / "engine" / "target" / "release" / "libx.a").write_bytes(b"1234")
+
+    (tmp_path / "android" / "app" / "build" / "outputs").mkdir(parents=True)
+    (tmp_path / "android" / "app" / "build" / "outputs" / "app.apk").write_bytes(b"apk")
+    (tmp_path / "android" / ".gradle").mkdir(parents=True)
+    (tmp_path / "android" / ".gradle" / "cache.bin").write_bytes(b"g")
+
+    (tmp_path / ".agents" / "skills").mkdir(parents=True)
+    (tmp_path / ".agents" / "skills" / "req.txt").write_text("foo\n", encoding="utf-8")
+
+    # Non-Cargo 'target' directory in app source must still be preserved
+    (tmp_path / "src" / "target").mkdir(parents=True)
+    (tmp_path / "src" / "target" / "helper.py").write_text("x = 1\n", encoding="utf-8")
+
+    out_tar = tmp_path.parent / "ctx.tar.gz"
+    _create_sanitized_context_tar(tmp_path, out_tar)
+    with tarfile.open(out_tar, "r:*") as tf:
+        names = set(tf.getnames())
+
+    assert "package.json" in names
+    assert "src/target/helper.py" in names
+    assert not any(n.startswith("engine/target") for n in names)
+    assert not any(n.startswith("android/app/build") for n in names)
+    assert not any(n.startswith("android/.gradle") for n in names)
+    assert not any(n.startswith(".agents") for n in names)
+
+
+def test_optimize_nixpacks_dockerfile_shares_cache_ids_and_caches_nix_tarballs(tmp_path: Any) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    worker_path = Path(__file__).resolve().parents[1] / "apps" / "build-worker" / "worker.py"
+    spec = importlib.util.spec_from_file_location("bb_worker_opt_test", worker_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    df = tmp_path / "Dockerfile"
+    df.write_text(
+        "\n".join(
+            [
+                "FROM ghcr.io/railwayapp/nixpacks:ubuntu-1745885067",
+                "RUN nix-env -if .nixpacks/nixpkgs-abc.nix && nix-collect-garbage -d",
+                "RUN --mount=type=cache,id=BmTod10dMk-/root/npm,target=/root/.npm npm i",
+                "RUN --mount=type=cache,id=BmTod10dMk-pnpm,target=/root/.local/share/pnpm/store pnpm i",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mod._optimize_nixpacks_dockerfile(df)
+    text = df.read_text(encoding="utf-8")
+    assert "RUN --mount=type=cache,target=/root/.cache/nix nix-env -if .nixpacks/nixpkgs-abc.nix" in text
+    assert "id=BmTod10dMk-" not in text
+    assert "--mount=type=cache,target=/root/.npm npm i" in text
+    assert "--mount=type=cache,target=/root/.local/share/pnpm/store pnpm i" in text
+
+
+def test_detector_deduplicates_from_pkg_import_submodule_and_utils_streamlit_helpers(tmp_path: Any) -> None:
+    from app.services.detector import detect_stack
+
+    (tmp_path / "requirements.txt").write_text("streamlit\npandas\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text(
+        "import streamlit as st\nfrom utils import styling\nst.title('hi')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "utils").mkdir()
+    (tmp_path / "utils" / "styling.py").write_text(
+        "import streamlit as st\ndef apply():\n    st.markdown('<style></style>')\n",
+        encoding="utf-8",
+    )
+    stack = detect_stack(tmp_path)
+    assert [s.name for s in stack.services] == ["app"]
+
+
+@pytest.mark.asyncio
+async def test_polyglot_does_not_retry_cold_on_user_build_command_error(tmp_path: Any, monkeypatch: Any) -> None:
+    from app.config import Settings
+    from app.schemas import DetectedStack, ServiceSpec
+    from app.services import session_orchestrator
+    from app.services.builder import BuildError
+
+    settings = Settings(SANDBOX_BASE_DIR=tmp_path, BUILD_CACHE_REGISTRY="registry:5000")
+    orch = session_orchestrator.SessionOrchestrator(
+        settings=settings,
+        redis_client=object(),  # type: ignore[arg-type]
+        docker_client=FakeDocker(),  # type: ignore[arg-type]
+        sandbox_manager=object(),  # type: ignore[arg-type]
+    )
+
+    calls: list[bool] = []
+
+    async def fake_build_polyglot(**kwargs: Any) -> None:
+        calls.append(bool(kwargs.get("force_cold")))
+        raise BuildError(
+            'buildctl failed with exit code 1: error: failed to solve: process "/bin/sh -c cd /app && (cargo build --release)" did not complete successfully: exit code: 127'
+        )
+
+    monkeypatch.setattr(session_orchestrator, "build_polyglot_image", fake_build_polyglot)
+
+    async def noop_log(_m: str) -> None:
+        pass
+
+    stack = DetectedStack(
+        mode="polyglot_supervisor",
+        has_node=True,
+        has_python=True,
+        services=[ServiceSpec(name="web", cmd="npm start", port=3000, is_primary_web=True, kind="node_web")],
+    )
+    with pytest.raises(BuildError):
+        await orch._build_single_stack(
+            clone_dir=tmp_path,
+            img_name="branchbox-test:latest",
+            stack=stack,
+            public_env={},
+            build_log=noop_log,
+            sys_log=noop_log,
+            cache_registry="registry:5000",
+        )
+    assert calls == [False]

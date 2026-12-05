@@ -219,6 +219,207 @@ async def clone_with_mirror_cache(
         return sha, False
 
 
+_FAST_MIRROR_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_fast_mirror_lock(key: str) -> asyncio.Lock:
+    lock = _FAST_MIRROR_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _FAST_MIRROR_LOCKS[key] = lock
+    return lock
+
+
+def _is_filtered_mirror(mirror_dir: Path) -> bool:
+    cfg = mirror_dir / "config"
+    if not cfg.is_file():
+        return False
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return False
+    return "partialclonefilter" in text or "promisor = true" in text
+
+
+async def fast_clone_with_mirror_cache(
+    *,
+    clone_url: str,
+    branch: str,
+    dest_dir: Path,
+    cache_dir: Path,
+    owner_scope: str,
+    log_cb: Callable[[str], Awaitable[None]],
+    token: str = "",
+    enabled: bool = True,
+    timeout_seconds: int = 60,
+    allow_submodules: bool = False,
+    fetch_cooldown_seconds: float = 0.0,
+) -> tuple[str, bool]:
+    """Clone branch rapidly using a full-blob shallow bare mirror + offline --local clone."""
+    if not enabled or allow_submodules:
+        sha = await shallow_clone_repo(
+            clone_url,
+            branch,
+            dest_dir,
+            log_cb,
+            timeout_seconds=timeout_seconds,
+            token=token,
+            allow_submodules=allow_submodules,
+        )
+        return sha, False
+
+    import hashlib
+    import os
+
+    is_private = bool(token and token.strip())
+    mirror_key = compute_mirror_key(clone_url, owner_scope=owner_scope, is_private=is_private)
+    mirror_dir = cache_dir / f"{mirror_key}.git"
+    branch_stamp = mirror_dir / f".bb-fetch-{hashlib.sha256(branch.encode('utf-8')).hexdigest()[:16]}"
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    auth_args = git_auth_header_args(clone_url, token)
+
+    async def _git_ok(*cmd: str) -> bool:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+        return (await proc.wait()) == 0
+
+    try:
+        async with _get_fast_mirror_lock(mirror_key):
+            await asyncio.to_thread(cache_dir.mkdir, parents=True, exist_ok=True)
+            if await asyncio.to_thread(_is_filtered_mirror, mirror_dir):
+                await asyncio.to_thread(shutil.rmtree, mirror_dir, True)
+
+            mirror_ready = (mirror_dir / "HEAD").is_file()
+            branch_present = mirror_ready and await _git_ok(
+                "-C", str(mirror_dir), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"
+            )
+            cache_hit = mirror_ready
+
+            skip_fetch = False
+            if branch_present and fetch_cooldown_seconds > 0 and branch_stamp.is_file():
+                try:
+                    age = time.time() - branch_stamp.stat().st_mtime
+                    if age < fetch_cooldown_seconds:
+                        skip_fetch = True
+                except OSError:
+                    pass
+
+            if not mirror_ready:
+                await log_cb(f"[git-cache] Initializing shallow mirror {mirror_key[:12]} ({branch})")
+                init_cmd = [
+                    "git",
+                    *auth_args,
+                    "clone",
+                    "--bare",
+                    "--depth",
+                    "1",
+                    "--single-branch",
+                    "--no-tags",
+                    "--branch",
+                    branch,
+                    "--",
+                    clone_url,
+                    str(mirror_dir),
+                ]
+                rc = await _run_streaming_command(
+                    init_cmd,
+                    env=env,
+                    log_cb=log_cb,
+                    timeout_seconds=timeout_seconds,
+                    step_label=f"git mirror init ({branch})",
+                )
+                if rc != 0:
+                    raise BuildError(f"git mirror init exited with {rc}")
+                await asyncio.to_thread(branch_stamp.write_text, str(time.time()), encoding="utf-8")
+            elif skip_fetch:
+                await log_cb(f"[git-cache] Warm mirror hit {mirror_key[:12]} ({branch}); skipping fetch")
+            else:
+                await log_cb(f"[git-cache] Updating cached mirror {mirror_key[:12]} ({branch})")
+                fetch_cmd = [
+                    "git",
+                    *auth_args,
+                    "-C",
+                    str(mirror_dir),
+                    "fetch",
+                    "--depth",
+                    "1",
+                    "--no-tags",
+                    "origin",
+                    f"+refs/heads/{branch}:refs/heads/{branch}",
+                ]
+                rc = await _run_streaming_command(
+                    fetch_cmd,
+                    env=env,
+                    log_cb=log_cb,
+                    timeout_seconds=timeout_seconds,
+                    step_label=f"git mirror fetch ({branch})",
+                )
+                if rc != 0:
+                    raise BuildError(f"git mirror fetch exited with {rc}")
+                await asyncio.to_thread(branch_stamp.write_text, str(time.time()), encoding="utf-8")
+
+            await asyncio.to_thread(shutil.rmtree, dest_dir, True)
+            await asyncio.to_thread(dest_dir.parent.mkdir, parents=True, exist_ok=True)
+            local_clone_cmd = [
+                "git",
+                "clone",
+                "--local",
+                "--single-branch",
+                "--no-tags",
+                "--branch",
+                branch,
+                "--",
+                str(mirror_dir),
+                str(dest_dir),
+            ]
+            rc = await _run_streaming_command(
+                local_clone_cmd,
+                env=env,
+                log_cb=log_cb,
+                timeout_seconds=timeout_seconds,
+                step_label=f"git clone cached ({branch})",
+            )
+            if rc != 0:
+                raise BuildError(f"git local clone exited with {rc}")
+
+            await _git_ok("-C", str(dest_dir), "remote", "set-url", "origin", clone_url)
+            rev_proc = await asyncio.create_subprocess_exec(
+                "git",
+                "-C",
+                str(dest_dir),
+                "rev-parse",
+                "HEAD",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            out_b, err_b = await rev_proc.communicate()
+            if rev_proc.returncode != 0:
+                raise BuildError(err_b.decode("utf-8", errors="replace").strip() or "rev-parse failed")
+            sha = out_b.decode("utf-8", errors="replace").strip()
+            await log_cb(f"[git-cache] Checked out {sha[:12]} (mirror_hit={cache_hit})")
+            return sha, cache_hit
+    except Exception as exc:
+        logger.debug("Fast mirror cache fallback for %s (%s): %s", branch, mirror_key, exc)
+        await log_cb(f"[git-cache] Falling back to direct shallow clone ({exc})")
+        await asyncio.to_thread(shutil.rmtree, dest_dir, True)
+        sha = await shallow_clone_repo(
+            clone_url,
+            branch,
+            dest_dir,
+            log_cb,
+            timeout_seconds=timeout_seconds,
+            token=token,
+            allow_submodules=allow_submodules,
+        )
+        return sha, False
+
+
 async def cleanup_stale_mirrors(cache_dir: Path, ttl_seconds: int) -> int:
     """Remove unused bare git mirrors older than ttl_seconds."""
     if not cache_dir.is_dir():

@@ -15,6 +15,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=tapuser:tapgrp tap_proxy.py .
+RUN python -m compileall -q /app/tap_proxy.py /usr/local/lib/python3.12/site-packages
 
 USER tapuser
 EXPOSE 8081

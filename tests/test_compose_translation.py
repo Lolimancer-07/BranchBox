@@ -151,3 +151,89 @@ def test_compose_infra_only_file_falls_through_to_heuristic(tmp_path: Path) -> N
 
     assert stack.source != "compose"
     assert stack.has_compose_file is True
+
+
+def test_compose_partial_dev_bind_falls_back_to_full_stack_and_clean_compose_attaches_vite(tmp_path: Path) -> None:
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "requirements.txt").write_text(
+        "fastapi==0.115.0\ngeopandas==1.0.1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "backend" / "main.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "package.json").write_text(
+        '{"scripts": {"dev": "vite", "build": "vite build"}, "dependencies": {"react": "18.3.1", "vite": "5.4.8"}}',
+        encoding="utf-8",
+    )
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  db:\n"
+        "    image: postgis/postgis:16-3.4\n"
+        "  backend:\n"
+        "    build:\n"
+        "      context: ./backend\n"
+        "    ports:\n"
+        "      - \"8000:8000\"\n"
+        "    volumes:\n"
+        "      - ./backend:/app\n"
+        "  webhook:\n"
+        "    image: python:3.11-slim\n"
+        "    ports:\n"
+        "      - \"9000:9000\"\n",
+        encoding="utf-8",
+    )
+
+    # Partial compose rejecting dev bind-mounted backend falls back cleanly to heuristic full-stack (frontend + backend)
+    fallback = detect_stack(tmp_path)
+    assert fallback.source == "heuristic"
+    assert fallback.mode == "polyglot_supervisor"
+    assert fallback.resource_profile == "polyglot_ml"
+    assert fallback.has_ml is True
+    assert fallback.primary_web_port == 3000
+    assert fallback.secondary_http_port == 8000
+    fb_by_name = {svc.name: svc for svc in fallback.services}
+    assert fb_by_name["web"].is_primary_web is True
+    assert fb_by_name["web"].cwd == "/app/frontend"
+    assert fb_by_name["main"].port == 8000
+    assert fb_by_name["main"].env["PORT"] == "8000"
+
+    # Clean compose without host bind mounts runs compose services + attached Vite frontend + strips @db URL
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  db:\n"
+        "    image: postgis/postgis:16-3.4\n"
+        "  backend:\n"
+        "    build:\n"
+        "      context: ./backend\n"
+        "    ports:\n"
+        "      - \"8000:8000\"\n"
+        "    environment:\n"
+        "      DATABASE_URL: postgresql://user:pass@db:5432/app\n"
+        "      CUSTOM_FLAG: enabled\n"
+        "  webhook:\n"
+        "    image: python:3.11-slim\n"
+        "    ports:\n"
+        "      - \"9000:9000\"\n",
+        encoding="utf-8",
+    )
+    clean_stack = detect_stack(tmp_path)
+    assert clean_stack.source == "compose"
+    assert clean_stack.resource_profile == "polyglot_ml"
+    assert clean_stack.primary_web_port == 3000
+    assert clean_stack.secondary_http_port == 8000
+    by_name = {svc.name: svc for svc in clean_stack.services}
+    assert set(by_name) == {"backend", "webhook", "web"}
+    assert by_name["web"].is_primary_web is True
+    assert "DATABASE_URL" not in by_name["backend"].env
+    assert by_name["backend"].env["CUSTOM_FLAG"] == "enabled"
+    assert by_name["webhook"].is_primary_web is False
+
+
+def test_compose_external_host_bind_mount_still_blocked(tmp_path: Path) -> None:
+    reasons_abs = compose_unsupported_reasons("web", {"volumes": ["/etc:/app"]})
+    reasons_rel = compose_unsupported_reasons("web", {"volumes": ["./data:/app"]})
+    assert any("binds host path '/etc'" in r for r in reasons_abs)
+    assert any("binds host path './data'" in r for r in reasons_rel)

@@ -124,13 +124,12 @@ def compose_unsupported_reasons(svc_name: str, svc_cfg: dict[str, Any]) -> list[
         for vol in volumes:
             if isinstance(vol, str) and ":" in vol:
                 host_part = vol.split(":", 1)[0].strip()
-                if host_part.startswith("/") or host_part.startswith("./") or host_part.startswith("../"):
-                    if "/var/run/docker.sock" in vol:
-                        reasons.append(f"Compose service '{svc_name}' mounts Docker socket, which is disallowed.")
-                    else:
-                        reasons.append(
-                            f"Compose service '{svc_name}' binds host path '{host_part}'; only anonymous/ephemeral volumes run inside sandboxes."
-                        )
+                if "/var/run/docker.sock" in vol:
+                    reasons.append(f"Compose service '{svc_name}' mounts Docker socket, which is disallowed.")
+                elif host_part.startswith(("/", "./", "../", "~", "$")):
+                    reasons.append(
+                        f"Compose service '{svc_name}' binds host path '{host_part}'; only anonymous/ephemeral volumes run inside sandboxes."
+                    )
     depends_on = svc_cfg.get("depends_on")
     if depends_on is not None:
         dep_names: list[str] = []
@@ -247,10 +246,20 @@ def _image_has(img: str, *tokens: str) -> bool:
     return any(tok in img or tok in img_clean for tok in tokens)
 
 
+def _context_has_python(context_dir: Path | None) -> bool:
+    if context_dir is None or not context_dir.is_dir():
+        return False
+    for marker in ("requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "main.py", "app.py", "server.py", "manage.py"):
+        if (context_dir / marker).is_file():
+            return True
+    return False
+
+
 def _compose_kind(
     *,
     has_build: bool,
     image: str,
+    context_dir: Path | None,
     build_ctx_has_pkg: bool,
     caps: Any,
 ) -> ServiceKind:
@@ -258,15 +267,15 @@ def _compose_kind(
     if has_build:
         if build_ctx_has_pkg or _image_has(img, "node", "next", "vite", "bun", "npm"):
             return "node_web"
-        if build_ctx_has_pkg or _image_has(img, "python", "uvicorn", "gunicorn", "fastapi", "flask", "django"):
+        if _context_has_python(context_dir) or _image_has(img, "python", "uvicorn", "gunicorn", "fastapi", "flask", "django"):
             return "python_web"
-        if build_ctx_has_pkg or _image_has(img, "golang", "go"):
+        if (context_dir is not None and (context_dir / "go.mod").is_file()) or _image_has(img, "golang", "go"):
             return "go_web"
-        if build_ctx_has_pkg or _image_has(img, "rust"):
+        if (context_dir is not None and (context_dir / "Cargo.toml").is_file()) or _image_has(img, "rust"):
             return "rust_web"
-        if build_ctx_has_pkg and caps.has_c:
+        if context_dir is not None and caps.has_c:
             return "c_binary"
-        if build_ctx_has_pkg or _image_has(img, "java", "jetty", "tomcat", "wildfly"):
+        if _image_has(img, "java", "jetty", "tomcat", "wildfly"):
             return "custom"
     if not has_build:
         if "nginx" in img or "caddy" in img or "httpd" in img or "traefik" in img:
@@ -288,7 +297,10 @@ def _compose_kind(
     return "custom"
 
 
-def _compose_env(svc_cfg: dict[str, Any]) -> dict[str, str]:
+_INFRA_URL_KEYS = frozenset({"DATABASE_URL", "REDIS_URL", "MONGO_URL", "MONGODB_URL", "MYSQL_URL"})
+
+
+def _compose_env(svc_cfg: dict[str, Any], *, infra_names: set[str] | None = None) -> dict[str, str]:
     env: dict[str, str] = {}
     raw = svc_cfg.get("environment")
     if isinstance(raw, dict):
@@ -300,6 +312,12 @@ def _compose_env(svc_cfg: dict[str, Any]) -> dict[str, str]:
                 continue
             key, val = entry.split("=", 1)
             env[key.strip()] = val.strip()
+    if infra_names:
+        for key in list(env):
+            if key.upper() in _INFRA_URL_KEYS:
+                val_lower = env[key].lower()
+                if any(f"@{host}:" in val_lower or f"//{host}:" in val_lower or f"@{host}/" in val_lower for host in infra_names):
+                    del env[key]
     return env
 
 
@@ -382,6 +400,12 @@ def compose_to_services(
     reasons: list[str] = []
     seen_service_names: set[str] = set()
 
+    infra_names: set[str] = {
+        str(name).strip().lower()
+        for name, cfg in services_map.items()
+        if isinstance(cfg, dict) and not cfg.get("build") and _is_infra_service(str(name), cfg)
+    }
+
     for svc_name, svc_cfg in services_map.items():
         if not isinstance(svc_cfg, dict):
             reasons.append(f"Compose service '{svc_name}' has an invalid definition and was skipped.")
@@ -414,6 +438,7 @@ def compose_to_services(
         kind = _compose_kind(
             has_build=has_build,
             image=image,
+            context_dir=context_dir,
             build_ctx_has_pkg=build_ctx_has_pkg,
             caps=caps,
         )
@@ -432,7 +457,7 @@ def compose_to_services(
                 port=eff_port,
             )
 
-        env = _compose_env(svc_cfg)
+        env = _compose_env(svc_cfg, infra_names=infra_names)
         web_kind = kind in _WEB_KINDS
         is_primary_web = web_kind and port is not None and not any(s.is_primary_web for s in services)
         if port is not None and web_kind and "PORT" not in env:

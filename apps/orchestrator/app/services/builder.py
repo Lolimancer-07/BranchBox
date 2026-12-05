@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -6,6 +7,7 @@ import re
 import shutil
 import tarfile
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -350,7 +352,7 @@ def can_use_fast_standard(clone_dir: Path, stack: DetectedStack) -> bool:
         return False
     if (stack.has_python and stack.has_node) or (not stack.has_python and not stack.has_node):
         return False
-    if not stack.services or stack.services[0].build_cmd:
+    if not stack.services:
         return False
     for cfg in ("Dockerfile", "dockerfile", "nixpacks.toml", "nixpacks.json", "railway.toml", "railway.json"):
         if (clone_dir / cfg).is_file():
@@ -519,6 +521,141 @@ def _scrub_env_files(clone_dir: Path) -> None:
                 pass
 
 
+def _repair_contained_symlinks(clone_dir: Path) -> int:
+    """Repoint dangling absolute host symlinks (e.g. /home/user/repo/dir) to matching in-repo targets."""
+    root = clone_dir.resolve()
+    repaired = 0
+    for candidate in clone_dir.rglob("*"):
+        if ".git" in candidate.parts or "node_modules" in candidate.parts:
+            continue
+        if not candidate.is_symlink() or candidate.exists():
+            continue
+        try:
+            raw_target = os.readlink(candidate)
+        except OSError:
+            continue
+        target_path = Path(raw_target)
+        if not target_path.is_absolute():
+            continue
+        target_name = target_path.name
+        if not target_name:
+            continue
+        for fallback in (candidate.parent / target_name, root / target_name):
+            if not fallback.exists():
+                continue
+            try:
+                resolved_fallback = fallback.resolve()
+            except OSError:
+                continue
+            if not resolved_fallback.is_relative_to(root):
+                continue
+            rel_link = os.path.relpath(resolved_fallback, candidate.parent)
+            candidate.unlink()
+            candidate.symlink_to(rel_link)
+            repaired += 1
+            break
+    return repaired
+
+
+_REGISTRY_BASE_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+
+
+def _worker_base_candidate(stack: DetectedStack, *, mode: str) -> str | None:
+    """Pick a prewarmed base variant only when it meaningfully accelerates worker builds."""
+    if stack.has_node and (stack.has_python or stack.has_c or stack.has_mosquitto or stack.has_ml):
+        return PREWARMED_BASE_POLYGLOT
+    if stack.has_ml or stack.has_c or stack.has_mosquitto:
+        return PREWARMED_BASE_PYTHON_ML
+    if mode == "fast_standard" and stack.has_node and (
+        stack.node_package_manager in {"pnpm", "yarn"} or bool(stack.apt_pkgs) or bool(stack.setup_cmd)
+    ):
+        return PREWARMED_BASE_NODE20
+    return None
+
+
+async def _registry_has_prewarmed_base(cache_registry: str, base_tag: str) -> bool:
+    clean_reg = cache_registry.strip().rstrip("/")
+    if not clean_reg or not base_tag:
+        return False
+    repo_name = base_tag.split(":", 1)[0]
+    tag = base_tag.split(":", 1)[1] if ":" in base_tag else "latest"
+    cache_k = (clean_reg, base_tag)
+    now = time.monotonic()
+    cached = _REGISTRY_BASE_CACHE.get(cache_k)
+    if cached is not None and (now - cached[0]) < 60.0:
+        return cached[1]
+    scheme = "http"
+    reg_host = clean_reg
+    if "://" in clean_reg:
+        scheme, reg_host = clean_reg.split("://", 1)
+    url = f"{scheme}://{reg_host}/v2/branchbox/{repo_name}/manifests/{tag}"
+    headers = {
+        "Accept": (
+            "application/vnd.docker.distribution.manifest.v2+json, "
+            "application/vnd.oci.image.manifest.v1+json, "
+            "application/vnd.oci.image.index.v1+json, "
+            "application/vnd.docker.distribution.manifest.list.v2+json"
+        )
+    }
+    ok = False
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as client:
+            resp = await client.head(url, headers=headers)
+            if resp.status_code == 405:
+                resp = await client.get(url, headers=headers)
+            ok = resp.status_code == 200
+    except Exception:
+        ok = False
+    _REGISTRY_BASE_CACHE[cache_k] = (now, ok)
+    return ok
+
+
+def _rewrite_dockerfile_worker_base(dockerfile_path: Path, base_tag: str, cache_registry: str) -> None:
+    clean_reg = cache_registry.strip().rstrip("/").removeprefix("http://").removeprefix("https://")
+    if not clean_reg or not base_tag:
+        return
+    try:
+        text = dockerfile_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    updated = text.replace(f"FROM {base_tag}", f"FROM {clean_reg}/branchbox/{base_tag}", 1)
+    if updated != text:
+        dockerfile_path.write_text(updated, encoding="utf-8")
+
+
+async def _resolve_worker_prewarmed_base(
+    *,
+    stack: DetectedStack,
+    mode: str,
+    build_worker_url: str,
+    cache_registry: str,
+    force_cold: bool,
+    docker_client: docker.DockerClient | None,
+) -> str | None:
+    if force_cold:
+        return None
+    if not build_worker_url.strip():
+        return await asyncio.to_thread(select_prewarmed_base_image, stack, docker_client, force_cold=False)
+    clean_reg = cache_registry.strip().rstrip("/")
+    if not clean_reg:
+        return None
+    candidate = _worker_base_candidate(stack, mode=mode)
+    if candidate is None:
+        return None
+    cached = _REGISTRY_BASE_CACHE.get((clean_reg, candidate))
+    if cached is not None and not cached[1] and (time.monotonic() - cached[0]) < 300.0:
+        return None
+    # Note: orchestrator sits on branchbox-build-ctrl (isolated from registry:5000 on branchbox-build-sandbox),
+    # so only mark negative if local registry probe specifically succeeded/failed or worker build fails.
+    return candidate
+
+
+def mark_worker_prewarmed_unavailable(cache_registry: str, base_tag: str) -> None:
+    clean_reg = cache_registry.strip().rstrip("/")
+    if clean_reg and base_tag:
+        _REGISTRY_BASE_CACHE[(clean_reg, base_tag)] = (time.monotonic(), False)
+
+
 def _ensure_fast_dockerignore(clone_dir: Path, *, exclude_vcs: bool = True) -> None:
     """Exclude .env secrets (always) and .git/transient caches from Docker build contexts while preserving .branchbox."""
     dockerignore_path = clone_dir / ".dockerignore"
@@ -528,6 +665,16 @@ def _ensure_fast_dockerignore(clone_dir: Path, *, exclude_vcs: bool = True) -> N
         "**/__pycache__",
         "**/*.pyc",
         ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".agents",
+        ".claude",
+        ".cursor",
+        ".gemini",
+        ".codex",
+        ".gradle",
+        ".next/cache",
+        ".turbo",
         "node_modules",
         ".venv",
         "venv",
@@ -557,12 +704,77 @@ def _ensure_fast_dockerignore(clone_dir: Path, *, exclude_vcs: bool = True) -> N
         )
 
 
+_STATIC_CONTEXT_SKIP_DIRS = {
+    ".git",
+    ".agents",
+    ".claude",
+    ".cursor",
+    ".gemini",
+    ".codex",
+    ".windsurf",
+    ".idea",
+    ".vscode",
+    ".gradle",
+    ".turbo",
+    ".parcel-cache",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "coverage",
+    "Pods",
+    "DerivedData",
+}
+
+
+def _should_skip_context_dir(parent_dir: Path, name: str, rel_dir: Path, full_dir: Path) -> bool:
+    if name in _STATIC_CONTEXT_SKIP_DIRS:
+        return True
+    if name == "cache" and rel_dir.name == ".next":
+        return True
+    if name == "target" and (
+        (parent_dir / "Cargo.toml").is_file()
+        or (parent_dir / "pom.xml").is_file()
+        or (full_dir / "CACHEDIR.TAG").is_file()
+        or (full_dir / "debug").is_dir()
+        or (full_dir / "release").is_dir()
+    ):
+        return True
+    if name == "build" and (
+        "android" in rel_dir.parts
+        or (parent_dir / "build.gradle").is_file()
+        or (parent_dir / "build.gradle.kts").is_file()
+        or (full_dir / "intermediates").is_dir()
+        or (full_dir / "outputs").is_dir()
+    ):
+        return True
+    return False
+
+
 def _create_sanitized_context_tar(clone_dir: Path, tar_path: Path) -> None:
     root = clone_dir.resolve()
-    with tarfile.open(tar_path, "w:gz") as tf:
+    with tarfile.open(tar_path, "w:gz", compresslevel=1) as tf:
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d not in {".git", "node_modules", ".venv", "venv", "__pycache__"})
-            rel_dir = Path(dirpath).relative_to(root)
+            kept_dirs: list[str] = []
+            dirpath_p = Path(dirpath)
+            rel_dir = dirpath_p.relative_to(root)
+            for d in sorted(dirnames):
+                full_dir = dirpath_p / d
+                if _should_skip_context_dir(dirpath_p, d, rel_dir, full_dir):
+                    continue
+                if full_dir.is_symlink():
+                    try:
+                        if full_dir.resolve().is_relative_to(root):
+                            arcname = (rel_dir / d).as_posix() if rel_dir != Path(".") else d
+                            tf.add(full_dir, arcname=arcname, recursive=False)
+                    except OSError:
+                        pass
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
             for fname in sorted(filenames):
                 if fname in {".env", ".env.local", ".env.prod", ".env.production"}:
                     continue
@@ -682,6 +894,7 @@ async def _build_with_buildx(
 ) -> None:
     await asyncio.to_thread(_ensure_fast_dockerignore, clone_dir, exclude_vcs=exclude_vcs_context)
     await asyncio.to_thread(_scrub_env_files, clone_dir)
+    await asyncio.to_thread(_repair_contained_symlinks, clone_dir)
 
     if build_worker_url.strip():
         await _build_via_worker(
@@ -761,13 +974,16 @@ def prepare_fast_standard_artifacts(
     meta_dir = clone_dir / ".branchbox"
     meta_dir.mkdir(parents=True, exist_ok=True)
     _write_entrypoint_script(meta_dir)
-    primary_port = stack.primary_web_port or stack.services[0].port or 3000
+    primary_svc = stack.services[0] if stack.services else None
+    primary_port = stack.primary_web_port or (primary_svc.port if primary_svc else None) or 3000
+    build_cmd = primary_svc.build_cmd if primary_svc else None
     py_ver = stack.python_version_hint or "3.12"
     template = _JINJA_ENV.get_template("Dockerfile.standard.j2")
     content = template.render(
         stack=stack,
         primary_port=primary_port,
         start_cmd_json=json.dumps(start_cmd),
+        build_cmd=build_cmd,
         prewarmed_base=prewarmed_base,
         python_base_image=f"python:{py_ver}-slim",
         prewarmed_has_node=(prewarmed_base in (PREWARMED_BASE_NODE20, PREWARMED_BASE_POLYGLOT)),
@@ -795,13 +1011,19 @@ async def build_fast_standard_image(
     cache_key: str = "",
     telemetry_out: dict[str, Any] | None = None,
 ) -> None:
-    use_cold = force_cold or bool(build_worker_url.strip())
-    prewarmed_base = await asyncio.to_thread(
-        select_prewarmed_base_image, stack, docker_client, force_cold=use_cold
+    prewarmed_base = await _resolve_worker_prewarmed_base(
+        stack=stack,
+        mode="fast_standard",
+        build_worker_url=build_worker_url,
+        cache_registry=cache_registry,
+        force_cold=force_cold,
+        docker_client=docker_client,
     )
     df_path = await asyncio.to_thread(
         prepare_fast_standard_artifacts, clone_dir, stack, start_cmd, prewarmed_base
     )
+    if prewarmed_base and build_worker_url.strip():
+        await asyncio.to_thread(_rewrite_dockerfile_worker_base, df_path, prewarmed_base, cache_registry)
 
     py_ver = stack.python_version_hint or "3.12"
     runtime_label = prewarmed_base or (f"python:{py_ver}-slim" if stack.has_python else "node:22-bookworm-slim")
@@ -836,6 +1058,10 @@ def _format_supervisor_env(env: dict[str, str]) -> str:
 
 def _format_supervisor_cmd(raw_cmd: str) -> str:
     # Escape '%' for Python ConfigParser inside supervisord and wrap double quotes for bash -c
+    if "\n" in raw_cmd or "\r" in raw_cmd:
+        payload = base64.b64encode(raw_cmd.encode("utf-8")).decode("ascii")
+        # Decode multiline scripts at runtime so supervisor INI never splits lines.
+        return f'"eval \\"$(echo {payload} | base64 -d)\\""'
     safe = raw_cmd.replace("%", "%%").replace('"', '\\"')
     return f'"{safe}"'
 
@@ -938,11 +1164,22 @@ async def build_polyglot_image(
     cache_key: str = "",
     telemetry_out: dict[str, Any] | None = None,
 ) -> None:
-    use_cold = force_cold or bool(build_worker_url.strip())
-    prewarmed_base = await asyncio.to_thread(
-        select_prewarmed_base_image, stack, docker_client, force_cold=use_cold
+    prewarmed_base = await _resolve_worker_prewarmed_base(
+        stack=stack,
+        mode="polyglot",
+        build_worker_url=build_worker_url,
+        cache_registry=cache_registry,
+        force_cold=force_cold,
+        docker_client=docker_client,
     )
     await asyncio.to_thread(prepare_polyglot_artifacts, clone_dir, stack, prewarmed_base)
+    if prewarmed_base and build_worker_url.strip():
+        await asyncio.to_thread(
+            _rewrite_dockerfile_worker_base,
+            clone_dir / ".branchbox" / "Dockerfile",
+            prewarmed_base,
+            cache_registry,
+        )
 
     py_ver = stack.python_version_hint or "3.12"
     base_info = f"base={prewarmed_base}" if prewarmed_base else f"base=python:{py_ver}-slim (cold)"
@@ -1084,11 +1321,15 @@ async def build_recipe_image(
     cache_key: str = "",
     telemetry_out: dict[str, Any] | None = None,
 ) -> None:
-    use_cold = force_cold or bool(build_worker_url.strip())
     prewarmed_base: str | None = None
     if stack.has_python and not stack.has_go and not stack.has_rust:
-        prewarmed_base = await asyncio.to_thread(
-            select_prewarmed_base_image, stack, docker_client, force_cold=use_cold
+        prewarmed_base = await _resolve_worker_prewarmed_base(
+            stack=stack,
+            mode="recipe",
+            build_worker_url=build_worker_url,
+            cache_registry=cache_registry,
+            force_cold=force_cold,
+            docker_client=docker_client,
         )
 
     def _prep() -> tuple[Path, str, str]:
@@ -1137,6 +1378,8 @@ async def build_recipe_image(
         return df_path, start_cmd, str(primary_port)
 
     df_path, start_cmd, port_hint = await asyncio.to_thread(_prep)
+    if prewarmed_base and build_worker_url.strip():
+        await asyncio.to_thread(_rewrite_dockerfile_worker_base, df_path, prewarmed_base, cache_registry)
     lang_label = (
         "Go"
         if stack.has_go

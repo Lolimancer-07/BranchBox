@@ -141,6 +141,7 @@ def _finalize_stack(
     secondary_ws_port: int | None = None
     mqtt_ws_port: int | None = None
 
+    candidate_secondary_http: list[int] = []
     for svc in services_sorted:
         if svc.kind == "broker":
             if 9001 in svc.secondary_ports or svc.port == 9001:
@@ -157,12 +158,15 @@ def _finalize_stack(
                 mqtt_ws_port = 9001
             elif p in {8765, 8081, 8082, 4000} and secondary_ws_port is None:
                 secondary_ws_port = p
-            elif p in {8000, 8001, 8080, 8766, 5000} and secondary_http_port is None:
-                secondary_http_port = p
-            elif secondary_http_port is None:
-                secondary_http_port = p
-            elif secondary_ws_port is None:
-                secondary_ws_port = p
+            elif p not in candidate_secondary_http:
+                candidate_secondary_http.append(p)
+
+    for p in candidate_secondary_http:
+        if p in {8000, 8001, 8080, 8766, 5000}:
+            secondary_http_port = p
+            break
+    if secondary_http_port is None and candidate_secondary_http:
+        secondary_http_port = candidate_secondary_http[0]
 
     if forced_profile is not None:
         resource_profile: ResourceProfile = forced_profile
@@ -186,23 +190,22 @@ def _finalize_stack(
         mode = "static_html"
     else:
         has_python_service = any(s.kind in {"python_web", "python_worker"} for s in services_sorted)
+        has_rust_service = any(s.kind == "rust_web" for s in services_sorted)
         multi_or_polyglot = (
             len(services_sorted) > 1
             or caps.has_mosquitto
             or caps.has_c
             or (caps.has_python and caps.has_node)
             or (caps.has_go and caps.has_node)
-            or (caps.has_rust and caps.has_node)
+            or (has_rust_service and caps.has_node)
             or (caps.has_go and has_python_service)
-            or (caps.has_rust and has_python_service)
-            or caps.node_is_monorepo
-            or (caps.has_node and caps.node_workdir != ".")
+            or (has_rust_service and has_python_service)
         )
         if multi_or_polyglot:
             mode = "polyglot_supervisor"
         elif has_nixpacks_cfg:
             mode = "nixpacks"
-        elif caps.has_rust or caps.has_go or caps.has_dart:
+        elif (caps.has_rust and not caps.has_node and not caps.has_python) or has_rust_service or caps.has_go or caps.has_dart:
             mode = "recipe"
         elif has_python_service and not caps.has_node and (
             caps.has_pyproject
@@ -325,6 +328,9 @@ def _extract_python_imported_stems(source: str) -> set[str]:
         elif isinstance(node, ast.ImportFrom) and node.module:
             parts = node.module.split(".")
             stems.add(parts[-1])
+            for alias in node.names:
+                if alias.name != "*":
+                    stems.add(alias.name.split(".")[-1])
     return stems
 
 
@@ -729,14 +735,17 @@ def _detect_rust_service(
         f.suffix == ".rs" and (f.name == "main.rs" or "bin" in f.relative_to(repo_dir).parts)
         for f in files
     )
-    if not has_main_rs and not caps.rust_bin_name:
+    if not has_main_rs and not caps.rust_has_bin:
+        return None
+    # Library / WASM / desktop helper crates alongside a Node/Python web app are not web servers
+    if (caps.has_node or caps.has_python) and not caps.rust_is_web:
         return None
     bin_name = _sanitize_service_name(caps.rust_bin_name or "app", seen_names)
-    is_web = caps.rust_is_web or True
+    is_web = caps.rust_is_web or not (caps.has_node or caps.has_python)
     return ServiceSpec(
         name=bin_name,
         cmd="/usr/local/bin/bb-rust-app",
-        cwd="/app",
+        cwd=_normalize_container_cwd(caps.rust_workdir),
         build_cmd="cargo build --release",
         port=3000 if is_web else None,
         priority=35,
@@ -886,6 +895,145 @@ def _detect_static_html(
         caps=caps,
         forced_mode="static_html",
         static_root=static_root,
+    )
+
+
+def _collect_package_jsons(files: list[Path]) -> list[tuple[Path, dict]]:
+    package_jsons: list[tuple[Path, dict]] = []
+    for f in files:
+        if f.name == "package.json":
+            try:
+                data = json.loads(_read_text_safe(f) or "{}")
+                if isinstance(data, dict):
+                    package_jsons.append((f, data))
+            except json.JSONDecodeError:
+                pass
+    return package_jsons
+
+
+def _detect_primary_node_service(
+    repo_dir: Path,
+    files: list[Path],
+    caps: _RepoCapabilities,
+    seen_names: set[str],
+    package_jsons: list[tuple[Path, dict]] | None = None,
+) -> ServiceSpec | None:
+    """Detect the primary Node.js / Vite / Next.js web service across repo package manifests."""
+    package_jsons = _collect_package_jsons(files) if package_jsons is None else package_jsons
+
+    selected_pkg = _select_primary_package_json(repo_dir, package_jsons)
+    if selected_pkg is None:
+        return None
+
+    caps.has_node = True
+    _pkg_path, pkg_data = selected_pkg
+    deps = {**(pkg_data.get("dependencies") or {}), **(pkg_data.get("devDependencies") or {})}
+    scripts = pkg_data.get("scripts") or {}
+    cwd = _normalize_container_cwd(caps.node_workdir)
+
+    if caps.node_pm == "pnpm":
+        exec_prefix = "pnpm exec "
+    elif caps.node_pm == "yarn":
+        exec_prefix = "yarn "
+    else:
+        exec_prefix = "npx --no-install "
+
+    if "next" in deps:
+        next_bin = (
+            'PATH="./node_modules/.bin:../node_modules/.bin:$PATH"; '
+            'NEXT_CMD=$(command -v next || true); '
+            'NEXT_DEV_FLAGS=""; '
+            'if [ -L node_modules ] && [ -n "$NEXT_CMD" ] && '
+            '"$NEXT_CMD" dev --help 2>&1 | grep -q -- "--webpack"; then '
+            'NEXT_DEV_FLAGS="--webpack"; fi; '
+        )
+        cmd = (
+            f"{next_bin}"
+            "if [ -f .next/BUILD_ID ]; then "
+            'if [ -n "$NEXT_CMD" ]; then NODE_ENV=production "$NEXT_CMD" start -H 0.0.0.0 -p 3000; '
+            f"else NODE_ENV=production {exec_prefix}next start -H 0.0.0.0 -p 3000; fi; "
+            "else "
+            'if [ -n "$NEXT_CMD" ]; then NODE_ENV=development "$NEXT_CMD" dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p 3000; '
+            f"else NODE_ENV=development {exec_prefix}next dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p 3000; fi; "
+            "fi"
+        )
+        node_env: dict[str, str] = {
+            "PORT": "3000",
+            "HOST": "0.0.0.0",
+            "HOSTNAME": "0.0.0.0",
+        }
+    elif "vite" in deps and "start" not in scripts:
+        cmd = (
+            'PATH="./node_modules/.bin:../node_modules/.bin:$PATH"; '
+            'VITE_CMD=$(command -v vite || true); '
+            'if [ -d dist ]; then '
+            'if [ -n "$VITE_CMD" ]; then "$VITE_CMD" preview --host 0.0.0.0 --port 3000; '
+            f'else {exec_prefix}vite preview --host 0.0.0.0 --port 3000; fi; '
+            'elif [ -d build ]; then '
+            'if [ -n "$VITE_CMD" ]; then "$VITE_CMD" preview --outDir build --host 0.0.0.0 --port 3000; '
+            f'else {exec_prefix}vite preview --outDir build --host 0.0.0.0 --port 3000; fi; '
+            'else '
+            'if [ -n "$VITE_CMD" ]; then "$VITE_CMD" --host 0.0.0.0 --port 3000; '
+            f'else {exec_prefix}vite --host 0.0.0.0 --port 3000; fi; '
+            'fi'
+        )
+        node_env = {
+            "PORT": "3000",
+            "HOST": "0.0.0.0",
+            "HOSTNAME": "0.0.0.0",
+            "NODE_ENV": "production",
+        }
+    elif "astro" in deps and "start" not in scripts:
+        cmd = (
+            'PATH="./node_modules/.bin:../node_modules/.bin:$PATH"; '
+            'ASTRO_CMD=$(command -v astro || true); '
+            'if [ -n "$ASTRO_CMD" ]; then '
+            '"$ASTRO_CMD" preview --host 0.0.0.0 --port 3000 || "$ASTRO_CMD" dev --host 0.0.0.0 --port 3000; '
+            f'else {exec_prefix}astro preview --host 0.0.0.0 --port 3000 || {exec_prefix}astro dev --host 0.0.0.0 --port 3000; fi'
+        )
+        node_env = {
+            "PORT": "3000",
+            "HOST": "0.0.0.0",
+            "HOSTNAME": "0.0.0.0",
+        }
+    elif "start" in scripts:
+        if caps.node_pm == "pnpm":
+            cmd = "pnpm start"
+        elif caps.node_pm == "yarn":
+            cmd = "yarn start"
+        else:
+            cmd = "npm start"
+        node_env = {
+            "PORT": "3000",
+            "HOST": "0.0.0.0",
+            "HOSTNAME": "0.0.0.0",
+            "NODE_ENV": "production",
+        }
+    else:
+        dev_script = str(scripts.get("dev") or "")
+        uses_host_port_cli = "vite" in deps or "astro" in deps or "vite" in dev_script or "astro" in dev_script
+        if caps.node_pm == "pnpm":
+            cmd = "pnpm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "pnpm run dev"
+        elif caps.node_pm == "yarn":
+            cmd = "yarn dev --host 0.0.0.0 --port 3000" if uses_host_port_cli else "yarn dev"
+        else:
+            cmd = "npm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "npm run dev"
+        node_env = {
+            "PORT": "3000",
+            "HOST": "0.0.0.0",
+            "HOSTNAME": "0.0.0.0",
+        }
+
+    svc_name = _sanitize_service_name("web", seen_names)
+    return ServiceSpec(
+        name=svc_name,
+        cmd=cmd,
+        cwd=cwd,
+        port=3000,
+        priority=40,
+        is_primary_web=True,
+        kind="node_web",
+        env=node_env,
     )
 
 
@@ -1077,10 +1225,19 @@ def _detect_heuristic(
         all_imported_stems.update(imports)
 
     # Only filter a candidate out if another candidate imports it AND the candidate isn't a standalone simulator
+    has_root_py_candidate = any(f.parent == repo_dir for f, _txt, _imports, _web in py_candidates)
     filtered_py: list[tuple[Path, str, bool]] = []
     for f, txt, _imports, is_web_app in py_candidates:
+        rel_parts = f.relative_to(repo_dir).parts
         if f.stem in all_imported_stems and len(py_candidates) > 1:
             # e.g. api_server.py imported by inference.py
+            continue
+        if (
+            has_root_py_candidate
+            and is_web_app
+            and len(rel_parts) > 1
+            and rel_parts[0].lower() in {"utils", "helpers", "components", "lib"}
+        ):
             continue
         filtered_py.append((f, txt, is_web_app))
 
@@ -1172,6 +1329,8 @@ def _detect_heuristic(
             "GRADIO_SERVER_PORT": str(port or 3000),
             "UAV_TWIN_WS_HOST": "0.0.0.0",
         }
+        if port is not None:
+            env["PORT"] = str(port)
         services.append(
             ServiceSpec(
                 name=svc_name,
@@ -1208,115 +1367,10 @@ def _detect_heuristic(
         )
 
     # 4. Node.js / Frontend Web UI (priority 40)
-    package_jsons: list[tuple[Path, dict]] = []
-    for f in files:
-        if f.name == "package.json":
-            try:
-                data = json.loads(_read_text_safe(f) or "{}")
-                if isinstance(data, dict):
-                    package_jsons.append((f, data))
-            except json.JSONDecodeError:
-                pass
-
-    selected_pkg = _select_primary_package_json(repo_dir, package_jsons)
-    if selected_pkg is not None:
-        caps.has_node = True
-        pkg_path, pkg_data = selected_pkg
-        deps = {**(pkg_data.get("dependencies") or {}), **(pkg_data.get("devDependencies") or {})}
-        scripts = pkg_data.get("scripts") or {}
-        cwd = _normalize_container_cwd(caps.node_workdir)
-
-        if caps.node_pm == "pnpm":
-            exec_prefix = "pnpm exec "
-        elif caps.node_pm == "yarn":
-            exec_prefix = "yarn "
-        else:
-            exec_prefix = "npx --no-install "
-
-        if "next" in deps:
-            next_bin = (
-                'PATH="./node_modules/.bin:../node_modules/.bin:$PATH"; '
-                'NEXT_CMD=$(command -v next || true); '
-                'NEXT_DEV_FLAGS=""; '
-                'if [ -L node_modules ] && [ -n "$NEXT_CMD" ] && '
-                '"$NEXT_CMD" dev --help 2>&1 | grep -q -- "--webpack"; then '
-                'NEXT_DEV_FLAGS="--webpack"; fi; '
-            )
-            cmd = (
-                f"{next_bin}"
-                "if [ -f .next/BUILD_ID ]; then "
-                'if [ -n "$NEXT_CMD" ]; then NODE_ENV=production "$NEXT_CMD" start -H 0.0.0.0 -p 3000; '
-                f"else NODE_ENV=production {exec_prefix}next start -H 0.0.0.0 -p 3000; fi; "
-                "else "
-                'if [ -n "$NEXT_CMD" ]; then NODE_ENV=development "$NEXT_CMD" dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p 3000; '
-                f"else NODE_ENV=development {exec_prefix}next dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p 3000; fi; "
-                "fi"
-            )
-            node_env: dict[str, str] = {
-                "PORT": "3000",
-                "HOST": "0.0.0.0",
-                "HOSTNAME": "0.0.0.0",
-            }
-        elif "vite" in deps and "start" not in scripts:
-            cmd = (
-                f"if [ -d dist ]; then {exec_prefix}vite preview --host 0.0.0.0 --port 3000; "
-                f"elif [ -d build ]; then {exec_prefix}vite preview --outDir build --host 0.0.0.0 --port 3000; "
-                f"else {exec_prefix}vite --host 0.0.0.0 --port 3000; fi"
-            )
-            node_env = {
-                "PORT": "3000",
-                "HOST": "0.0.0.0",
-                "HOSTNAME": "0.0.0.0",
-                "NODE_ENV": "production",
-            }
-        elif "astro" in deps and "start" not in scripts:
-            cmd = f"{exec_prefix}astro preview --host 0.0.0.0 --port 3000 || {exec_prefix}astro dev --host 0.0.0.0 --port 3000"
-            node_env = {
-                "PORT": "3000",
-                "HOST": "0.0.0.0",
-                "HOSTNAME": "0.0.0.0",
-            }
-        elif "start" in scripts:
-            if caps.node_pm == "pnpm":
-                cmd = "pnpm start"
-            elif caps.node_pm == "yarn":
-                cmd = "yarn start"
-            else:
-                cmd = "npm start"
-            node_env = {
-                "PORT": "3000",
-                "HOST": "0.0.0.0",
-                "HOSTNAME": "0.0.0.0",
-                "NODE_ENV": "production",
-            }
-        else:
-            dev_script = str(scripts.get("dev") or "")
-            uses_host_port_cli = "vite" in deps or "astro" in deps or "vite" in dev_script or "astro" in dev_script
-            if caps.node_pm == "pnpm":
-                cmd = "pnpm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "pnpm run dev"
-            elif caps.node_pm == "yarn":
-                cmd = "yarn dev --host 0.0.0.0 --port 3000" if uses_host_port_cli else "yarn dev"
-            else:
-                cmd = "npm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "npm run dev"
-            node_env = {
-                "PORT": "3000",
-                "HOST": "0.0.0.0",
-                "HOSTNAME": "0.0.0.0",
-            }
-
-        svc_name = _sanitize_service_name("web", seen_names)
-        services.append(
-            ServiceSpec(
-                name=svc_name,
-                cmd=cmd,
-                cwd=cwd,
-                port=3000,
-                priority=40,
-                is_primary_web=True,
-                kind="node_web",
-                env=node_env,
-            )
-        )
+    package_jsons = _collect_package_jsons(files)
+    node_svc = _detect_primary_node_service(repo_dir, files, caps, seen_names, package_jsons=package_jsons)
+    if node_svc is not None:
+        services.append(node_svc)
 
     # 4b. Polyglot C3 Ecosystems (Ruby/Rails, PHP/Laravel, Java/Spring, .NET, Elixir, Deno, Bun, Scala, Dart)
     if not services:
@@ -1697,6 +1751,22 @@ def _detect_compose_in_dir(
     if not services or not any(s.kind != "broker" for s in services):
         # No runnable app service could be translated; defer to heuristic detection.
         return None
+    if reasons and not any(s.kind == "node_web" for s in services):
+        # Compose rejected an app service (e.g. dev bind mounts or depends_on) while only leaving
+        # helper/webhook services; fall back so heuristic detects the full frontend + backend stack.
+        return None
+
+    # Many polyglot repos define backend/db in docker-compose.yml while keeping their
+    # Vite/Next.js UI in frontend/package.json; attach the UI service if Compose omitted it.
+    if caps.has_node and not any(s.kind in {"node_web", "static_web"} for s in services):
+        seen_names = {s.name for s in services}
+        node_svc = _detect_primary_node_service(scan_dir, files, caps, seen_names)
+        if node_svc is not None:
+            for existing in services:
+                existing.is_primary_web = False
+                if existing.priority >= 40:
+                    existing.priority = 35
+            services.append(node_svc)
 
     stack = _finalize_stack(
         repo_dir=scan_dir,

@@ -42,7 +42,7 @@ export function PreviewPane({ session, isDestroying, onDestroy }: PreviewPanePro
             </div>
             <div className="rounded border border-[#E4E4E7] bg-[#F4F4F5] p-2.5">
               <div className="font-mono font-medium text-[#18181B]">2. Resource Caps</div>
-              <div className="mt-0.5">512 MB RAM · 0.5 vCPU · 256 PIDs max</div>
+              <div className="mt-0.5">512 MB–3 GB RAM · 1–2 vCPU · 256–512 PIDs</div>
             </div>
             <div className="rounded border border-[#E4E4E7] bg-[#F4F4F5] p-2.5">
               <div className="font-mono font-medium text-[#18181B]">3. Zero Host Ports</div>

@@ -7,6 +7,7 @@ import os
 import re
 import signal
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
 
 logger = logging.getLogger("branchbox.docker_proxy")
 
@@ -26,7 +27,7 @@ ALLOWED_GET_PATTERNS = (
     re.compile(r"^/containers/[A-Za-z0-9_.-]+/stats$"),
     re.compile(r"^/containers/[A-Za-z0-9_.-]+/logs$"),
     re.compile(r"^/images/json$"),
-    re.compile(r"^/images/[A-Za-z0-9_.:/@-]+/json$"),
+    re.compile(r"^/images/[A-Za-z0-9_.:/@%-]+/json$"),
     re.compile(r"^/networks$"),
     re.compile(r"^/networks/[A-Za-z0-9_.-]+$"),
     re.compile(r"^/exec/[A-Za-z0-9_.-]+/json$"),
@@ -38,7 +39,11 @@ CONTAINER_MUTATION_RE = re.compile(
 CONTAINER_DELETE_RE = re.compile(r"^/containers/([A-Za-z0-9_.-]+)$")
 NETWORK_MUTATION_RE = re.compile(r"^/networks/([A-Za-z0-9_.-]+)(?:/(connect|disconnect))?$")
 EXEC_ACTION_RE = re.compile(r"^/exec/([A-Za-z0-9_.-]+)/(start|resize)$")
-IMAGE_MUTATION_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@-]+)$")
+IMAGE_MUTATION_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@%-]+)$")
+IMAGE_TAG_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@%-]+)/tag$")
+BRANCHBOX_IMAGE_REPO_RE = re.compile(r"^branchbox-[a-z0-9][a-z0-9_.-]{0,127}$")
+BRANCHBOX_IMAGE_TAG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+ALLOWED_LOCAL_PULL_REPO = "127.0.0.1:5000/branchbox/builds"
 
 
 def strip_api_version(path_only: str) -> str:
@@ -186,6 +191,19 @@ async def _is_managed_network(net_ref: str) -> bool:
     )
 
 
+async def _is_branchbox_image(img_ref: str) -> bool:
+    decoded = unquote(img_ref)
+    if decoded.startswith("branchbox-") or decoded.startswith(f"{ALLOWED_LOCAL_PULL_REPO}:"):
+        return True
+    if not decoded.startswith("sha256:"):
+        return False
+    code, info = await _unix_json_get(f"/images/{img_ref}/json")
+    if code != 200 or info is None:
+        return False
+    tags = info.get("RepoTags") or []
+    return any(isinstance(t, str) and t.startswith("branchbox-") for t in tags)
+
+
 async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[bool, str]:
     m = method.upper()
     path_only = raw_target.split("?", 1)[0]
@@ -241,10 +259,37 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
     if m == "POST" and norm in {"/images/load", "/images/prune", "/build/prune"}:
         return True, "ok"
 
+    if m == "POST" and norm == "/images/create":
+        qs = parse_qs(urlsplit(raw_target).query, keep_blank_values=False)
+        from_image = (qs.get("fromImage") or [""])[0].strip()
+        tag = (qs.get("tag") or [""])[0].strip()
+        if from_image != ALLOWED_LOCAL_PULL_REPO:
+            return False, f"Refusing image pull from untrusted source '{from_image}'."
+        if not tag or not BRANCHBOX_IMAGE_TAG_RE.match(tag):
+            return False, f"Refusing image pull with invalid tag '{tag}'."
+        return True, "ok"
+
+    it = IMAGE_TAG_RE.match(norm)
+    if m == "POST" and it:
+        qs = parse_qs(urlsplit(raw_target).query, keep_blank_values=False)
+        target_repo = (qs.get("repo") or [""])[0].strip()
+        target_tag = (qs.get("tag") or ["latest"])[0].strip()
+        if not BRANCHBOX_IMAGE_REPO_RE.match(target_repo):
+            return False, f"Refusing image tag into non-branchbox repository '{target_repo}'."
+        if target_tag and not BRANCHBOX_IMAGE_TAG_RE.match(target_tag):
+            return False, f"Invalid target image tag '{target_tag}'."
+        if await _is_branchbox_image(it.group(1)):
+            return True, "ok"
+        return False, f"Refusing image tag from non-branchbox image '{it.group(1)}'."
+
     im = IMAGE_MUTATION_RE.match(norm)
     if m == "DELETE" and im:
-        img_ref = im.group(1)
-        if img_ref.startswith("branchbox-") or img_ref.startswith("sha256:"):
+        img_ref = unquote(im.group(1))
+        if (
+            img_ref.startswith("branchbox-")
+            or img_ref.startswith("sha256:")
+            or img_ref.startswith(f"{ALLOWED_LOCAL_PULL_REPO}:")
+        ):
             return True, "ok"
         return False, f"Refusing image deletion on non-branchbox image '{img_ref}'."
 
@@ -303,7 +348,7 @@ async def _read_http_request(
 async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
     try:
         while True:
-            data = await src.read(65536)
+            data = await src.read(1048576)
             if not data:
                 break
             dst.write(data)

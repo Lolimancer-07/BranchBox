@@ -469,6 +469,21 @@ async def inspect_polyglot_health(
     return c_status, updated, router_ready, verified_port or discovery.selected_port, discovery.loopback_only_ports
 
 
+def _extract_service_crash_snippet(docker_client: docker.DockerClient, container_id: str, svc_name: str) -> str:
+    """Return the most recent error/log lines for a crashing supervised program."""
+    try:
+        container = docker_client.containers.get(container_id)
+        raw_logs = container.logs(tail=80).decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    tag = f"[{svc_name}]"
+    tagged = [line.strip() for line in raw_logs.splitlines() if tag in line and line.strip()]
+    lines = tagged[-4:] if tagged else [line.strip() for line in raw_logs.splitlines() if line.strip()][-4:]
+    if not lines:
+        return ""
+    return " Last output: " + " | ".join(lines)[-320:]
+
+
 async def wait_for_polyglot_ready(
     *,
     docker_client: docker.DockerClient,
@@ -490,6 +505,24 @@ async def wait_for_polyglot_ready(
     router_ready = False
     warned_loopback_ports: set[int] = set()
     discovered_port: int | None = None
+    last_pids: dict[str, int] = {}
+    crash_restarts: dict[str, int] = {}
+    degraded_notes: dict[str, str] = {}
+    primary_ready = False
+    primary_ready_since: float | None = None
+    secondary_grace_seconds = min(25.0, float(timeout_seconds))
+
+    def _apply_degraded(items: list[ServiceHealth]) -> list[ServiceHealth]:
+        if not degraded_notes:
+            return items
+        out: list[ServiceHealth] = []
+        for item in items:
+            note = degraded_notes.get(item.name)
+            if note is not None:
+                out.append(item.model_copy(update={"state": "FATAL", "port_open": False, "detail": note[:320]}))
+            else:
+                out.append(item)
+        return out
 
     async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
         attempt = 0
@@ -526,44 +559,140 @@ async def wait_for_polyglot_ready(
                             "service must listen on 0.0.0.0 for tap proxy reachability"
                         )
 
-            snapshot = "|".join(f"{h.name}:{h.state}:{h.port}:{h.port_open}:{h.http_ok}" for h in health_list)
+            effective_health = _apply_degraded(health_list)
+            snapshot = "|".join(
+                f"{h.name}:{h.state}:{h.port}:{h.port_open}:{h.http_ok}" for h in effective_health
+            )
             if snapshot != last_snapshot:
                 last_snapshot = snapshot
-                await on_services_update(health_list)
+                await on_services_update(effective_health)
+
+            has_primary_declared = any(h.is_primary_web for h in health_list)
+            primary_ready = (
+                has_primary_declared
+                and all(
+                    h.state == "RUNNING"
+                    and (h.port is None or h.port_open is True)
+                    and h.http_ok is True
+                    for h in health_list
+                    if h.is_primary_web
+                )
+                and router_ready
+            )
+            if primary_ready and primary_ready_since is None:
+                primary_ready_since = time.monotonic()
 
             fatal_services = [h for h in health_list if h.state == "FATAL"]
             if fatal_services:
-                details = "; ".join(f"{h.name} ({h.detail or 'FATAL'})" for h in fatal_services)
-                raise PolyglotStartupError(f"Supervised service entered FATAL state: {details}")
+                primary_fatal = [h for h in fatal_services if h.is_primary_web]
+                if primary_fatal or not has_primary_declared:
+                    target = (primary_fatal or fatal_services)[0]
+                    details = "; ".join(f"{h.name} ({h.detail or 'FATAL'})" for h in (primary_fatal or fatal_services))
+                    snippet = await asyncio.to_thread(
+                        _extract_service_crash_snippet, docker_client, container_id, target.name
+                    )
+                    raise PolyglotStartupError(f"Supervised service entered FATAL state: {details}.{snippet}")
+                for h in fatal_services:
+                    if h.name not in degraded_notes:
+                        snippet = await asyncio.to_thread(
+                            _extract_service_crash_snippet, docker_client, container_id, h.name
+                        )
+                        degraded_notes[h.name] = f"Service entered FATAL state.{snippet}".strip()
+                        await log_cb(f"[health] WARN: Secondary service '{h.name}' stopped ({degraded_notes[h.name]}); keeping sandbox running.")
 
-            all_running = bool(health_list) and all(h.state == "RUNNING" for h in health_list)
+            for h in health_list:
+                if h.pid is not None:
+                    prev_pid = last_pids.get(h.name)
+                    if prev_pid is not None and prev_pid != h.pid and not h.port_open:
+                        crash_restarts[h.name] = crash_restarts.get(h.name, 0) + 1
+                    last_pids[h.name] = h.pid
+                elif h.state in {"BACKOFF", "EXITED"} and h.name in last_pids:
+                    crash_restarts[h.name] = crash_restarts.get(h.name, 0) + 1
+                    last_pids.pop(h.name, None)
+
+                if crash_restarts.get(h.name, 0) >= 3 and h.name not in degraded_notes:
+                    snippet = await asyncio.to_thread(
+                        _extract_service_crash_snippet, docker_client, container_id, h.name
+                    )
+                    if h.is_primary_web or not has_primary_declared:
+                        raise PolyglotStartupError(
+                            f"Supervised service '{h.name}' crashed repeatedly during startup.{snippet}"
+                        )
+                    degraded_notes[h.name] = f"Crashed repeatedly during startup.{snippet}".strip()
+                    await log_cb(
+                        f"[health] WARN: Secondary service '{h.name}' crashed repeatedly during startup;{snippet or ' continuing with primary web.'}"
+                    )
+
+            all_running = bool(health_list) and all(
+                (h.state == "RUNNING" or h.name in degraded_notes) for h in health_list
+            )
             ports_ready = all(
-                (h.port is None or h.port_open is True) and (not h.is_primary_web or h.http_ok is True)
+                (h.name in degraded_notes)
+                or ((h.port is None or h.port_open is True) and (not h.is_primary_web or h.http_ok is True))
                 for h in health_list
             )
 
             if all_running and ports_ready and router_ready:
                 break
 
+            if (
+                primary_ready
+                and primary_ready_since is not None
+                and (time.monotonic() - primary_ready_since) >= secondary_grace_seconds
+            ):
+                for h in health_list:
+                    if h.is_primary_web or h.name in degraded_notes:
+                        continue
+                    if h.state != "RUNNING" or (h.port is not None and h.port_open is not True):
+                        snippet = await asyncio.to_thread(
+                            _extract_service_crash_snippet, docker_client, container_id, h.name
+                        )
+                        degraded_notes[h.name] = f"Did not become ready within {int(secondary_grace_seconds)}s.{snippet}".strip()
+                        await log_cb(
+                            f"[health] WARN: Secondary service '{h.name}' not ready; continuing with primary web preview."
+                        )
+                break
+
             await asyncio.sleep(0.35 if attempt <= 12 else 0.7)
 
-    if not (latest_health and all(h.state == "RUNNING" for h in latest_health)):
-        pending = ", ".join(f"{h.name}={h.state}" for h in latest_health if h.state != "RUNNING")
-        raise PolyglotStartupError(
-            f"Timed out after {timeout_seconds}s waiting for supervisor services ({pending})."
-        )
+    final_health = _apply_degraded(latest_health)
+    if final_health != latest_health:
+        await on_services_update(final_health)
 
-    unready_ports = [
-        f"{h.name}:{h.port}"
-        for h in latest_health
-        if (h.port is not None and h.port_open is not True)
-        or (h.is_primary_web and h.http_ok is not True)
-    ]
-    if unready_ports or not router_ready:
-        raise PolyglotStartupError(
-            f"Timed out after {timeout_seconds}s waiting for service ports/routing ({', '.join(unready_ports) or 'traefik'})."
+    has_primary_declared = any(h.is_primary_web for h in final_health)
+    primary_ok = (
+        has_primary_declared
+        and all(
+            h.state == "RUNNING" and (h.port is None or h.port_open is True) and h.http_ok is True
+            for h in final_health
+            if h.is_primary_web
         )
+        and router_ready
+    )
+
+    if not primary_ok:
+        if not (final_health and all(h.state == "RUNNING" for h in final_health)):
+            pending = ", ".join(f"{h.name}={h.state}" for h in final_health if h.state != "RUNNING")
+            raise PolyglotStartupError(
+                f"Timed out after {timeout_seconds}s waiting for supervisor services ({pending})."
+            )
+
+        unready_ports = [
+            f"{h.name}:{h.port}"
+            for h in final_health
+            if (h.port is not None and h.port_open is not True)
+            or (h.is_primary_web and h.http_ok is not True)
+        ]
+        if unready_ports or not router_ready:
+            raise PolyglotStartupError(
+                f"Timed out after {timeout_seconds}s waiting for service ports/routing ({', '.join(unready_ports) or 'traefik'})."
+            )
 
     port_note = f" (primary port :{discovered_port})" if discovered_port else ""
-    await log_cb(f"[health] All {len(latest_health)} supervised services RUNNING and routed{port_note}")
-    return latest_health
+    if degraded_notes:
+        await log_cb(
+            f"[health] Primary web RUNNING and routed{port_note}; degraded secondary service(s): {', '.join(sorted(degraded_notes))}"
+        )
+    else:
+        await log_cb(f"[health] All {len(final_health)} supervised services RUNNING and routed{port_note}")
+    return final_health

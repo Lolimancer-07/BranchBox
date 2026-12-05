@@ -21,8 +21,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=appuser:appgrp app ./app
 
-RUN mkdir -p /tmp/branchbox-sandboxes /data \
-    && chown -R appuser:appgrp /tmp/branchbox-sandboxes /data /app
+RUN mkdir -p /tmp/branchbox-sandboxes /tmp/branchbox-git-cache /data \
+    && chown -R appuser:appgrp /tmp/branchbox-sandboxes /tmp/branchbox-git-cache /data /app
 
 USER appuser
 EXPOSE 8000

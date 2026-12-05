@@ -91,7 +91,7 @@ class SandboxReaper:
             "last_gc_summary": self.last_gc_summary,
         }
 
-    async def _prune_unused_branchbox_images(self) -> int:
+    async def _prune_unused_branchbox_images(self, *, force_cache_prune: bool = False) -> int:
         referenced_cache_tags: set[str] = set()
         try:
             async for key in self.orchestrator.redis.scan_iter(match=f"{IMG_REFS_KEY_PREFIX}*"):
@@ -100,6 +100,9 @@ class SandboxReaper:
                     referenced_cache_tags.add(key.split("branchbox:img_refs:", 1)[1])
         except Exception as exc:
             logger.debug("Cache image refcount scan skipped: %s", exc)
+
+        cache_ttl_seconds = self.settings.cache_image_ttl_seconds
+        now_epoch = time.time()
 
         def _prune() -> int:
             in_use_image_ids: set[str] = set()
@@ -123,6 +126,11 @@ class SandboxReaper:
                     continue
                 if any(t in referenced_cache_tags for t in tags):
                     continue
+                if any(t.startswith("branchbox-cache-") for t in tags) and not force_cache_prune and cache_ttl_seconds > 0:
+                    attrs = getattr(image, "attrs", None) or {}
+                    created_epoch = self._parse_created_epoch(labels, str(attrs.get("Created", "")))
+                    if created_epoch is None or (now_epoch - created_epoch) < cache_ttl_seconds:
+                        continue
                 is_branchbox = any(t.startswith("branchbox-") and not t.startswith("branchbox-tap") for t in tags)
                 if not is_branchbox:
                     continue
@@ -202,7 +210,7 @@ class SandboxReaper:
             )
             evicted_sessions += 1
 
-        pruned_imgs = await self._prune_unused_branchbox_images()
+        pruned_imgs = await self._prune_unused_branchbox_images(force_cache_prune=True)
         removed_dirs = await self._sweep_stale_dirs(min_age_seconds=60)
         builder_note = await self._run_builder_prune()
 

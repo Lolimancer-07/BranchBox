@@ -197,6 +197,8 @@ services:
     image: registry:2
     container_name: branchbox-registry
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:5000:5000"
     logging: *default-logging
     environment:
       REGISTRY_STORAGE_DELETE_ENABLED: "true"
@@ -205,6 +207,7 @@ services:
       - registry-data:/var/lib/registry
     networks:
       - branchbox-build-sandbox
+      - branchbox-egress-net
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5000/v2/ >/dev/null || exit 1"]
       interval: 10s
@@ -231,6 +234,7 @@ services:
       DOCKER_PROXY_URL: http://docker-proxy:2375
       BUILD_EGRESS_PROXY_URL: http://build-egress-proxy:3128
       BUILD_CACHE_REGISTRY: ${BUILD_CACHE_REGISTRY:-registry:5000}
+      DOCKER_PULL_REGISTRY: ${DOCKER_PULL_REGISTRY:-127.0.0.1:5000}
       BUILD_WORKER_TOKEN: ${BUILD_WORKER_TOKEN:?BUILD_WORKER_TOKEN is required in .env.prod}
       BUILD_WORKER_HOST: 0.0.0.0
       BUILD_WORKER_PORT: 8090
@@ -294,6 +298,9 @@ services:
       TAP_REDIS_URL: redis://tap:${REDIS_TAP_PASSWORD:?REDIS_TAP_PASSWORD is required in .env.prod}@redis:6379/0
       LARGE_MEM_LIMIT: ${LARGE_MEM_LIMIT:-2g}
       POLYGLOT_ML_MEM_LIMIT: ${POLYGLOT_ML_MEM_LIMIT:-3g}
+      SANDBOX_NANO_CPUS: ${SANDBOX_NANO_CPUS:-1000000000}
+      SMALL_NANO_CPUS: ${SMALL_NANO_CPUS:-500000000}
+      TAP_NANO_CPUS: ${TAP_NANO_CPUS:-1000000000}
       SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runsc}
       REQUIRE_GVISOR: ${REQUIRE_GVISOR:-true}
       SANDBOX_READINESS_TIMEOUT_SECONDS: ${SANDBOX_READINESS_TIMEOUT_SECONDS:-45}
@@ -311,11 +318,13 @@ services:
       GIT_MIRROR_CACHE_ENABLED: ${GIT_MIRROR_CACHE_ENABLED:-true}
       GIT_MIRROR_CACHE_DIR: ${GIT_MIRROR_CACHE_DIR:-/tmp/branchbox-git-cache}
       GIT_MIRROR_TTL_SECONDS: ${GIT_MIRROR_TTL_SECONDS:-3600}
+      GIT_MIRROR_FETCH_COOLDOWN_SECONDS: ${GIT_MIRROR_FETCH_COOLDOWN_SECONDS:-0}
+      CACHE_IMAGE_TTL_SECONDS: ${CACHE_IMAGE_TTL_SECONDS:-1800}
       PREFLIGHT_CACHE_TTL_SECONDS: ${PREFLIGHT_CACHE_TTL_SECONDS:-600}
       BUILD_LOCK_TTL_SECONDS: ${BUILD_LOCK_TTL_SECONDS:-900}
       PER_SESSION_BUILD_CONCURRENCY: ${PER_SESSION_BUILD_CONCURRENCY:-2}
-      WARM_POOL_ENABLED: ${WARM_POOL_ENABLED:-false}
-      WARM_POOL_TARGET_COUNT: ${WARM_POOL_TARGET_COUNT:-1}
+      WARM_POOL_ENABLED: ${WARM_POOL_ENABLED:-true}
+      WARM_POOL_TARGET_COUNT: ${WARM_POOL_TARGET_COUNT:-2}
       PRIVATE_REPOS_ENABLED: ${PRIVATE_REPOS_ENABLED:-true}
       PERF_BUDGET_ENFORCEMENT: ${PERF_BUDGET_ENFORCEMENT:-false}
       EGRESS_ECOSYSTEM_SCOPING: ${EGRESS_ECOSYSTEM_SCOPING:-false}

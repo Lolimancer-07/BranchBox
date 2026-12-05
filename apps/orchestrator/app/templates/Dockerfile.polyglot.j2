@@ -22,6 +22,25 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && rm -rf /var/lib/apt/lists/*
 {% endif %}
 
+{% set has_rust_svc = stack.services | selectattr("kind", "equalto", "rust_web") | list | length > 0 %}
+{% set has_go_svc = stack.services | selectattr("kind", "equalto", "go_web") | list | length > 0 %}
+{% if has_rust_svc %}
+COPY --from=rust:1.82-slim-bookworm /usr/local/cargo /usr/local/cargo
+COPY --from=rust:1.82-slim-bookworm /usr/local/rustup /usr/local/rustup
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH="/usr/local/cargo/bin:${PATH}"
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+{% endif %}
+{% if has_go_svc %}
+COPY --from=golang:1.23-bookworm /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:${PATH}"
+{% endif %}
+
 {% if stack.has_node and not prewarmed_has_node %}
 COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
@@ -120,7 +139,20 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 {% for svc in stack.services %}
 {% if svc.build_cmd %}
+{% if svc.kind == "rust_web" %}
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cd {{ svc.cwd }} && ({{ svc.build_cmd }}) \
+    && bin_path="$(find {{ svc.cwd }}/target/release -maxdepth 1 -type f -executable ! -name '*.so' ! -name 'build-script-*' | head -n 1)" \
+    && test -n "$bin_path" && cp "$bin_path" /usr/local/bin/bb-rust-app && chmod +x /usr/local/bin/bb-rust-app \
+    && rm -rf {{ svc.cwd }}/target
+{% elif svc.kind == "go_web" %}
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    cd {{ svc.cwd }} && ({{ svc.build_cmd }})
+{% else %}
 RUN cd {{ svc.cwd }} && ({{ svc.build_cmd }}{% if svc.kind == "c_binary" and (stack.services | length) > 1 and not svc.is_primary_web %} || echo "[branchbox] WARN: optional C binary build failed for {{ svc.name }}"{% endif %})
+{% endif %}
 {% endif %}
 {% endfor %}
 
@@ -132,10 +164,14 @@ ARG NEXT_PUBLIC_API_URL=
 ARG NEXT_PUBLIC_WS_URL=
 ARG NEXT_PUBLIC_TELEMETRY_WS_URL=
 ARG NEXT_PUBLIC_MQTT_WS_URL=
+ARG VITE_API_URL=
+ARG VITE_WS_URL=
 ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
     NEXT_PUBLIC_WS_URL=${NEXT_PUBLIC_WS_URL} \
     NEXT_PUBLIC_TELEMETRY_WS_URL=${NEXT_PUBLIC_TELEMETRY_WS_URL} \
-    NEXT_PUBLIC_MQTT_WS_URL=${NEXT_PUBLIC_MQTT_WS_URL}
+    NEXT_PUBLIC_MQTT_WS_URL=${NEXT_PUBLIC_MQTT_WS_URL} \
+    VITE_API_URL=${VITE_API_URL} \
+    VITE_WS_URL=${VITE_WS_URL}
 COPY .branchbox/bb_node_build.mjs /tmp/bb_node_build.mjs
 RUN --mount=type=cache,target={{ node_dir }}/.next/cache \
     node /tmp/bb_node_build.mjs --dir "{{ node_dir }}" --cmd "{{ node_build_cmd }}"{% if stack.node_is_monorepo and stack.node_root_has_build_script %} --alt-dir "{{ install_dir }}" --alt-cmd "{{ node_build_cmd }}"{% endif %}

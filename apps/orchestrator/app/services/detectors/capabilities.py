@@ -17,16 +17,31 @@ from app.services.env_hydrator import ENV_EXAMPLE_CANDIDATES
 SKIP_DIRS = {
     ".git",
     ".github",
+    ".agents",
+    ".claude",
+    ".cursor",
+    ".gemini",
+    ".codex",
+    ".windsurf",
+    ".idea",
+    ".vscode",
+    ".gradle",
     ".next",
+    ".turbo",
+    ".parcel-cache",
     ".venv",
     "venv",
     "__pycache__",
     "node_modules",
     "dist",
     "build",
+    "coverage",
+    "Pods",
+    "DerivedData",
     ".tox",
     ".mypy_cache",
     ".pytest_cache",
+    ".ruff_cache",
     ".branchbox",
 }
 
@@ -34,7 +49,19 @@ SKIP_PYTHON_DIRS = {"tests", "test", "eval", "docs", "scripts", "infra", "migrat
 SKIP_PYTHON_PREFIXES = ("test_", "train_", "benchmark_", "generate_", "setup")
 SKIP_PYTHON_SUFFIXES = ("_test.py",)
 
-ML_PACKAGES = ("tensorflow", "keras", "torch", "pytorch", "transformers")
+ML_PACKAGES = (
+    "tensorflow",
+    "keras",
+    "torch",
+    "pytorch",
+    "transformers",
+    "scikit-learn",
+    "xgboost",
+    "lightgbm",
+    "geopandas",
+    "rasterio",
+    "osmnx",
+)
 C_MAIN_RE = re.compile(r"\bint\s+main\s*\(")
 PROCFILE_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.+)$")
 
@@ -82,12 +109,28 @@ IMPORT_TO_PYPI = {
 }
 
 
+def _is_build_artifact_dir(parent: Path, name: str) -> bool:
+    if name == "target":
+        cand = parent / name
+        return (
+            (parent / "Cargo.toml").is_file()
+            or (parent / "pom.xml").is_file()
+            or (cand / "CACHEDIR.TAG").is_file()
+            or (cand / "debug").is_dir()
+            or (cand / "release").is_dir()
+        )
+    return False
+
+
 def _walk_repo_files(repo_dir: Path, max_depth: int = 5, max_files: int = 3000) -> list[Path]:
     files: list[Path] = []
     for root, dirs, filenames in os.walk(repo_dir):
-        rel_root = Path(root).relative_to(repo_dir)
+        root_path = Path(root)
+        rel_root = root_path.relative_to(repo_dir)
         depth = 0 if rel_root == Path(".") else len(rel_root.parts)
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        dirs[:] = sorted(
+            d for d in dirs if d not in SKIP_DIRS and not _is_build_artifact_dir(root_path, d)
+        )
         if depth >= max_depth:
             dirs[:] = []
         if depth > max_depth:
@@ -149,6 +192,8 @@ class _RepoCapabilities:
     pyproject_scripts: dict[str, str] = field(default_factory=dict)
     pyproject_dirs: set[str] = field(default_factory=set)
     rust_bin_name: str | None = None
+    rust_has_bin: bool = False
+    rust_workdir: str = "."
     rust_is_web: bool = False
     rust_deps: set[str] = field(default_factory=set)
     req_files: list[str] = field(default_factory=list)
@@ -486,19 +531,24 @@ def _parse_pyproject_toml(path: Path) -> tuple[set[str], dict[str, str], Literal
     return deps, scripts, tool_hint, has_build, requires_python
 
 
-def _parse_cargo_toml(path: Path) -> tuple[str | None, set[str]]:
+def _parse_cargo_toml(path: Path) -> tuple[str | None, bool, set[str]]:
     deps: set[str] = set()
     bin_name: str | None = None
+    has_bin = False
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8", errors="ignore"))
     except Exception:
-        return bin_name, deps
+        return bin_name, has_bin, deps
 
     bins = data.get("bin")
     if isinstance(bins, list) and bins:
+        has_bin = True
         first_bin = bins[0]
         if isinstance(first_bin, dict) and isinstance(first_bin.get("name"), str):
             bin_name = first_bin["name"].strip()
+
+    if (path.parent / "src" / "main.rs").is_file() or (path.parent / "src" / "bin").is_dir():
+        has_bin = True
 
     if not bin_name:
         pkg = data.get("package")
@@ -511,7 +561,7 @@ def _parse_cargo_toml(path: Path) -> tuple[str | None, set[str]]:
             for k in sec.keys():
                 deps.add(str(k).strip().lower())
 
-    return bin_name, deps
+    return bin_name, has_bin, deps
 
 
 def _select_primary_package_json(
@@ -665,10 +715,13 @@ def _scan_repo_capabilities(
     if compose_mosq:
         caps.has_mosquitto = True
 
+    non_mobile_java = False
+    mobile_java = False
     for f in files:
         rel = f.relative_to(repo_dir)
         rel_posix = rel.as_posix()
         name = f.name
+        top_part = rel.parts[0].lower() if rel.parts else ""
 
         if name == "mosquitto.conf" or name.endswith(".mosquitto.conf"):
             caps.has_mosquitto = True
@@ -678,7 +731,10 @@ def _scan_repo_capabilities(
         if name == "composer.json" or name == "artisan":
             caps.has_php = True
         if name in {"pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"} or f.suffix == ".java":
-            caps.has_java = True
+            if top_part in {"android", "ios"} or "android" in rel.parts[:-1]:
+                mobile_java = True
+            else:
+                non_mobile_java = True
         if f.suffix in {".csproj", ".fsproj", ".vbproj"} or name == "global.json" or f.suffix == ".sln":
             caps.has_dotnet = True
         if name == "mix.exs":
@@ -697,8 +753,12 @@ def _scan_repo_capabilities(
 
         if name == "Cargo.toml":
             caps.has_rust = True
-            bin_name, cargo_deps = _parse_cargo_toml(f)
-            if rel.parent == Path(".") or caps.rust_bin_name is None:
+            bin_name, has_bin, cargo_deps = _parse_cargo_toml(f)
+            if has_bin and (rel.parent == Path(".") or not caps.rust_has_bin):
+                caps.rust_has_bin = True
+                caps.rust_bin_name = bin_name
+                caps.rust_workdir = "." if rel.parent == Path(".") else rel.parent.as_posix()
+            elif not caps.rust_has_bin and (rel.parent == Path(".") or caps.rust_bin_name is None):
                 caps.rust_bin_name = bin_name
             caps.rust_deps.update(cargo_deps)
             if cargo_deps & {"actix-web", "axum", "rocket", "warp", "tide", "poem", "hyper", "salvo"}:
@@ -845,6 +905,9 @@ def _scan_repo_capabilities(
             caps.node_has_build,
             caps.node_root_has_build,
         ) = _detect_node_setup(repo_dir, pkg_path, pkg_data)
+
+    if non_mobile_java or (mobile_java and not caps.has_node and not caps.has_python and not caps.has_go and not caps.has_rust):
+        caps.has_java = True
 
     caps.runtime_versions = _detect_runtime_versions(repo_dir)
     return caps

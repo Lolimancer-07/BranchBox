@@ -45,6 +45,7 @@ from app.schemas import (
 )
 from app.services.backing_services import detect_backing_requirements
 from app.services.build_scheduler import (
+    PRIORITY_BACKGROUND,
     PRIORITY_COMPARE,
     PRIORITY_INTERACTIVE,
     PRIORITY_RESTART,
@@ -91,7 +92,7 @@ from app.services.health_prober import (
     upstream_port_redis_key,
 )
 from app.services.rate_limiter import ACTIVE_INSTANCES_SET_KEY
-from app.services.repo_cache import clone_with_mirror_cache
+from app.services.repo_cache import fast_clone_with_mirror_cache
 from app.services.sandbox_manager import SandboxManager, SandboxStartupError
 from app.services.stream_service import (
     StreamService,
@@ -1114,8 +1115,30 @@ class SessionOrchestrator:
                     telemetry_out=telemetry_out,
                 )
             except BuildError as exc:
+                err_lower = str(exc).lower()
+                is_base_image_err = any(
+                    tok in err_lower
+                    for tok in (
+                        "failed to resolve source metadata",
+                        "manifest",
+                        "pull access denied",
+                        "connection refused",
+                    )
+                ) or (
+                    ("not found" in err_lower or "registry" in err_lower)
+                    and "did not complete successfully" not in err_lower
+                    and "exit code: 127" not in err_lower
+                )
+                if not is_base_image_err:
+                    raise
                 prewarmed = await asyncio.to_thread(select_prewarmed_base_image, stack, self.docker)
-                if prewarmed is None:
+                if cache_registry.strip() and (
+                    "manifest" in err_lower or "not found" in err_lower or "registry" in err_lower
+                ):
+                    from app.services.builder import PREWARMED_BASE_POLYGLOT, mark_worker_prewarmed_unavailable
+
+                    mark_worker_prewarmed_unavailable(cache_registry, PREWARMED_BASE_POLYGLOT)
+                elif prewarmed is None and not cache_registry.strip():
                     raise
                 await sys_log(
                     f"[polyglot] Pre-warmed build failed ({exc}); retrying cold Python {stack.python_version_hint} build..."
@@ -1215,13 +1238,14 @@ class SessionOrchestrator:
         cache_registry: str = "",
         cache_key: str = "",
         telemetry_out: dict[str, Any] | None = None,
+        build_public_env: dict[str, str] | None = None,
     ) -> tuple[DetectedStack, dict[str, str], dict[str, str], str | None]:
         try:
             await self._build_single_stack(
                 clone_dir=clone_dir,
                 img_name=img_name,
                 stack=stack,
-                public_env=public_env,
+                public_env=build_public_env if build_public_env is not None else public_env,
                 build_log=build_log,
                 sys_log=sys_log,
                 cache_registry=cache_registry,
@@ -1271,7 +1295,60 @@ class SessionOrchestrator:
                     telemetry_out=telemetry_out,
                 )
 
-            # 2. If recipe or polyglot failed, fall back to Nixpacks (primary web dir or repo root)
+            # 2. If recipe or polyglot failed, try fast Node standard build before falling back to Nixpacks
+            if stack.mode == "polyglot_supervisor" and stack.has_node:
+                node_web_svc = next((s for s in stack.services if s.kind == "node_web"), None)
+                if node_web_svc is not None:
+                    node_only_stack = stack.model_copy(
+                        update={
+                            "mode": "nixpacks",
+                            "has_python": False,
+                            "has_c": False,
+                            "has_mosquitto": False,
+                            "has_ml": False,
+                            "has_go": False,
+                            "has_rust": False,
+                            "python_requirements_files": [],
+                            "inferred_python_packages": [],
+                            "primary_web_port": 3000,
+                            "secondary_http_port": None,
+                            "secondary_ws_port": None,
+                            "mqtt_ws_port": None,
+                            "services": [node_web_svc.model_copy(update={"port": 3000, "is_primary_web": True})],
+                        }
+                    )
+                    if can_use_fast_standard(clone_dir, node_only_stack):
+                        await sys_log(
+                            f"[polyglot_supervisor] Build failed ({primary_exc}); trying fast Node.js fallback..."
+                        )
+                        fb_std_stack, secondary_urls, public_env, ws_url = await self._sync_stack_state(
+                            session_id=session_id,
+                            instance_id=instance_id,
+                            branch_slug=branch_slug,
+                            stack=node_only_stack,
+                            hydrated_vars=hydrated_vars,
+                        )
+                        try:
+                            await build_fast_standard_image(
+                                clone_dir=clone_dir,
+                                image_name=img_name,
+                                stack=fb_std_stack,
+                                start_cmd=node_web_svc.cmd,
+                                docker_buildkit=self.settings.docker_buildkit,
+                                log_cb=build_log,
+                                timeout_seconds=self.settings.build_timeout_seconds,
+                                docker_client=self.docker,
+                                build_worker_url=self.settings.build_worker_url,
+                                build_worker_token=self.settings.build_worker_token,
+                                require_build_worker=self.settings.require_build_worker,
+                                cache_registry=cache_registry,
+                                cache_key=cache_key,
+                                telemetry_out=telemetry_out,
+                            )
+                            return fb_std_stack, secondary_urls, public_env, ws_url
+                        except BuildError as fast_fb_exc:
+                            primary_exc = fast_fb_exc
+
             if stack.mode in {"recipe", "polyglot_supervisor"}:
                 await sys_log(
                     f"[{stack.mode}] Build failed ({primary_exc}); falling back to Nixpacks..."
@@ -1444,7 +1521,7 @@ class SessionOrchestrator:
             await self._mutate_instance(session_id, instance_id, status="cloning")
             await sys_log(f"[branchbox] Stage: cloning {session.owner}/{session.repo_name} ({branch_name})")
             with timer.measure("clone"):
-                commit_sha, clone_cache_hit = await clone_with_mirror_cache(
+                commit_sha, clone_cache_hit = await fast_clone_with_mirror_cache(
                     clone_url=session.repo_url,
                     branch=branch_name,
                     dest_dir=clone_dir,
@@ -1454,6 +1531,7 @@ class SessionOrchestrator:
                     token=session_token,
                     enabled=self.settings.git_mirror_cache_enabled,
                     timeout_seconds=self.settings.clone_timeout_seconds,
+                    fetch_cooldown_seconds=self.settings.git_mirror_fetch_cooldown_seconds,
                 )
             overrides = self._session_overrides.get(session_id)
             if overrides and (overrides.allow_submodules or overrides.allow_lfs):
@@ -1526,11 +1604,20 @@ class SessionOrchestrator:
                 )
             secondary_urls, public_env = self.sandbox_manager.compute_secondary_routes(branch_slug, stack)
             ws_url = secondary_urls.get("ws") or secondary_urls.get("mqtt_ws")
+            build_public_env, _ = self.sandbox_manager.build_placeholder_public_env(public_env, stack)
             build_key = compute_build_key(
                 canonical_repo_url=session.repo_url,
                 commit_sha=commit_sha,
                 stack=stack,
-                public_env=public_env,
+                public_env=build_public_env,
+                owner_id=session.owner_id,
+                is_private=bool(session_token.strip()),
+            )
+            layer_cache_key = compute_build_key(
+                canonical_repo_url=session.repo_url,
+                commit_sha="shared-layers",
+                stack=stack,
+                public_env={},
                 owner_id=session.owner_id,
                 is_private=bool(session_token.strip()),
             )
@@ -1604,8 +1691,9 @@ class SessionOrchestrator:
                         build_log=build_log,
                         sys_log=sys_log,
                         cache_registry=cache_registry,
-                        cache_key=build_key,
+                        cache_key=layer_cache_key,
                         telemetry_out=build_telemetry,
+                        build_public_env=build_public_env,
                     )
 
                 with timer.measure("build"):
@@ -2765,3 +2853,95 @@ class SessionOrchestrator:
             idle_ttl_minutes=self.settings.sandbox_idle_ttl_minutes,
             extended_count=session.extended_count,
         )
+
+    async def prebuild_repo_branch(
+        self,
+        *,
+        repo_url: str,
+        branch: str,
+        preset_id: str = "preset",
+    ) -> tuple[str, bool]:
+        """Clone a public preset branch and warm its build-cache image at background priority."""
+        parsed = resolve_clone_source(
+            repo_url,
+            self.settings.sandbox_base_dir,
+            allow_local_fixtures=self.settings.allow_local_fixtures,
+        )
+        canonical_url = parsed.canonical_url
+        warm_id = f"warm-{preset_id}-{secrets.token_hex(4)}"
+        clone_dir = self.sandbox_manager.branch_clone_dir("_warm_pool", warm_id)
+        img_name = self.sandbox_manager.image_name(warm_id)
+        cache_registry = self.settings.build_cache_registry.strip()
+
+        async def _noop_log(_line: str) -> None:
+            return None
+
+        try:
+            commit_sha, _ = await fast_clone_with_mirror_cache(
+                clone_url=canonical_url,
+                branch=branch,
+                dest_dir=clone_dir,
+                cache_dir=self.settings.git_mirror_cache_dir,
+                owner_scope="system:warm-pool",
+                log_cb=_noop_log,
+                token="",
+                enabled=self.settings.git_mirror_cache_enabled,
+                timeout_seconds=self.settings.clone_timeout_seconds,
+                fetch_cooldown_seconds=self.settings.git_mirror_fetch_cooldown_seconds,
+            )
+            hydration = await asyncio.to_thread(hydrate_env_file, clone_dir, write_file=False)
+            runtime_hydrated_vars = dict(hydration.hydrated_vars)
+            stack = await asyncio.to_thread(detect_stack, clone_dir)
+            if runtime_hydrated_vars:
+                stack = stack.model_copy(
+                    update={
+                        "has_env_example": True,
+                        "hydrated_env_keys": sorted(runtime_hydrated_vars.keys()),
+                    }
+                )
+            branch_slug = build_sandbox_slug(branch, parsed.repo, warm_id)
+            _, real_public_env = self.sandbox_manager.compute_secondary_routes(branch_slug, stack)
+            build_public_env, _ = self.sandbox_manager.build_placeholder_public_env(real_public_env, stack)
+            build_key = compute_build_key(
+                canonical_repo_url=canonical_url,
+                commit_sha=commit_sha,
+                stack=stack,
+                public_env=build_public_env,
+                owner_id="system:warm-pool",
+                is_private=False,
+            )
+            layer_cache_key = compute_build_key(
+                canonical_repo_url=canonical_url,
+                commit_sha="shared-layers",
+                stack=stack,
+                public_env={},
+                owner_id="system:warm-pool",
+                is_private=False,
+            )
+
+            async def _build_warm() -> None:
+                await self._build_single_stack(
+                    clone_dir=clone_dir,
+                    img_name=img_name,
+                    stack=stack,
+                    public_env=build_public_env,
+                    build_log=_noop_log,
+                    sys_log=_noop_log,
+                    cache_registry=cache_registry,
+                    cache_key=layer_cache_key,
+                )
+
+            async with self.build_scheduler.slot(f"warm:{preset_id}", priority=PRIORITY_BACKGROUND):
+                cache_hit, _ = await self.build_coordinator.execute_or_reuse(
+                    build_key=build_key,
+                    instance_id=warm_id,
+                    instance_img_name=img_name,
+                    build_fn=_build_warm,
+                    log_cb=_noop_log,
+                    dedupe_enabled=self.settings.build_dedupe_enabled,
+                )
+            return build_key, cache_hit
+        finally:
+            await self.build_coordinator.release_instance_refs(warm_id)
+            await self.sandbox_manager.remove_image_if_exists(img_name)
+            await asyncio.to_thread(shutil.rmtree, clone_dir, True)

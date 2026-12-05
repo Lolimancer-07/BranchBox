@@ -139,6 +139,8 @@ services:
     image: registry:2
     container_name: branchbox-registry
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:5000:5000"
     environment:
       REGISTRY_STORAGE_DELETE_ENABLED: "true"
       REGISTRY_LOG_LEVEL: warn
@@ -146,6 +148,7 @@ services:
       - registry-data:/var/lib/registry
     networks:
       - branchbox-build-sandbox
+      - branchbox-egress-net
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5000/v2/ >/dev/null || exit 1"]
       interval: 10s
@@ -171,6 +174,7 @@ services:
       DOCKER_PROXY_URL: http://docker-proxy:2375
       BUILD_EGRESS_PROXY_URL: http://build-egress-proxy:3128
       BUILD_CACHE_REGISTRY: ${BUILD_CACHE_REGISTRY:-registry:5000}
+      DOCKER_PULL_REGISTRY: ${DOCKER_PULL_REGISTRY:-127.0.0.1:5000}
       BUILD_WORKER_TOKEN: ${BUILD_WORKER_TOKEN:-branchbox-dev-build-token}
       BUILD_WORKER_HOST: 0.0.0.0
       BUILD_WORKER_PORT: 8090
@@ -216,7 +220,7 @@ services:
       SANDBOX_MAX_LIFETIME_MINUTES: ${SANDBOX_MAX_LIFETIME_MINUTES:-60}
       SANDBOX_BASE_DIR: ${SANDBOX_BASE_DIR:-/tmp/branchbox-sandboxes}
       SANDBOX_MEM_LIMIT: ${SANDBOX_MEM_LIMIT:-512m}
-      SANDBOX_NANO_CPUS: ${SANDBOX_NANO_CPUS:-500000000}
+      SANDBOX_NANO_CPUS: ${SANDBOX_NANO_CPUS:-1000000000}
       SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT:-256}
       LARGE_MEM_LIMIT: ${LARGE_MEM_LIMIT:-2g}
       POLYGLOT_ML_MEM_LIMIT: ${POLYGLOT_ML_MEM_LIMIT:-3g}
@@ -258,11 +262,13 @@ services:
       GIT_MIRROR_CACHE_ENABLED: ${GIT_MIRROR_CACHE_ENABLED:-true}
       GIT_MIRROR_CACHE_DIR: ${GIT_MIRROR_CACHE_DIR:-/tmp/branchbox-git-cache}
       GIT_MIRROR_TTL_SECONDS: ${GIT_MIRROR_TTL_SECONDS:-3600}
+      GIT_MIRROR_FETCH_COOLDOWN_SECONDS: ${GIT_MIRROR_FETCH_COOLDOWN_SECONDS:-0}
+      CACHE_IMAGE_TTL_SECONDS: ${CACHE_IMAGE_TTL_SECONDS:-1800}
       PREFLIGHT_CACHE_TTL_SECONDS: ${PREFLIGHT_CACHE_TTL_SECONDS:-600}
       BUILD_LOCK_TTL_SECONDS: ${BUILD_LOCK_TTL_SECONDS:-900}
       PER_SESSION_BUILD_CONCURRENCY: ${PER_SESSION_BUILD_CONCURRENCY:-2}
-      WARM_POOL_ENABLED: ${WARM_POOL_ENABLED:-false}
-      WARM_POOL_TARGET_COUNT: ${WARM_POOL_TARGET_COUNT:-1}
+      WARM_POOL_ENABLED: ${WARM_POOL_ENABLED:-true}
+      WARM_POOL_TARGET_COUNT: ${WARM_POOL_TARGET_COUNT:-2}
       PRIVATE_REPOS_ENABLED: ${PRIVATE_REPOS_ENABLED:-true}
       PERF_BUDGET_ENFORCEMENT: ${PERF_BUDGET_ENFORCEMENT:-false}
       EGRESS_ECOSYSTEM_SCOPING: ${EGRESS_ECOSYSTEM_SCOPING:-false}
@@ -283,7 +289,7 @@ services:
       ORCHESTRATOR_PORT: ${ORCHESTRATOR_PORT:-8000}
       TAP_IMAGE: ${TAP_IMAGE:-branchbox-tap:latest}
       TAP_MEM_LIMIT: ${TAP_MEM_LIMIT:-192m}
-      TAP_NANO_CPUS: ${TAP_NANO_CPUS:-200000000}
+      TAP_NANO_CPUS: ${TAP_NANO_CPUS:-1000000000}
       TAP_PIDS_LIMIT: ${TAP_PIDS_LIMIT:-64}
       TAP_MAX_CAPTURE_BYTES: ${TAP_MAX_CAPTURE_BYTES:-65536}
       CORRELATION_WINDOW_MS: ${CORRELATION_WINDOW_MS:-2500}
@@ -291,6 +297,7 @@ services:
       - "${BIND_ADDR:-127.0.0.1}:${ORCHESTRATOR_PORT:-8000}:8000"
     volumes:
       - /tmp/branchbox-sandboxes:/tmp/branchbox-sandboxes
+      - git-cache-data:/tmp/branchbox-git-cache
     networks:
       - branchbox-net
       - branchbox-build-ctrl
@@ -351,3 +358,4 @@ services:
 volumes:
   buildkit-data:
   registry-data:
+  git-cache-data:

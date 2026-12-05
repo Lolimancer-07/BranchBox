@@ -335,6 +335,7 @@ export function BranchPreviewPane({
       <ServiceStatusBar
         mode={instance.mode}
         resourceProfile={instance.resource_profile}
+        securityPosture={instance.security_posture}
         detectedStack={instance.detected_stack}
         services={instance.services}
         secondaryUrls={instance.secondary_urls}

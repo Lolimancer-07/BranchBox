@@ -71,6 +71,10 @@ def test_docker_proxy_rejects_dangerous_container_configs() -> None:
     async def fake_unix_get(path_only: str):
         if "branchbox-app-abc-0" in path_only:
             return 200, {"Config": {"Labels": {"branchbox.managed": "true"}}}
+        if "sha256:bbimg" in path_only or "sha256%3Abbimg" in path_only:
+            return 200, {"RepoTags": ["branchbox-cache-123:latest"]}
+        if "sha256:hostimg" in path_only or "sha256%3Ahostimg" in path_only:
+            return 200, {"RepoTags": ["ubuntu:24.04"]}
         return 200, {"Config": {"Labels": {}}}
 
     original_get = docker_proxy._unix_json_get
@@ -82,6 +86,62 @@ def test_docker_proxy_rejects_dangerous_container_configs() -> None:
         assert asyncio.run(docker_proxy.authorize_request("POST", "/containers/branchbox-app-abc-0/start", b""))[0]
         assert asyncio.run(docker_proxy.authorize_request("POST", "/containers/create", json.dumps(valid_payload).encode()))[0]
         assert asyncio.run(docker_proxy.authorize_request("POST", "/images/load", b""))[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/v1.47/images/branchbox-sandbox-abc-0:latest/tag?repo=branchbox-cache-key1&tag=latest",
+                b"",
+            )
+        )[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/v1.47/images/sha256%3Abbimg/tag?repo=branchbox-sandbox-xyz&tag=latest",
+                b"",
+            )
+        )[0]
+        assert not asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/v1.47/images/sha256:hostimg/tag?repo=branchbox-sandbox-xyz&tag=latest",
+                b"",
+            )
+        )[0]
+        assert not asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/v1.47/images/branchbox-sandbox-abc-0:latest/tag?repo=malicious-image&tag=latest",
+                b"",
+            )
+        )[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/images/create?fromImage=127.0.0.1:5000/branchbox/builds&tag=branchbox-abc-0",
+                b"",
+            )
+        )[0]
+        assert not asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/images/create?fromImage=ubuntu&tag=24.04",
+                b"",
+            )
+        )[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/v1.47/images/127.0.0.1:5000/branchbox/builds:branchbox-abc-0/tag?repo=branchbox-abc-0&tag=latest",
+                b"",
+            )
+        )[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "DELETE",
+                "/v1.47/images/127.0.0.1:5000/branchbox/builds:branchbox-abc-0",
+                b"",
+            )
+        )[0]
         assert asyncio.run(docker_proxy.authorize_request("DELETE", "/images/branchbox-sandbox-abc-0", b""))[0]
     finally:
         docker_proxy._unix_json_get = original_get

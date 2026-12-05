@@ -110,6 +110,12 @@ class Settings(BaseSettings):
         alias="GIT_MIRROR_CACHE_DIR",
     )
     git_mirror_ttl_seconds: int = Field(default=3600, ge=60, alias="GIT_MIRROR_TTL_SECONDS")
+    git_mirror_fetch_cooldown_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        alias="GIT_MIRROR_FETCH_COOLDOWN_SECONDS",
+    )
+    cache_image_ttl_seconds: int = Field(default=1800, ge=0, alias="CACHE_IMAGE_TTL_SECONDS")
     preflight_cache_ttl_seconds: int = Field(default=600, ge=30, alias="PREFLIGHT_CACHE_TTL_SECONDS")
     build_lock_ttl_seconds: int = Field(default=900, ge=60, alias="BUILD_LOCK_TTL_SECONDS")
     per_session_build_concurrency: int = Field(default=2, ge=1, le=8, alias="PER_SESSION_BUILD_CONCURRENCY")
@@ -122,7 +128,7 @@ class Settings(BaseSettings):
     max_lfs_bytes: int = Field(default=100 * 1024 * 1024, ge=0, alias="MAX_LFS_BYTES")
 
     small_mem_limit: str = Field(default="256m", alias="SMALL_MEM_LIMIT")
-    small_nano_cpus: int = Field(default=250_000_000, ge=50_000_000, alias="SMALL_NANO_CPUS")
+    small_nano_cpus: int = Field(default=500_000_000, ge=50_000_000, alias="SMALL_NANO_CPUS")
     small_pids_limit: int = Field(default=128, ge=32, alias="SMALL_PIDS_LIMIT")
 
     large_mem_limit: str = Field(default="1g", alias="LARGE_MEM_LIMIT")
@@ -174,7 +180,7 @@ class Settings(BaseSettings):
 
     # Standard profile (single Node/Python web app)
     sandbox_mem_limit: str = Field(default="512m", alias="SANDBOX_MEM_LIMIT")
-    sandbox_nano_cpus: int = Field(default=500_000_000, ge=100_000_000, alias="SANDBOX_NANO_CPUS")
+    sandbox_nano_cpus: int = Field(default=1_000_000_000, ge=100_000_000, alias="SANDBOX_NANO_CPUS")
     sandbox_pids_limit: int = Field(default=256, ge=32, alias="SANDBOX_PIDS_LIMIT")
 
     # Polyglot / ML profile (TensorFlow, PyTorch, or 3+ concurrent services)
@@ -266,7 +272,7 @@ class Settings(BaseSettings):
     # Tap sidecar & Live Runtime Diffing Engine
     tap_image: str = Field(default="branchbox-tap:latest", alias="TAP_IMAGE")
     tap_mem_limit: str = Field(default="192m", alias="TAP_MEM_LIMIT")
-    tap_nano_cpus: int = Field(default=200_000_000, ge=50_000_000, alias="TAP_NANO_CPUS")
+    tap_nano_cpus: int = Field(default=1_000_000_000, ge=50_000_000, alias="TAP_NANO_CPUS")
     tap_pids_limit: int = Field(default=64, ge=16, alias="TAP_PIDS_LIMIT")
     tap_max_capture_bytes: int = Field(default=65536, ge=1024, alias="TAP_MAX_CAPTURE_BYTES")
     tap_stream_maxlen: int = Field(default=500, ge=50, alias="TAP_STREAM_MAXLEN")
@@ -348,6 +354,9 @@ class Settings(BaseSettings):
 
         if self.public_scheme == "https" and self.traefik_proxy_url.strip() == "http://traefik:80":
             self.traefik_proxy_url = "https://traefik:443"
+
+        if self.sandbox_base_dir.exists() and not os.access(self.sandbox_base_dir, os.W_OK):
+            self.sandbox_base_dir = Path("/tmp/branchbox-work")
         return self
 
     @property

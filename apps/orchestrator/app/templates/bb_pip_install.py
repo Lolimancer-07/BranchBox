@@ -69,25 +69,45 @@ def _unpin_spec(spec: str) -> str | None:
     return None
 
 
+def _install_specs_resilient(specs: list[str], *, label: str) -> None:
+    """Install specs via fast uv resolution, relaxing strict pins before per-package fallback."""
+    unpinned_batch = [(_unpin_spec(spec) or spec) for spec in specs]
+    if unpinned_batch != specs:
+        print(
+            f"[branchbox] WARN: strict pins in {label} conflicted; retrying cohesively via uv with relaxed pins...",
+            flush=True,
+        )
+        if _run_uv_pip(unpinned_batch) == 0:
+            return
+
+    print(
+        f"[branchbox] WARN: batch uv install failed for {label}; installing packages resiliently...",
+        flush=True,
+    )
+    for spec in specs:
+        if _run_uv_pip([spec]) == 0:
+            continue
+        unpinned = _unpin_spec(spec)
+        if unpinned and unpinned != spec:
+            print(f"[branchbox] WARN: relaxing '{spec}' -> '{unpinned}'", flush=True)
+            if _run_uv_pip([unpinned]) == 0:
+                continue
+        if _run_pip([spec]) == 0:
+            continue
+        if unpinned and unpinned != spec and _run_pip([unpinned]) == 0:
+            continue
+        print(f"[branchbox] WARN: skipped incompatible requirement '{spec}'", flush=True)
+
+
 def install_requirements_file(req_file: Path) -> None:
     if not req_file.is_file():
         return
     if _run_uv_pip(["-r", str(req_file)]) == 0:
         return
-    if _run_pip(["-r", str(req_file)]) == 0:
-        return
-
-    print(f"[branchbox] WARN: strict pip install failed for {req_file}; retrying resiliently...", flush=True)
     specs = _parse_requirements(req_file)
-    for spec in specs:
-        if _run_pip([spec]) == 0:
-            continue
-        unpinned = _unpin_spec(spec)
-        if unpinned and unpinned != spec:
-            print(f"[branchbox] WARN: relaxing '{spec}' -> '{unpinned}'", flush=True)
-            if _run_pip([unpinned]) == 0:
-                continue
-        print(f"[branchbox] WARN: skipped incompatible requirement '{spec}'", flush=True)
+    if not specs:
+        return
+    _install_specs_resilient(specs, label=str(req_file))
 
 
 def install_packages(pkgs: list[str]) -> None:
@@ -96,15 +116,7 @@ def install_packages(pkgs: list[str]) -> None:
         return
     if _run_uv_pip(clean) == 0:
         return
-    if _run_pip(clean) == 0:
-        return
-    for spec in clean:
-        if _run_pip([spec]) == 0:
-            continue
-        unpinned = _unpin_spec(spec)
-        if unpinned and unpinned != spec and _run_pip([unpinned]) == 0:
-            continue
-        print(f"[branchbox] WARN: skipped incompatible package '{spec}'", flush=True)
+    _install_specs_resilient(clean, label="inferred packages")
 
 
 def install_from_pyproject(pp_dir: Path) -> None:
