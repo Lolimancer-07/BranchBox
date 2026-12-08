@@ -43,7 +43,7 @@ COPY {{ static_copy_src }} /usr/share/nginx/html/
 RUN chmod -R a+rX /usr/share/nginx/html /etc/nginx
 
 EXPOSE 3000
-
+LABEL branchbox.mode="static_html"
 USER nginx
 ENTRYPOINT []
 CMD ["nginx", "-g", "daemon off;"]

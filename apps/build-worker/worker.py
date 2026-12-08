@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,8 +18,42 @@ from aiohttp import ClientSession, ClientTimeout, web
 
 _SAFE_REGISTRY_RE = re.compile(r"^[a-zA-Z0-9._-]+(?::\d{1,5})?$")
 _SAFE_CACHE_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
+_ALLOWED_EXPORT_COMPRESSIONS = frozenset({"uncompressed", "gzip", "estargz", "zstd"})
+_ALLOWED_CACHE_MODES = frozenset({"min", "max"})
+_logger = logging.getLogger("branchbox.build_worker")
+
+
+def _normalize_export_compression(raw: str | None) -> str:
+    mode = (raw or "").strip().lower()
+    if not mode:
+        return "uncompressed"
+    if mode not in _ALLOWED_EXPORT_COMPRESSIONS:
+        _logger.warning(
+            "Unsupported BUILDKIT_EXPORT_COMPRESSION=%r; falling back to 'uncompressed'.",
+            raw,
+        )
+        return "uncompressed"
+    return mode
+
+
+def _normalize_cache_mode(raw: str | None) -> str:
+    mode = (raw or "").strip().lower()
+    if not mode:
+        return "min"
+    if mode not in _ALLOWED_CACHE_MODES:
+        _logger.warning(
+            "Unsupported BUILDKIT_EXPORT_CACHE_MODE=%r; falling back to 'min'.",
+            raw,
+        )
+        return "min"
+    return mode
+
+
 BUILD_CACHE_REGISTRY = os.environ.get("BUILD_CACHE_REGISTRY", "").strip()
+BUILDKIT_IMPORT_CACHE = os.environ.get("BUILDKIT_IMPORT_CACHE", "true").strip().lower() in {"1", "true", "yes"}
 BUILDKIT_EXPORT_CACHE = os.environ.get("BUILDKIT_EXPORT_CACHE", "false").strip().lower() in {"1", "true", "yes"}
+BUILDKIT_EXPORT_CACHE_MODE = _normalize_cache_mode(os.environ.get("BUILDKIT_EXPORT_CACHE_MODE"))
+BUILDKIT_EXPORT_COMPRESSION = _normalize_export_compression(os.environ.get("BUILDKIT_EXPORT_COMPRESSION"))
 DOCKER_PULL_REGISTRY = os.environ.get("DOCKER_PULL_REGISTRY", "").strip()
 
 BUILDKIT_ADDR = os.environ.get("BUILDKIT_ADDR", "tcp://buildkitd:1234")
@@ -114,6 +149,54 @@ async def _registry_has_manifest(registry_host: str, image_path: str, tag: str =
         return False
 
 
+def _build_registry_output_spec(
+    ref: str,
+    *,
+    compression: str | None = None,
+    registry_insecure: bool = True,
+) -> str:
+    """Build `buildctl --output` spec for local registry pushes.
+
+    Omit `force-compression=true` with `uncompressed` so BuildKit keeps cached
+    base layer digests intact while exporting new layers uncompressed.
+    """
+    comp = _normalize_export_compression(BUILDKIT_EXPORT_COMPRESSION if compression is None else compression)
+    parts = [f"type=image,name={ref},push=true"]
+    if registry_insecure:
+        parts.append("registry.insecure=true")
+    parts.append(f"compression={comp}")
+    if comp == "zstd":
+        parts.append("compression-level=1")
+    return ",".join(parts)
+
+
+def _build_registry_cache_import_spec(
+    cache_ref: str,
+    *,
+    registry_insecure: bool = True,
+) -> str:
+    """Build `buildctl --import-cache` spec for local registry cache reuse."""
+    parts = [f"type=registry,ref={cache_ref}"]
+    if registry_insecure:
+        parts.append("registry.insecure=true")
+    return ",".join(parts)
+
+
+def _build_registry_cache_export_spec(
+    cache_ref: str,
+    *,
+    mode: str | None = None,
+    registry_insecure: bool = True,
+) -> str:
+    """Build best-effort `buildctl --export-cache` spec compatible with `registry:2`."""
+    effective_mode = _normalize_cache_mode(BUILDKIT_EXPORT_CACHE_MODE if mode is None else mode)
+    parts = [f"type=registry,ref={cache_ref}", f"mode={effective_mode}"]
+    if registry_insecure:
+        parts.append("registry.insecure=true")
+    parts.append("ignore-error=true")
+    return ",".join(parts)
+
+
 async def _delete_ephemeral_registry_manifest(registry_host: str, image_path: str, tag: str) -> None:
     try:
         accept = (
@@ -134,9 +217,7 @@ async def _delete_ephemeral_registry_manifest(registry_host: str, image_path: st
                     ):
                         pass
     except Exception as exc:
-        import logging
-
-        logging.getLogger("branchbox.build_worker").debug("Manifest cleanup skipped: %s", exc)
+        _logger.debug("Manifest cleanup skipped: %s", exc)
 
 
 async def _pull_and_retag_from_registry(
@@ -178,22 +259,54 @@ async def handle_health(_request: web.Request) -> web.Response:
 
 
 _NIXPACKS_CACHE_ID_RE = re.compile(r"(--mount=type=cache,)id=[^,\s]+,")
+_NIXPACKS_NIX_GC_RE = re.compile(r"\s*&&\s*nix-collect-garbage(?:\s+-d)?")
 _NIXPACKS_NIX_ENV_RE = re.compile(r"^RUN\s+(nix-env\s+-if\s+.*)$", re.MULTILINE)
+_NIXPACKS_APT_RE = re.compile(r"^RUN\s+((?:sudo\s+)?apt-get\s+update\b.*)$", re.MULTILINE)
+_NIX_NPM_CI_RE = re.compile(r"\bnpm\s+ci\b")
+_NIX_PNPM_FROZEN_RE = re.compile(r"\bpnpm\s+(?:install|i)\s+--frozen-lockfile\b")
+_NIX_YARN_FROZEN_RE = re.compile(r"\byarn\s+install\s+--frozen-lockfile\b")
 
 
-def _optimize_nixpacks_dockerfile(dockerfile_path: Path) -> None:
-    """Share BuildKit cache mounts across temp dirs and cache Nix tarballs/store fetches."""
+def _optimize_nixpacks_dockerfile(
+    dockerfile_path: Path,
+    *,
+    relaxed_node_install: bool = False,
+    node_max_old_space_mb: int | None = None,
+) -> None:
+    """Share BuildKit cache mounts across temp dirs and cache Nix/apt fetches."""
     try:
         raw = dockerfile_path.read_text(encoding="utf-8")
     except OSError:
         return
     updated = _NIXPACKS_CACHE_ID_RE.sub(r"\1", raw)
-    if "--mount=type=cache,target=/root/.cache/nix" not in updated:
+    updated = _NIXPACKS_NIX_GC_RE.sub("", updated)
+    if "target=/root/.cache/nix" not in updated:
         updated = _NIXPACKS_NIX_ENV_RE.sub(
             r"RUN --mount=type=cache,target=/root/.cache/nix \1",
             updated,
             count=1,
         )
+    if "target=/var/cache/apt" not in updated:
+        updated = _NIXPACKS_APT_RE.sub(
+            r"RUN --mount=type=cache,id=bb-apt-cache,target=/var/cache/apt,sharing=locked "
+            r"--mount=type=cache,id=bb-apt-lib,target=/var/lib/apt,sharing=locked "
+            r"(sudo rm -f /etc/apt/apt.conf.d/docker-clean || rm -f /etc/apt/apt.conf.d/docker-clean || true) && \1",
+            updated,
+        )
+    if relaxed_node_install:
+        updated = _NIX_PNPM_FROZEN_RE.sub("pnpm install --no-frozen-lockfile", updated)
+        updated = _NIX_NPM_CI_RE.sub("npm install --legacy-peer-deps", updated)
+        updated = _NIX_YARN_FROZEN_RE.sub("yarn install", updated)
+    if node_max_old_space_mb is not None and "NODE_OPTIONS=" not in updated:
+        env_line = (
+            f'ENV NODE_OPTIONS="--max-old-space-size={int(node_max_old_space_mb)}" '
+            f'NEXT_TELEMETRY_DISABLED=1\n'
+        )
+        run_idx = updated.find("\nRUN ")
+        if run_idx != -1:
+            updated = updated[: run_idx + 1] + env_line + updated[run_idx + 1 :]
+        else:
+            updated = updated + ("\n" if not updated.endswith("\n") else "") + env_line
     if updated != raw:
         dockerfile_path.write_text(updated, encoding="utf-8")
 
@@ -323,18 +436,12 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             elif prewarmed_tag and _SAFE_CACHE_KEY_RE.match(prewarmed_tag.replace(":", "_")):
                 repo_slug = prewarmed_tag.split(":", 1)[0].replace(":", "/")
                 has_base = await _registry_has_manifest(cache_registry, f"branchbox/{repo_slug}", "latest")
-                if has_base:
-                    await resp.write(
-                        (
-                            json.dumps(
-                                {
-                                    "type": "log",
-                                    "line": f"[registry] Resolved cached base image {cache_registry}/branchbox/{repo_slug}:latest",
-                                }
-                            )
-                            + "\n"
-                        ).encode()
-                    )
+                base_msg = (
+                    f"[registry] Resolved cached base image {cache_registry}/branchbox/{repo_slug}:latest"
+                    if has_base
+                    else f"[registry] Pre-warmed base image {cache_registry}/branchbox/{repo_slug}:latest not yet in registry; cold fallback may apply."
+                )
+                await resp.write((json.dumps({"type": "log", "line": base_msg}) + "\n").encode())
 
         env = os.environ.copy()
         env["BUILDKIT_HOST"] = BUILDKIT_ADDR
@@ -343,6 +450,9 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
         dockerfile_name = dockerfile_rel
 
         if mode == "nixpacks":
+            raw_heap_mb = meta.get("node_max_old_space_mb")
+            heap_mb = int(raw_heap_mb) if isinstance(raw_heap_mb, (int, float)) else None
+            relaxed_node_install = bool(meta.get("relaxed_node_install"))
             nix_cmd = [
                 "nixpacks",
                 "build",
@@ -356,6 +466,15 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
                 "--env",
                 "NIXPACKS_NODE_VERSION=22",
             ]
+            if heap_mb is not None:
+                nix_cmd.extend(
+                    [
+                        "--env",
+                        f"NODE_OPTIONS=--max-old-space-size={heap_mb}",
+                        "--env",
+                        "NEXT_TELEMETRY_DISABLED=1",
+                    ]
+                )
             if meta.get("nix_build_cmd"):
                 nix_cmd.extend(["--build-cmd", str(meta["nix_build_cmd"])])
             if meta.get("nix_start_cmd"):
@@ -369,7 +488,12 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
                 return resp
             dockerfile_dir = context_dir / ".nixpacks"
             dockerfile_name = "Dockerfile"
-            await asyncio.to_thread(_optimize_nixpacks_dockerfile, dockerfile_dir / dockerfile_name)
+            await asyncio.to_thread(
+                _optimize_nixpacks_dockerfile,
+                dockerfile_dir / dockerfile_name,
+                relaxed_node_install=relaxed_node_install,
+                node_max_old_space_mb=heap_mb,
+            )
         else:
             df_full = (context_dir / dockerfile_rel).resolve()
             if not df_full.is_relative_to(context_dir.resolve()) or not df_full.is_file():
@@ -416,21 +540,22 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             base_buildctl_cmd.extend(["--secret", f"id={sec_id},src={sec_path}"])
 
         registry_cache_used = False
+        export_cache = BUILDKIT_EXPORT_CACHE or bool(meta.get("export_cache"))
         if registry_ok and cache_key and _SAFE_CACHE_KEY_RE.match(cache_key):
             cache_ref = f"{cache_registry}/branchbox/cache:{cache_key}"
-            if await _registry_has_manifest(cache_registry, "branchbox/cache", cache_key):
+            if BUILDKIT_IMPORT_CACHE and await _registry_has_manifest(cache_registry, "branchbox/cache", cache_key):
                 base_buildctl_cmd.extend(
                     [
                         "--import-cache",
-                        f"type=registry,ref={cache_ref}",
+                        _build_registry_cache_import_spec(cache_ref, registry_insecure=True),
                     ]
                 )
                 registry_cache_used = True
-            if BUILDKIT_EXPORT_CACHE:
+            if export_cache:
                 base_buildctl_cmd.extend(
                     [
                         "--export-cache",
-                        f"type=registry,ref={cache_ref},mode=min,ignore-error=true",
+                        _build_registry_cache_export_spec(cache_ref, registry_insecure=True),
                     ]
                 )
                 registry_cache_used = True
@@ -458,7 +583,7 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             push_cmd = [
                 *base_buildctl_cmd,
                 "--output",
-                f"type=image,name={reg_push_ref},push=true,compression=zstd,compression-level=1",
+                _build_registry_output_spec(reg_push_ref, registry_insecure=True),
             ]
             err_lines: list[str] = []
             rc = await _run_cmd_stream(

@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { BranchPreviewPane } from "../components/BranchPreviewPane";
-import { SecurityGovernanceBar } from "../components/SecurityGovernanceBar";
+import { RuntimeInspectorPopover } from "../components/RuntimeInspectorPopover";
 import { BranchInstance } from "../components/types";
 
 describe("Preview iframe sandbox & posture verification", () => {
@@ -18,7 +18,7 @@ describe("Preview iframe sandbox & posture verification", () => {
       preview_url: "https://main--app-sess1.preview.branchbox.dev",
       secondary_urls: {},
       resource_profile: "standard",
-      mode: "nixpacks",
+      mode: "standard",
       services: [],
     };
 
@@ -26,8 +26,6 @@ describe("Preview iframe sandbox & posture verification", () => {
       <BranchPreviewPane
         instance={instance}
         isDraggingDivider={false}
-        onRestartBranch={vi.fn(async () => {})}
-        onOpenTerminal={vi.fn()}
       />
     );
 
@@ -36,17 +34,29 @@ describe("Preview iframe sandbox & posture verification", () => {
     expect(iframe.getAttribute("sandbox")).not.toContain("allow-top-navigation");
     expect(iframe.getAttribute("sandbox")).not.toContain("allow-popups");
     expect(iframe).toHaveAttribute("referrerpolicy", "no-referrer");
-
-    const termBtn = screen.getByTitle("Open interactive Linux terminal for this branch");
-    expect(termBtn).not.toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Terminal/i })).not.toBeInTheDocument();
   });
 
   it("renders real security posture flags instead of static greenwash when pending", () => {
+    const pendingInstance: BranchInstance = {
+      instance_id: "sess1-0",
+      branch_name: "main",
+      branch_slug: "main--app-sess1",
+      status: "building",
+      network_name: "isolated",
+      preview_url: "https://main--app-sess1.preview.branchbox.dev",
+      secondary_urls: {},
+      resource_profile: "standard",
+      mode: "standard",
+      services: [],
+      security_posture: null,
+    };
+
     render(
-      <SecurityGovernanceBar
+      <RuntimeInspectorPopover
+        instance={pendingInstance}
         sessionStatus="initializing"
         expiresAt={new Date(Date.now() + 600_000).toISOString()}
-        posture={null}
         onExtendSession={vi.fn(async () => {})}
       />
     );

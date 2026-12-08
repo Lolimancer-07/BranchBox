@@ -19,7 +19,15 @@ build_image() {
   local dockerfile="$1"
   local tag="$2"
   local context="$3"
+  local use_buildx=0
   if docker buildx version >/dev/null 2>&1; then
+    local drv
+    drv="$(docker buildx inspect 2>/dev/null | awk -F': *' '/^Driver:/{print $2; exit}' || true)"
+    if [[ -z "${drv}" || "${drv}" == "docker" ]]; then
+      use_buildx=1
+    fi
+  fi
+  if [[ "${use_buildx}" == "1" ]]; then
     docker buildx build \
       --load \
       --label "branchbox.prewarmed=true" \
@@ -80,10 +88,17 @@ if [[ "${PUSH_REGISTRY:-1}" == "1" ]] && docker inspect -f '{{.State.Running}}' 
     for base in branchbox-base-node20 branchbox-base-python-ml branchbox-base-polyglot; do
       src="${base}:latest"
       dst="registry:5000/branchbox/${base}:latest"
-      if docker save "${src}" -o "${tmp_tar_dir}/${base}.tar" && \
+      if command -v crane >/dev/null 2>&1 && \
+         docker save "${src}" -o "${tmp_tar_dir}/${base}.tar" && \
+         crane push "${tmp_tar_dir}/${base}.tar" "127.0.0.1:5000/branchbox/${base}:latest" --insecure >/dev/null 2>&1; then
+        log "  [OK] Pushed ${dst} (via host crane)"
+      elif docker save "${src}" -o "${tmp_tar_dir}/${base}.tar" && \
          docker run --rm --network "${REG_NET}" -v "${tmp_tar_dir}:/tars:ro" \
            gcr.io/go-containerregistry/crane:debug push "/tars/${base}.tar" "${dst}" --insecure >/dev/null 2>&1; then
         log "  [OK] Pushed ${dst}"
+      elif docker tag "${src}" "127.0.0.1:5000/branchbox/${base}:latest" && \
+           docker push "127.0.0.1:5000/branchbox/${base}:latest" >/dev/null 2>&1; then
+        log "  [OK] Pushed ${dst} (via 127.0.0.1:5000)"
       else
         log "  [WARN] Registry push skipped for ${dst}"
       fi

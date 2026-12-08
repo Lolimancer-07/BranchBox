@@ -77,7 +77,9 @@ SessionAggregateStatus = Literal[
 ]
 
 ResourceProfile = Literal["small", "standard", "large", "ml", "polyglot_ml"]
+PreviewMode = Literal["fast", "production"]
 BuildMode = Literal[
+    "standard",
     "nixpacks",
     "polyglot_supervisor",
     "native_dockerfile",
@@ -183,6 +185,7 @@ class DetectedStack(BaseModel):
     node_is_monorepo: bool = False
     node_has_build_script: bool = False
     node_root_has_build_script: bool = False
+    preview_mode: PreviewMode = "production"
     python_tool: Literal["pip", "uv", "poetry"] = "pip"
     python_version_hint: str = "3.12"
     python_requirements_files: list[str] = Field(default_factory=list)
@@ -317,6 +320,7 @@ class SessionOverrides(BaseModel):
     setup_cmd: str | None = Field(default=None, max_length=1024)
     port: int | None = Field(default=None, ge=1, le=65535)
     resource_profile: ResourceProfile | None = None
+    preview_mode: PreviewMode | None = None
     startup_timeout_seconds: int | None = Field(default=None, ge=10, le=600)
     loopback_forwarder: bool = True
     backing_services: list[BackingServiceKind | BackingServiceConfig] = Field(default_factory=list, max_length=6)
@@ -461,11 +465,20 @@ class BranchInstance(BaseModel):
     backing_services: list[str] = Field(default_factory=list)
     backing_service_status: list[BackingServiceHealth] = Field(default_factory=list)
     effective_config_source: str | None = None
+    auto_heals: list[str] = Field(default_factory=list)
+    source_type: Literal["git", "upload"] = "git"
+    project_name: str | None = None
+    upload_file_count: int | None = None
+    upload_size_bytes: int | None = None
 
 
 class SandboxSession(BaseModel):
     session_id: str
     owner_id: str = "system"
+    source_type: Literal["git", "upload"] = "git"
+    project_name: str | None = None
+    upload_file_count: int | None = None
+    upload_size_bytes: int | None = None
     repo_url: str
     owner: str
     repo_name: str

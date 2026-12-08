@@ -2,10 +2,12 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import secrets
 import shutil
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -51,10 +53,15 @@ from app.services.build_scheduler import (
     PRIORITY_RESTART,
     PriorityBuildScheduler,
     SingleFlightBuildCoordinator,
+    build_cache_tag,
     compute_build_key,
+    compute_shared_layer_cache_key,
 )
 from app.services.builder import (
     BuildError,
+    BuildHealOptions,
+    _worker_base_candidate,
+    apply_fast_preview_node_guards,
     build_fast_standard_image,
     build_native_dockerfile_image,
     build_polyglot_image,
@@ -63,11 +70,15 @@ from app.services.builder import (
     build_static_html_image,
     build_with_nixpacks,
     can_use_fast_standard,
+    compute_capped_node_heap_mb,
     inspect_nixpacks_plan,
+    is_prewarmed_base_error,
+    mark_worker_prewarmed_unavailable,
     select_prewarmed_base_image,
+    strip_tsc_build_prefix,
 )
 from app.services.detector import BranchboxConfigError, detect_stack
-from app.services.diagnostics import classify_failure, scrub_diagnostic_text
+from app.services.diagnostics import analyze_failure, classify_failure, scrub_diagnostic_text
 from app.services.diff_comparator import (
     DiffComparator,
     compare_tap_events,
@@ -101,6 +112,11 @@ from app.services.stream_service import (
     stream_seq_redis_key,
 )
 from app.services.timing import MetricsRegistry, StageTimer, log_stage_event
+from app.services.upload_service import (
+    compute_workspace_fingerprints,
+    safe_extract_zip,
+    sanitize_project_name,
+)
 
 logger = logging.getLogger("branchbox.orchestrator")
 
@@ -114,6 +130,25 @@ class BranchRestartConflictError(RuntimeError):
 
 class BranchRestartFailedError(RuntimeError):
     """Raised when restarting a branch fails cleanly after marking state failed."""
+
+
+class GitOnlyOperationError(RuntimeError):
+    """Raised when a Git-only operation (compare branch, diff) is requested on an upload session."""
+
+    status_code: int = 400
+
+
+@dataclass
+class _BuildAutoHealState:
+    """Tracks automatic build recovery state and bounds retries cleanly per branch."""
+
+    enabled: bool = True
+    max_attempts: int = 2
+    attempts_used: int = 0
+    has_custom_build_cmd: bool = False
+    heal_opts: BuildHealOptions = field(default_factory=BuildHealOptions)
+    applied_codes: set[str] = field(default_factory=set)
+    applied_actions: list[str] = field(default_factory=list)
 
 
 class SessionOrchestrator:
@@ -153,6 +188,7 @@ class SessionOrchestrator:
         self._session_overrides: dict[str, SessionOverrides] = {}
         self._session_env_overrides: dict[str, dict[str, str]] = {}
         self._session_tokens: dict[str, str] = {}
+        self._upload_fingerprints: dict[str, tuple[str, str]] = {}
         self._session_started: dict[str, float] = {}
         self._session_preflight_ms: dict[str, float] = {}
         self.metrics_registry = MetricsRegistry()
@@ -458,6 +494,7 @@ class SessionOrchestrator:
         backing_services: list[str] | None = None,
         backing_service_status: list[BackingServiceHealth] | None = None,
         effective_config_source: str | None = None,
+        auto_heals: list[str] | None = None,
     ) -> tuple[SandboxSession | None, BranchInstance | None]:
         lock = self._get_session_lock(session_id)
         async with lock:
@@ -514,6 +551,8 @@ class SessionOrchestrator:
                         updates["backing_service_status"] = backing_service_status
                     if effective_config_source is not None:
                         updates["effective_config_source"] = effective_config_source
+                    if auto_heals is not None:
+                        updates["auto_heals"] = list(auto_heals)
                     eff_status = str(updates.get("status", inst.status))
                     eff_cid = updates.get("container_id", inst.container_id)
                     updates["terminal_available"] = (eff_status == "running" and bool(eff_cid))
@@ -557,6 +596,7 @@ class SessionOrchestrator:
                     "extended_count": session.extended_count,
                     "error": target.error,
                     "error_code": target.error_code,
+                    "auto_heals": list(target.auto_heals),
                 },
             )
 
@@ -593,6 +633,30 @@ class SessionOrchestrator:
 
         return session, target
 
+    def _store_session_overrides(
+        self,
+        session_id: str,
+        overrides: SessionOverrides | None,
+        *,
+        merge_env: bool = False,
+    ) -> None:
+        if overrides is None:
+            return
+        # Never store raw env_overrides secret values in shared override object persisted/reused carelessly
+        self._session_overrides[session_id] = overrides.model_copy(
+            update={"env_overrides": {k: "" for k in overrides.env_overrides}}
+        )
+        if overrides.env_overrides:
+            if merge_env:
+                merged_env = dict(self._session_env_overrides.get(session_id, {}))
+                merged_env.update(overrides.env_overrides)
+            else:
+                merged_env = dict(overrides.env_overrides)
+            self._session_env_overrides[session_id] = merged_env
+            self._instance_secrets[f"__session_{session_id}"] = [
+                v for v in merged_env.values() if len(v) >= 4
+            ]
+
     async def create_session(
         self,
         repo_url: str,
@@ -625,16 +689,7 @@ class SessionOrchestrator:
         self._session_started[session_id] = request_started
         self._session_preflight_ms[session_id] = preflight_ms
         self._session_tokens[session_id] = token or ""
-        if overrides is not None:
-            # Never store raw env_overrides secret values in shared override object persisted/reused carelessly
-            self._session_overrides[session_id] = overrides.model_copy(
-                update={"env_overrides": {k: "" for k in overrides.env_overrides}}
-            )
-            if overrides.env_overrides:
-                self._session_env_overrides[session_id] = dict(overrides.env_overrides)
-                self._instance_secrets[f"__session_{session_id}"] = [
-                    v for v in overrides.env_overrides.values() if len(v) >= 4
-                ]
+        self._store_session_overrides(session_id, overrides)
         now_dt = datetime.now(UTC)
         expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_idle_ttl_minutes)
         max_expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_max_lifetime_minutes)
@@ -726,6 +781,143 @@ class SessionOrchestrator:
         self._session_tasks[session_id] = session_task
         return session
 
+    async def create_upload_session(
+        self,
+        *,
+        staged_zip_path: Path,
+        raw_project_name: str | None,
+        compressed_size_bytes: int,
+        owner_id: str = "local",
+        overrides: SessionOverrides | None = None,
+    ) -> SandboxSession:
+        request_started = time.monotonic()
+        preflight_started = time.monotonic()
+        session_id = await self._generate_unique_session_id()
+        project_slug = sanitize_project_name(raw_project_name, fallback="local-project")
+        raw_display = re.sub(r"[\x00-\x1f\x7f]+", "", (raw_project_name or "").strip())
+        if raw_display.lower().endswith(".zip"):
+            raw_display = raw_display[:-4]
+        raw_display = raw_display.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        display_name = raw_display[:80] or project_slug
+
+        branch_name = "local"
+        instance_id = f"{session_id}-0"
+        slug = build_sandbox_slug(branch_name, project_slug, session_id)
+        net_name = self.sandbox_manager.network_name(instance_id)
+        preview_url = f"{self.settings.public_scheme}://{slug}.{self.settings.preview_domain}"
+        session_dir = self.settings.sandbox_base_dir / session_id
+        dest_dir = self.sandbox_manager.branch_clone_dir(session_id, slug)
+
+        try:
+            extract_res = await asyncio.to_thread(
+                safe_extract_zip,
+                staged_zip_path,
+                dest_dir,
+                max_files=self.settings.max_upload_files,
+                max_uncompressed_bytes=self.settings.max_upload_uncompressed_bytes,
+                delete_archive=True,
+            )
+            preflight_ms = round((time.monotonic() - preflight_started) * 1000.0, 2)
+            self._session_started[session_id] = request_started
+            self._session_preflight_ms[session_id] = preflight_ms
+            self._session_tokens[session_id] = ""
+            self._upload_fingerprints[session_id] = (
+                extract_res.content_fingerprint,
+                extract_res.lockfile_fingerprint,
+            )
+            self._store_session_overrides(session_id, overrides)
+
+            now_dt = datetime.now(UTC)
+            expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_idle_ttl_minutes)
+            max_expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_max_lifetime_minutes)
+            now_iso = now_dt.isoformat()
+            expires_iso = expires_dt.isoformat()
+            max_expires_iso = max_expires_dt.isoformat()
+
+            instance = BranchInstance(
+                instance_id=instance_id,
+                branch_name=branch_name,
+                branch_slug=slug,
+                commit_sha=extract_res.content_fingerprint[:12] if extract_res.content_fingerprint else None,
+                status="queued",
+                network_name=net_name,
+                preview_url=preview_url,
+                source_type="upload",
+                project_name=display_name,
+                upload_file_count=extract_res.file_count,
+                upload_size_bytes=compressed_size_bytes,
+            )
+
+            session = SandboxSession(
+                session_id=session_id,
+                owner_id=owner_id,
+                source_type="upload",
+                project_name=display_name,
+                upload_file_count=extract_res.file_count,
+                upload_size_bytes=compressed_size_bytes,
+                repo_url=f"upload://local/{project_slug}",
+                owner="local",
+                repo_name=project_slug,
+                base_branch=branch_name,
+                compare_branch=None,
+                preview_url=preview_url,
+                instances=[instance],
+                status="initializing",
+                created_at=now_iso,
+                expires_at=expires_iso,
+                max_expires_at=max_expires_iso,
+                last_activity_at=now_iso,
+                extended_count=0,
+                updated_at=now_iso,
+                overrides_configured=overrides is not None,
+                override_root_subdir=overrides.root_subdir if overrides else None,
+                timings=StageTimings(
+                    preflight_ms=preflight_ms,
+                    stages_ms={"preflight_ms": preflight_ms},
+                ),
+            )
+
+            await self._save_session(session)
+            await cast(
+                Awaitable[int],
+                self.redis.sadd(ACTIVE_INSTANCES_SET_KEY, instance_id),
+            )
+            self._inc_metric("sessions_created")
+            await self.redis.set(
+                self.activity_key(session_id),
+                now_iso,
+                ex=self.settings.session_redis_ttl_seconds,
+            )
+
+            await self.publish_log(
+                session_id,
+                branch_name,
+                (
+                    f"[branchbox] Queued local upload '{display_name}' "
+                    f"({extract_res.file_count} files, {compressed_size_bytes} bytes zip) -> {preview_url}"
+                ),
+                default_service="branchbox",
+            )
+
+            session_task = asyncio.create_task(
+                self._run_session(session),
+                name=f"branchbox-session-{session_id}",
+            )
+            self._session_tasks[session_id] = session_task
+            return session
+        except Exception:
+            staged_zip_path.unlink(missing_ok=True)
+            self._upload_fingerprints.pop(session_id, None)
+            self._session_overrides.pop(session_id, None)
+            self._session_env_overrides.pop(session_id, None)
+            self._session_tokens.pop(session_id, None)
+            self._session_started.pop(session_id, None)
+            self._session_preflight_ms.pop(session_id, None)
+            self._instance_secrets.pop(f"__session_{session_id}", None)
+            if session_dir.exists():
+                await asyncio.to_thread(shutil.rmtree, session_dir, True)
+            raise
+
     async def _prefetch_diff(self, session: SandboxSession, token: str | None = None) -> None:
         if not session.compare_branch:
             return
@@ -755,10 +947,14 @@ class SessionOrchestrator:
         *,
         token: str | None = None,
     ) -> SandboxSession | None:
-        clean_branch = validate_branch_name(branch)
         existing_session = await self.get_session(session_id)
         if existing_session is None:
             return None
+        if existing_session.source_type == "upload":
+            raise GitOnlyOperationError(
+                "Comparison branches are only supported for Git repository sessions."
+            )
+        clean_branch = validate_branch_name(branch)
         parsed_repo = resolve_clone_source(
             existing_session.repo_url,
             self.settings.sandbox_base_dir,
@@ -870,18 +1066,14 @@ class SessionOrchestrator:
             return None
         if session.status == "stopped":
             raise ValueError("Cannot retry a stopped session.")
+        if session.source_type == "upload" and session.instances:
+            primary_dir = self.sandbox_manager.branch_clone_dir(session_id, session.instances[0].branch_slug)
+            if not primary_dir.is_dir():
+                raise BranchboxConfigError(
+                    "Uploaded workspace is no longer available on disk; please re-upload the folder."
+                )
 
-        if overrides is not None:
-            self._session_overrides[session_id] = overrides.model_copy(
-                update={"env_overrides": {k: "" for k in overrides.env_overrides}}
-            )
-            if overrides.env_overrides:
-                merged_env = dict(self._session_env_overrides.get(session_id, {}))
-                merged_env.update(overrides.env_overrides)
-                self._session_env_overrides[session_id] = merged_env
-                self._instance_secrets[f"__session_{session_id}"] = [
-                    v for v in merged_env.values() if len(v) >= 4
-                ]
+        self._store_session_overrides(session_id, overrides, merge_env=True)
 
         target_set = set(branches) if branches else None
         targets: list[BranchInstance] = []
@@ -909,6 +1101,7 @@ class SessionOrchestrator:
                         "error": None,
                         "error_code": None,
                         "diagnostic": None,
+                        "auto_heals": [],
                         "terminal_available": False,
                     }
                 )
@@ -947,6 +1140,7 @@ class SessionOrchestrator:
         cache_registry: str = "",
         cache_key: str = "",
         telemetry_out: dict[str, Any] | None = None,
+        heal_opts: BuildHealOptions | None = None,
     ) -> None:
         nix_start_cmd: str | None = None
         nix_build_cmd: str | None = None
@@ -966,28 +1160,43 @@ class SessionOrchestrator:
                     elif stack.has_python:
                         nix_start_cmd = primary_svc.cmd
 
+        if nix_build_cmd and heal_opts is not None and heal_opts.ts_eslint_bypassed and stack.preview_mode == "fast":
+            stripped_cmd, changed = strip_tsc_build_prefix(nix_build_cmd)
+            if changed:
+                nix_build_cmd = stripped_cmd
+
         nix_dir = clone_dir / stack.root_subdir if stack.root_subdir and stack.root_subdir != "." else clone_dir
+        effective_heal = heal_opts or BuildHealOptions()
 
         built_fast = False
         if can_use_fast_standard(clone_dir, stack):
             fast_cmd = nix_start_cmd or (stack.services[0].cmd if stack.services else "")
             if fast_cmd:
                 try:
-                    await build_fast_standard_image(
-                        clone_dir=clone_dir,
-                        image_name=img_name,
+                    await self._run_with_prewarmed_fallback(
                         stack=stack,
-                        start_cmd=fast_cmd,
-                        docker_buildkit=self.settings.docker_buildkit,
-                        log_cb=build_log,
-                        timeout_seconds=self.settings.build_timeout_seconds,
-                        docker_client=self.docker,
-                        build_worker_url=self.settings.build_worker_url,
-                        build_worker_token=self.settings.build_worker_token,
-                        require_build_worker=self.settings.require_build_worker,
+                        mode="fast_standard",
                         cache_registry=cache_registry,
-                        cache_key=cache_key,
-                        telemetry_out=telemetry_out,
+                        sys_log=sys_log,
+                        build_call=lambda force_cold: build_fast_standard_image(
+                            clone_dir=clone_dir,
+                            image_name=img_name,
+                            stack=stack,
+                            start_cmd=fast_cmd,
+                            docker_buildkit=self.settings.docker_buildkit,
+                            log_cb=effective_build_log,
+                            timeout_seconds=self.settings.build_timeout_seconds,
+                            docker_client=self.docker,
+                            force_cold=force_cold,
+                            build_worker_url=self.settings.build_worker_url,
+                            build_worker_token=self.settings.build_worker_token,
+                            require_build_worker=self.settings.require_build_worker,
+                            cache_registry=cache_registry,
+                            cache_key=cache_key,
+                            telemetry_out=telemetry_out,
+                            relaxed_node_install=effective_heal.relaxed_node_install,
+                            node_max_old_space_mb=effective_heal.node_max_old_space_mb,
+                        ),
                     )
                     built_fast = True
                 except BuildError as fast_exc:
@@ -1032,6 +1241,8 @@ class SessionOrchestrator:
                 cache_registry=cache_registry,
                 cache_key=cache_key,
                 telemetry_out=telemetry_out,
+                relaxed_node_install=effective_heal.relaxed_node_install,
+                node_max_old_space_mb=effective_heal.node_max_old_space_mb,
             )
 
     @staticmethod
@@ -1081,6 +1292,182 @@ class SessionOrchestrator:
         )
         return stack, secondary_urls, public_env, ws_url
 
+    async def _run_with_prewarmed_fallback(
+        self,
+        *,
+        stack: DetectedStack,
+        mode: str,
+        cache_registry: str,
+        sys_log: Callable[[str], Awaitable[None]],
+        build_call: Callable[[bool], Awaitable[None]],
+    ) -> None:
+        try:
+            await build_call(False)
+        except BuildError as exc:
+            if not is_prewarmed_base_error(exc):
+                raise
+            candidate = _worker_base_candidate(stack, mode=mode)
+            err_lower = str(exc).lower()
+            if candidate and cache_registry.strip() and (
+                "manifest" in err_lower or "not found" in err_lower or "registry" in err_lower
+            ):
+                mark_worker_prewarmed_unavailable(cache_registry, candidate)
+            elif not cache_registry.strip():
+                prewarmed = await asyncio.to_thread(select_prewarmed_base_image, stack, self.docker)
+                if prewarmed is None:
+                    raise
+            await sys_log(
+                f"[{mode}] Pre-warmed build failed ({exc}); retrying cold Python {stack.python_version_hint} / upstream base build..."
+            )
+            await build_call(True)
+
+    async def _try_auto_heal_build_failure(
+        self,
+        *,
+        exc: BuildError,
+        clone_dir: Path,
+        nix_dir: Path | None,
+        stack: DetectedStack,
+        attempt_logs: list[str],
+        heal_state: _BuildAutoHealState,
+        sys_log: Callable[[str], Awaitable[None]],
+        secret_values: Sequence[str] = (),
+    ) -> DetectedStack | None:
+        if not heal_state.enabled or heal_state.attempts_used >= heal_state.max_attempts:
+            return None
+
+        analysis = analyze_failure(
+            exc,
+            failing_stage="build",
+            logs=attempt_logs,
+            secret_values=secret_values,
+        )
+        code = analysis.detail.error_code
+
+        if code in {"typescript_error", "eslint_error"}:
+            if stack.preview_mode != "fast":
+                return None
+            if "ts_eslint" in heal_state.applied_codes:
+                return None
+
+            actions = await asyncio.to_thread(
+                apply_fast_preview_node_guards,
+                clone_dir,
+                stack,
+                target_dir=nix_dir,
+                has_custom_build_cmd=heal_state.has_custom_build_cmd,
+                force=True,
+            )
+            updated_services: list[ServiceSpec] = []
+            svc_stripped = False
+            for svc in stack.services:
+                if svc.kind == "node_web" and svc.build_cmd:
+                    stripped_cmd, changed = strip_tsc_build_prefix(svc.build_cmd)
+                    if changed:
+                        updated_services.append(svc.model_copy(update={"build_cmd": stripped_cmd}))
+                        svc_stripped = True
+                        continue
+                updated_services.append(svc)
+            next_stack = (
+                stack.model_copy(update={"services": updated_services})
+                if svc_stripped
+                else stack
+            )
+
+            heal_state.attempts_used += 1
+            heal_state.applied_codes.add("ts_eslint")
+            heal_state.heal_opts.ts_eslint_bypassed = True
+            err_kind = "TypeScript" if code == "typescript_error" else "ESLint"
+            loc = f" in {analysis.offending_file}" if analysis.offending_file else ""
+            await sys_log(
+                f"[auto-heal] Detected {err_kind} error{loc} — bypassing typecheck in fast-preview and retrying "
+                f"(attempt {heal_state.attempts_used}/{heal_state.max_attempts})..."
+            )
+            notice = (
+                f"Bypassed {err_kind} check in fast-preview"
+                + (f" ({analysis.offending_file})" if analysis.offending_file else "")
+            )
+            if actions and not analysis.offending_file:
+                notice = f"{notice}: {actions[0]}"
+            heal_state.applied_actions.append(notice)
+            return next_stack
+
+        if code == "lockfile_mismatch":
+            if "lockfile_mismatch" in heal_state.applied_codes:
+                return None
+            heal_state.attempts_used += 1
+            heal_state.applied_codes.add("lockfile_mismatch")
+            heal_state.heal_opts.relaxed_node_install = True
+            await sys_log(
+                "[auto-heal] Detected lockfile mismatch — retrying package install with relaxed flags "
+                f"(--no-frozen-lockfile / --legacy-peer-deps) (attempt {heal_state.attempts_used}/{heal_state.max_attempts})..."
+            )
+            heal_state.applied_actions.append(
+                "Retried package install with relaxed lockfile flags (--no-frozen-lockfile / --legacy-peer-deps)"
+            )
+            return stack
+
+        if code == "build_oom":
+            if "build_oom" in heal_state.applied_codes:
+                return None
+            limits = self.settings.get_resource_limits(stack.resource_profile)
+            capped_mb = compute_capped_node_heap_mb(limits.mem_limit, requested_mb=2048)
+            heal_state.attempts_used += 1
+            heal_state.applied_codes.add("build_oom")
+            heal_state.heal_opts.node_max_old_space_mb = capped_mb
+            await sys_log(
+                f"[auto-heal] Detected build out-of-memory — retrying once with "
+                f"NODE_OPTIONS=--max-old-space-size={capped_mb} and NEXT_TELEMETRY_DISABLED=1 "
+                f"(attempt {heal_state.attempts_used}/{heal_state.max_attempts})..."
+            )
+            heal_state.applied_actions.append(
+                f"Raised Node.js build memory limit (NODE_OPTIONS=--max-old-space-size={capped_mb})"
+            )
+            return stack
+
+        return None
+
+    async def _execute_with_auto_heal(
+        self,
+        *,
+        clone_dir: Path,
+        nix_dir: Path | None,
+        stack: DetectedStack,
+        heal_state: _BuildAutoHealState,
+        attempt_logs: list[str],
+        sys_log: Callable[[str], Awaitable[None]],
+        secret_values: Sequence[str],
+        run_attempt: Callable[[DetectedStack, BuildHealOptions], Awaitable[None]],
+        session_id: str | None = None,
+        instance_id: str | None = None,
+    ) -> DetectedStack:
+        current_stack = stack
+        while True:
+            attempt_logs.clear()
+            try:
+                await run_attempt(current_stack, heal_state.heal_opts)
+                return current_stack
+            except BuildError as exc:
+                next_stack = await self._try_auto_heal_build_failure(
+                    exc=exc,
+                    clone_dir=clone_dir,
+                    nix_dir=nix_dir,
+                    stack=current_stack,
+                    attempt_logs=attempt_logs,
+                    heal_state=heal_state,
+                    sys_log=sys_log,
+                    secret_values=secret_values,
+                )
+                if next_stack is None:
+                    raise
+                if session_id and instance_id:
+                    await self._mutate_instance(
+                        session_id,
+                        instance_id,
+                        auto_heals=list(heal_state.applied_actions),
+                    )
+                current_stack = next_stack
+
     async def _build_single_stack(
         self,
         *,
@@ -1093,12 +1480,18 @@ class SessionOrchestrator:
         cache_registry: str = "",
         cache_key: str = "",
         telemetry_out: dict[str, Any] | None = None,
+        heal_opts: BuildHealOptions | None = None,
     ) -> None:
         await sys_log(f"[branchbox] Stage: building {stack.mode} image {img_name}")
+        effective_heal = heal_opts or BuildHealOptions()
 
         if stack.mode == "polyglot_supervisor":
-            try:
-                await build_polyglot_image(
+            await self._run_with_prewarmed_fallback(
+                stack=stack,
+                mode="polyglot",
+                cache_registry=cache_registry,
+                sys_log=sys_log,
+                build_call=lambda force_cold: build_polyglot_image(
                     clone_dir=clone_dir,
                     image_name=img_name,
                     stack=stack,
@@ -1107,59 +1500,46 @@ class SessionOrchestrator:
                     log_cb=build_log,
                     timeout_seconds=self.settings.build_timeout_seconds,
                     docker_client=self.docker,
+                    force_cold=force_cold,
                     build_worker_url=self.settings.build_worker_url,
                     build_worker_token=self.settings.build_worker_token,
                     require_build_worker=self.settings.require_build_worker,
                     cache_registry=cache_registry,
                     cache_key=cache_key,
                     telemetry_out=telemetry_out,
-                )
-            except BuildError as exc:
-                err_lower = str(exc).lower()
-                is_base_image_err = any(
-                    tok in err_lower
-                    for tok in (
-                        "failed to resolve source metadata",
-                        "manifest",
-                        "pull access denied",
-                        "connection refused",
-                    )
-                ) or (
-                    ("not found" in err_lower or "registry" in err_lower)
-                    and "did not complete successfully" not in err_lower
-                    and "exit code: 127" not in err_lower
-                )
-                if not is_base_image_err:
-                    raise
-                prewarmed = await asyncio.to_thread(select_prewarmed_base_image, stack, self.docker)
-                if cache_registry.strip() and (
-                    "manifest" in err_lower or "not found" in err_lower or "registry" in err_lower
-                ):
-                    from app.services.builder import PREWARMED_BASE_POLYGLOT, mark_worker_prewarmed_unavailable
-
-                    mark_worker_prewarmed_unavailable(cache_registry, PREWARMED_BASE_POLYGLOT)
-                elif prewarmed is None and not cache_registry.strip():
-                    raise
-                await sys_log(
-                    f"[polyglot] Pre-warmed build failed ({exc}); retrying cold Python {stack.python_version_hint} build..."
-                )
-                await build_polyglot_image(
+                    relaxed_node_install=effective_heal.relaxed_node_install,
+                    node_max_old_space_mb=effective_heal.node_max_old_space_mb,
+                ),
+            )
+        elif stack.mode == "standard":
+            if not can_use_fast_standard(clone_dir, stack) or not stack.services:
+                raise BuildError("Standard template build not applicable; falling back to Nixpacks.")
+            fast_cmd = stack.services[0].cmd
+            await self._run_with_prewarmed_fallback(
+                stack=stack,
+                mode="fast_standard",
+                cache_registry=cache_registry,
+                sys_log=sys_log,
+                build_call=lambda force_cold: build_fast_standard_image(
                     clone_dir=clone_dir,
                     image_name=img_name,
                     stack=stack,
-                    build_args=public_env,
+                    start_cmd=fast_cmd,
                     docker_buildkit=self.settings.docker_buildkit,
                     log_cb=build_log,
                     timeout_seconds=self.settings.build_timeout_seconds,
                     docker_client=self.docker,
-                    force_cold=True,
+                    force_cold=force_cold,
                     build_worker_url=self.settings.build_worker_url,
                     build_worker_token=self.settings.build_worker_token,
                     require_build_worker=self.settings.require_build_worker,
                     cache_registry=cache_registry,
                     cache_key=cache_key,
                     telemetry_out=telemetry_out,
-                )
+                    relaxed_node_install=effective_heal.relaxed_node_install,
+                    node_max_old_space_mb=effective_heal.node_max_old_space_mb,
+                ),
+            )
         elif stack.mode == "static_html":
             await build_static_html_image(
                 clone_dir=clone_dir,
@@ -1176,11 +1556,18 @@ class SessionOrchestrator:
                 telemetry_out=telemetry_out,
             )
         elif stack.mode == "native_dockerfile":
+            native_build_args = dict(public_env)
+            if effective_heal.node_max_old_space_mb is not None:
+                native_build_args.setdefault(
+                    "NODE_OPTIONS",
+                    f"--max-old-space-size={int(effective_heal.node_max_old_space_mb)}",
+                )
+                native_build_args.setdefault("NEXT_TELEMETRY_DISABLED", "1")
             await build_native_dockerfile_image(
                 clone_dir=clone_dir,
                 image_name=img_name,
                 stack=stack,
-                build_args=public_env,
+                build_args=native_build_args,
                 docker_buildkit=self.settings.docker_buildkit,
                 log_cb=build_log,
                 timeout_seconds=self.settings.build_timeout_seconds,
@@ -1192,20 +1579,27 @@ class SessionOrchestrator:
                 telemetry_out=telemetry_out,
             )
         elif stack.mode == "recipe":
-            await build_recipe_image(
-                clone_dir=clone_dir,
-                image_name=img_name,
+            await self._run_with_prewarmed_fallback(
                 stack=stack,
-                docker_buildkit=self.settings.docker_buildkit,
-                log_cb=build_log,
-                timeout_seconds=self.settings.build_timeout_seconds,
-                docker_client=self.docker,
-                build_worker_url=self.settings.build_worker_url,
-                build_worker_token=self.settings.build_worker_token,
-                require_build_worker=self.settings.require_build_worker,
+                mode="recipe",
                 cache_registry=cache_registry,
-                cache_key=cache_key,
-                telemetry_out=telemetry_out,
+                sys_log=sys_log,
+                build_call=lambda force_cold: build_recipe_image(
+                    clone_dir=clone_dir,
+                    image_name=img_name,
+                    stack=stack,
+                    docker_buildkit=self.settings.docker_buildkit,
+                    log_cb=build_log,
+                    timeout_seconds=self.settings.build_timeout_seconds,
+                    docker_client=self.docker,
+                    force_cold=force_cold,
+                    build_worker_url=self.settings.build_worker_url,
+                    build_worker_token=self.settings.build_worker_token,
+                    require_build_worker=self.settings.require_build_worker,
+                    cache_registry=cache_registry,
+                    cache_key=cache_key,
+                    telemetry_out=telemetry_out,
+                ),
             )
         else:
             await self._build_nixpacks_or_fast(
@@ -1217,6 +1611,7 @@ class SessionOrchestrator:
                 cache_registry=cache_registry,
                 cache_key=cache_key,
                 telemetry_out=telemetry_out,
+                heal_opts=effective_heal,
             )
 
     async def _build_with_fallbacks(
@@ -1239,18 +1634,65 @@ class SessionOrchestrator:
         cache_key: str = "",
         telemetry_out: dict[str, Any] | None = None,
         build_public_env: dict[str, str] | None = None,
+        heal_state: _BuildAutoHealState | None = None,
+        attempt_logs: list[str] | None = None,
+        secret_values: Sequence[str] = (),
     ) -> tuple[DetectedStack, dict[str, str], dict[str, str], str | None]:
+        active_heal_state = heal_state or _BuildAutoHealState(
+            enabled=self.settings.auto_heal_builds,
+            max_attempts=self.settings.auto_heal_max_attempts,
+        )
+        if attempt_logs is None:
+            active_attempt_logs: list[str] = []
+            orig_build_log = build_log
+
+            async def _tracked_build_log(line: str) -> None:
+                active_attempt_logs.append(line)
+                if len(active_attempt_logs) > 80:
+                    del active_attempt_logs[: len(active_attempt_logs) - 80]
+                await orig_build_log(line)
+
+            effective_build_log = _tracked_build_log
+        else:
+            active_attempt_logs = attempt_logs
+            effective_build_log = build_log
+        if not active_heal_state.has_custom_build_cmd and stack.preview_mode == "fast" and stack.has_node:
+            guard_actions = await asyncio.to_thread(
+                apply_fast_preview_node_guards,
+                clone_dir,
+                stack,
+                has_custom_build_cmd=active_heal_state.has_custom_build_cmd,
+            )
+            for act in guard_actions:
+                await sys_log(f"[fast-preview] {act}")
+
         try:
-            await self._build_single_stack(
+            stack = await self._execute_with_auto_heal(
                 clone_dir=clone_dir,
-                img_name=img_name,
+                nix_dir=(
+                    clone_dir / stack.root_subdir
+                    if stack.root_subdir and stack.root_subdir != "."
+                    else clone_dir
+                ),
                 stack=stack,
-                public_env=build_public_env if build_public_env is not None else public_env,
-                build_log=build_log,
+                heal_state=active_heal_state,
+                attempt_logs=active_attempt_logs,
                 sys_log=sys_log,
-                cache_registry=cache_registry,
-                cache_key=cache_key,
-                telemetry_out=telemetry_out,
+                secret_values=secret_values,
+                session_id=session_id,
+                instance_id=instance_id,
+                run_attempt=lambda cur_stack, h_opts: self._build_single_stack(
+                    clone_dir=clone_dir,
+                    img_name=img_name,
+                    stack=cur_stack,
+                    public_env=build_public_env if build_public_env is not None else public_env,
+                    build_log=effective_build_log,
+                    sys_log=sys_log,
+                    cache_registry=cache_registry,
+                    cache_key=cache_key,
+                    telemetry_out=telemetry_out,
+                    heal_opts=h_opts,
+                ),
             )
             return stack, secondary_urls, public_env, ws_url
         except BuildError as primary_exc:
@@ -1268,6 +1710,7 @@ class SessionOrchestrator:
                     clone_dir,
                     allow_native_dockerfile=False,
                     overrides=fb_ov,
+                    default_preview_mode=self.settings.js_preview_mode,
                 )
                 fb_stack, secondary_urls, public_env, ws_url = await self._sync_stack_state(
                     session_id=session_id,
@@ -1288,11 +1731,15 @@ class SessionOrchestrator:
                     public_env=public_env,
                     ws_url=ws_url,
                     hydrated_vars=hydrated_vars,
-                    build_log=build_log,
+                    build_log=effective_build_log,
                     sys_log=sys_log,
                     cache_registry=cache_registry,
                     cache_key=cache_key,
                     telemetry_out=telemetry_out,
+                    build_public_env=build_public_env,
+                    heal_state=active_heal_state,
+                    attempt_logs=active_attempt_logs,
+                    secret_values=secret_values,
                 )
 
             # 2. If recipe or polyglot failed, try fast Node standard build before falling back to Nixpacks
@@ -1301,7 +1748,7 @@ class SessionOrchestrator:
                 if node_web_svc is not None:
                     node_only_stack = stack.model_copy(
                         update={
-                            "mode": "nixpacks",
+                            "mode": "standard",
                             "has_python": False,
                             "has_c": False,
                             "has_mosquitto": False,
@@ -1329,27 +1776,47 @@ class SessionOrchestrator:
                             hydrated_vars=hydrated_vars,
                         )
                         try:
-                            await build_fast_standard_image(
+                            fb_std_stack = await self._execute_with_auto_heal(
                                 clone_dir=clone_dir,
-                                image_name=img_name,
+                                nix_dir=clone_dir,
                                 stack=fb_std_stack,
-                                start_cmd=node_web_svc.cmd,
-                                docker_buildkit=self.settings.docker_buildkit,
-                                log_cb=build_log,
-                                timeout_seconds=self.settings.build_timeout_seconds,
-                                docker_client=self.docker,
-                                build_worker_url=self.settings.build_worker_url,
-                                build_worker_token=self.settings.build_worker_token,
-                                require_build_worker=self.settings.require_build_worker,
-                                cache_registry=cache_registry,
-                                cache_key=cache_key,
-                                telemetry_out=telemetry_out,
+                                heal_state=active_heal_state,
+                                attempt_logs=active_attempt_logs,
+                                sys_log=sys_log,
+                                secret_values=secret_values,
+                                session_id=session_id,
+                                instance_id=instance_id,
+                                run_attempt=lambda cur_stack, h_opts: self._run_with_prewarmed_fallback(
+                                    stack=cur_stack,
+                                    mode="fast_standard",
+                                    cache_registry=cache_registry,
+                                    sys_log=sys_log,
+                                    build_call=lambda force_cold: build_fast_standard_image(
+                                        clone_dir=clone_dir,
+                                        image_name=img_name,
+                                        stack=cur_stack,
+                                        start_cmd=cur_stack.services[0].cmd,
+                                        docker_buildkit=self.settings.docker_buildkit,
+                                        log_cb=effective_build_log,
+                                        timeout_seconds=self.settings.build_timeout_seconds,
+                                        docker_client=self.docker,
+                                        force_cold=force_cold,
+                                        build_worker_url=self.settings.build_worker_url,
+                                        build_worker_token=self.settings.build_worker_token,
+                                        require_build_worker=self.settings.require_build_worker,
+                                        cache_registry=cache_registry,
+                                        cache_key=cache_key,
+                                        telemetry_out=telemetry_out,
+                                        relaxed_node_install=h_opts.relaxed_node_install,
+                                        node_max_old_space_mb=h_opts.node_max_old_space_mb,
+                                    ),
+                                ),
                             )
                             return fb_std_stack, secondary_urls, public_env, ws_url
                         except BuildError as fast_fb_exc:
                             primary_exc = fast_fb_exc
 
-            if stack.mode in {"recipe", "polyglot_supervisor"}:
+            if stack.mode in {"standard", "recipe", "polyglot_supervisor"}:
                 await sys_log(
                     f"[{stack.mode}] Build failed ({primary_exc}); falling back to Nixpacks..."
                 )
@@ -1378,6 +1845,16 @@ class SessionOrchestrator:
                         ],
                     }
                 )
+                if not active_heal_state.has_custom_build_cmd and nix_stack.preview_mode == "fast":
+                    nix_guards = await asyncio.to_thread(
+                        apply_fast_preview_node_guards,
+                        clone_dir,
+                        nix_stack,
+                        target_dir=nix_target,
+                        has_custom_build_cmd=active_heal_state.has_custom_build_cmd,
+                    )
+                    for act in nix_guards:
+                        await sys_log(f"[fast-preview] {act}")
                 nix_stack, secondary_urls, public_env, ws_url = await self._sync_stack_state(
                     session_id=session_id,
                     instance_id=instance_id,
@@ -1386,18 +1863,31 @@ class SessionOrchestrator:
                     hydrated_vars=hydrated_vars,
                 )
                 try:
-                    await build_with_nixpacks(
-                        clone_dir=nix_target,
-                        image_name=img_name,
-                        docker_buildkit=self.settings.docker_buildkit,
-                        log_cb=build_log,
-                        timeout_seconds=self.settings.build_timeout_seconds,
-                        build_worker_url=self.settings.build_worker_url,
-                        build_worker_token=self.settings.build_worker_token,
-                        require_build_worker=self.settings.require_build_worker,
-                        cache_registry=cache_registry,
-                        cache_key=cache_key,
-                        telemetry_out=telemetry_out,
+                    nix_stack = await self._execute_with_auto_heal(
+                        clone_dir=clone_dir,
+                        nix_dir=nix_target,
+                        stack=nix_stack,
+                        heal_state=active_heal_state,
+                        attempt_logs=active_attempt_logs,
+                        sys_log=sys_log,
+                        secret_values=secret_values,
+                        session_id=session_id,
+                        instance_id=instance_id,
+                        run_attempt=lambda _cur_stack, h_opts: build_with_nixpacks(
+                            clone_dir=nix_target,
+                            image_name=img_name,
+                            docker_buildkit=self.settings.docker_buildkit,
+                            log_cb=effective_build_log,
+                            timeout_seconds=self.settings.build_timeout_seconds,
+                            build_worker_url=self.settings.build_worker_url,
+                            build_worker_token=self.settings.build_worker_token,
+                            require_build_worker=self.settings.require_build_worker,
+                            cache_registry=cache_registry,
+                            cache_key=cache_key,
+                            telemetry_out=telemetry_out,
+                            relaxed_node_install=h_opts.relaxed_node_install,
+                            node_max_old_space_mb=h_opts.node_max_old_space_mb,
+                        ),
                     )
                     return nix_stack, secondary_urls, public_env, ws_url
                 except BuildError as nix_exc:
@@ -1444,7 +1934,7 @@ class SessionOrchestrator:
                         image_name=img_name,
                         stack=static_stack,
                         docker_buildkit=self.settings.docker_buildkit,
-                        log_cb=build_log,
+                        log_cb=effective_build_log,
                         timeout_seconds=self.settings.build_timeout_seconds,
                         build_worker_url=self.settings.build_worker_url,
                         build_worker_token=self.settings.build_worker_token,
@@ -1488,6 +1978,11 @@ class SessionOrchestrator:
         timer = StageTimer()
         current_stage = "clone"
         recent_logs: list[str] = []
+        attempt_logs: list[str] = []
+        heal_state = _BuildAutoHealState(
+            enabled=self.settings.auto_heal_builds,
+            max_attempts=self.settings.auto_heal_max_attempts,
+        )
         session_token = self._session_tokens.get(session_id, "") or self.settings.github_token
         cache_registry = self.settings.build_cache_registry.strip()
         build_key = ""
@@ -1503,6 +1998,9 @@ class SessionOrchestrator:
             recent_logs.append(safe_line)
             if len(recent_logs) > 80:
                 del recent_logs[: len(recent_logs) - 80]
+            attempt_logs.append(safe_line)
+            if len(attempt_logs) > 80:
+                del attempt_logs[: len(attempt_logs) - 80]
             await self.publish_log(session_id, branch_name, safe_line, default_service="build")
 
         async def sys_log(line: str) -> None:
@@ -1516,53 +2014,95 @@ class SessionOrchestrator:
 
         try:
             self._inc_metric("builds_started")
-            # Clone & detect concurrently before acquiring the build slot semaphore
-            current_stage = "clone"
-            await self._mutate_instance(session_id, instance_id, status="cloning")
-            await sys_log(f"[branchbox] Stage: cloning {session.owner}/{session.repo_name} ({branch_name})")
-            with timer.measure("clone"):
-                commit_sha, clone_cache_hit = await fast_clone_with_mirror_cache(
-                    clone_url=session.repo_url,
-                    branch=branch_name,
-                    dest_dir=clone_dir,
-                    cache_dir=self.settings.git_mirror_cache_dir,
-                    owner_scope=session.owner_id,
-                    log_cb=build_log,
-                    token=session_token,
-                    enabled=self.settings.git_mirror_cache_enabled,
-                    timeout_seconds=self.settings.clone_timeout_seconds,
-                    fetch_cooldown_seconds=self.settings.git_mirror_fetch_cooldown_seconds,
-                )
             overrides = self._session_overrides.get(session_id)
-            if overrides and (overrides.allow_submodules or overrides.allow_lfs):
-                with timer.measure("clone"):
-                    await fetch_optional_submodules_and_lfs(
-                        clone_dir,
-                        canonical_url=session.repo_url,
-                        allow_submodules=overrides.allow_submodules,
-                        allow_lfs=overrides.allow_lfs,
-                        max_submodules=self.settings.max_submodules,
-                        max_lfs_bytes=self.settings.max_lfs_bytes,
-                        token=session_token,
-                        sandbox_base_dir=self.settings.sandbox_base_dir,
-                        allow_local_fixtures=self.settings.allow_local_fixtures,
-                        log_cb=build_log,
+            commit_sha: str | None = instance.commit_sha
+            upload_content_fp = ""
+            upload_lock_fp = ""
+
+            if session.source_type == "upload":
+                current_stage = "clone"
+                if not clone_dir.is_dir():
+                    raise BranchboxConfigError(
+                        "Uploaded workspace is missing or expired; please upload the folder again."
                     )
-            timer.clone_cache_hit = clone_cache_hit
-            log_stage_event(
-                logger,
-                stage="clone",
-                session_id=session_id,
-                instance_id=instance_id,
-                branch=branch_name,
-                duration_ms=timer.stages_ms.get("clone_ms"),
-            )
-            await self._mutate_instance(
-                session_id,
-                instance_id,
-                commit_sha=commit_sha,
-                timings=timer.to_schema(),
-            )
+                timer.stages_ms["clone_ms"] = 0.0
+                await sys_log(
+                    f"[branchbox] Stage: using uploaded workspace '{session.project_name or session.repo_name}' (skipped git clone)"
+                )
+                cached_fps = self._upload_fingerprints.get(session_id)
+                if cached_fps is not None:
+                    upload_content_fp, upload_lock_fp = cached_fps
+                else:
+                    upload_content_fp, upload_lock_fp = await asyncio.to_thread(
+                        compute_workspace_fingerprints,
+                        clone_dir,
+                    )
+                    self._upload_fingerprints[session_id] = (upload_content_fp, upload_lock_fp)
+                if not commit_sha and upload_content_fp:
+                    commit_sha = upload_content_fp[:12]
+                log_stage_event(
+                    logger,
+                    stage="clone",
+                    session_id=session_id,
+                    instance_id=instance_id,
+                    branch=branch_name,
+                    duration_ms=0.0,
+                    status="skipped",
+                    mode="upload",
+                )
+                await self._mutate_instance(
+                    session_id,
+                    instance_id,
+                    commit_sha=commit_sha,
+                    timings=timer.to_schema(),
+                )
+            else:
+                # Clone & detect concurrently before acquiring the build slot semaphore
+                current_stage = "clone"
+                await self._mutate_instance(session_id, instance_id, status="cloning")
+                await sys_log(f"[branchbox] Stage: cloning {session.owner}/{session.repo_name} ({branch_name})")
+                with timer.measure("clone"):
+                    commit_sha, clone_cache_hit = await fast_clone_with_mirror_cache(
+                        clone_url=session.repo_url,
+                        branch=branch_name,
+                        dest_dir=clone_dir,
+                        cache_dir=self.settings.git_mirror_cache_dir,
+                        owner_scope=session.owner_id,
+                        log_cb=build_log,
+                        token=session_token,
+                        enabled=self.settings.git_mirror_cache_enabled,
+                        timeout_seconds=self.settings.clone_timeout_seconds,
+                        fetch_cooldown_seconds=self.settings.git_mirror_fetch_cooldown_seconds,
+                    )
+                if overrides and (overrides.allow_submodules or overrides.allow_lfs):
+                    with timer.measure("clone"):
+                        await fetch_optional_submodules_and_lfs(
+                            clone_dir,
+                            canonical_url=session.repo_url,
+                            allow_submodules=overrides.allow_submodules,
+                            allow_lfs=overrides.allow_lfs,
+                            max_submodules=self.settings.max_submodules,
+                            max_lfs_bytes=self.settings.max_lfs_bytes,
+                            token=session_token,
+                            sandbox_base_dir=self.settings.sandbox_base_dir,
+                            allow_local_fixtures=self.settings.allow_local_fixtures,
+                            log_cb=build_log,
+                        )
+                timer.clone_cache_hit = clone_cache_hit
+                log_stage_event(
+                    logger,
+                    stage="clone",
+                    session_id=session_id,
+                    instance_id=instance_id,
+                    branch=branch_name,
+                    duration_ms=timer.stages_ms.get("clone_ms"),
+                )
+                await self._mutate_instance(
+                    session_id,
+                    instance_id,
+                    commit_sha=commit_sha,
+                    timings=timer.to_schema(),
+                )
 
             current_stage = "detect"
             session_env_overrides = dict(self._session_env_overrides.get(session_id, {}))
@@ -1588,7 +2128,12 @@ class SessionOrchestrator:
                         f"(injected at container start, excluded from image build): {', '.join(masked_keys[:12])}"
                     )
 
-                stack = await asyncio.to_thread(detect_stack, clone_dir, overrides=overrides)
+                stack = await asyncio.to_thread(
+                    detect_stack,
+                    clone_dir,
+                    overrides=overrides,
+                    default_preview_mode=self.settings.js_preview_mode,
+                )
                 backing_reqs = await asyncio.to_thread(
                     detect_backing_requirements,
                     clone_dir,
@@ -1605,21 +2150,22 @@ class SessionOrchestrator:
             secondary_urls, public_env = self.sandbox_manager.compute_secondary_routes(branch_slug, stack)
             ws_url = secondary_urls.get("ws") or secondary_urls.get("mqtt_ws")
             build_public_env, _ = self.sandbox_manager.build_placeholder_public_env(public_env, stack)
+            build_commit_ref = (upload_content_fp or commit_sha or "") if session.source_type == "upload" else (commit_sha or "")
+            is_private_build = True if session.source_type == "upload" else bool(session_token.strip())
             build_key = compute_build_key(
                 canonical_repo_url=session.repo_url,
-                commit_sha=commit_sha,
+                commit_sha=build_commit_ref,
                 stack=stack,
                 public_env=build_public_env,
                 owner_id=session.owner_id,
-                is_private=bool(session_token.strip()),
+                is_private=is_private_build,
             )
-            layer_cache_key = compute_build_key(
+            layer_cache_key = compute_shared_layer_cache_key(
                 canonical_repo_url=session.repo_url,
-                commit_sha="shared-layers",
                 stack=stack,
-                public_env={},
                 owner_id=session.owner_id,
-                is_private=bool(session_token.strip()),
+                is_private=is_private_build,
+                lockfile_fingerprint=(upload_lock_fp or None) if session.source_type == "upload" else None,
             )
             timer.build_key = build_key
             initial_services = [
@@ -1650,10 +2196,11 @@ class SessionOrchestrator:
             limits = self.settings.get_resource_limits(stack.resource_profile)
             svc_summary = ", ".join(f"{s.name}(p{s.priority})" for s in stack.services) or "default"
             writable_note = " | rw_workspace=/workspace" if stack.use_workspace_copy else ""
+            preview_note = f" | preview={stack.preview_mode}" if stack.has_node else ""
             await sys_log(
                 f"[detector] mode={stack.mode} source={stack.source} profile={limits.name} ({limits.mem_limit}, "
                 f"{limits.nano_cpus / 1e9:.1f} vCPU, {limits.pids_limit} PIDs) | "
-                f"stack={stack.languages or ['auto']} | services=[{svc_summary}]{writable_note}"
+                f"stack={stack.languages or ['auto']} | services=[{svc_summary}]{writable_note}{preview_note}"
             )
 
             current_stage = "build_queue"
@@ -1671,7 +2218,12 @@ class SessionOrchestrator:
                     session_id,
                     instance_id,
                     status="building",
+                    auto_heals=[],
                     timings=timer.to_schema(),
+                )
+                heal_state.has_custom_build_cmd = bool(
+                    (overrides and (overrides.build_cmd or any(s.build_cmd for s in overrides.services)))
+                    or any(s.build_cmd for s in stack.services if s.kind == "node_web")
                 )
 
                 async def _build_once() -> None:
@@ -1694,8 +2246,12 @@ class SessionOrchestrator:
                         cache_key=layer_cache_key,
                         telemetry_out=build_telemetry,
                         build_public_env=build_public_env,
+                        heal_state=heal_state,
+                        attempt_logs=attempt_logs,
+                        secret_values=self._instance_secrets.get(instance_id, ()),
                     )
 
+                initial_build_mode = stack.mode
                 with timer.measure("build"):
                     cache_hit, deduped = await self.build_coordinator.execute_or_reuse(
                         build_key=build_key,
@@ -1704,7 +2260,22 @@ class SessionOrchestrator:
                         build_fn=_build_once,
                         log_cb=build_log,
                         dedupe_enabled=self.settings.build_dedupe_enabled,
+                        expected_mode=initial_build_mode,
+                        allow_cache_store=lambda: stack.mode == initial_build_mode,
                     )
+                if stack.mode != initial_build_mode and not cache_hit:
+                    fallback_key = compute_build_key(
+                        canonical_repo_url=session.repo_url,
+                        commit_sha=build_commit_ref,
+                        stack=stack,
+                        public_env=build_public_env,
+                        owner_id=session.owner_id,
+                        is_private=is_private_build,
+                    )
+                    fallback_tag = build_cache_tag(fallback_key)
+                    if await asyncio.to_thread(self.build_coordinator._tag_cache_image, img_name, fallback_tag):
+                        await self.build_coordinator.register_image_ref(fallback_tag, instance_id)
+                    timer.build_key = fallback_key
                 timer.build_cache_hit = cache_hit
                 timer.build_deduped = deduped
                 image_load_ms = build_telemetry.get("image_load_ms")
@@ -1832,6 +2403,7 @@ class SessionOrchestrator:
                 services=final_services,
                 detected_upstream_port=detected_port,
                 timings=final_timings,
+                auto_heals=list(heal_state.applied_actions),
             )
             self._inc_metric("builds_succeeded")
             if stack.mode == "polyglot_supervisor":
@@ -1910,10 +2482,11 @@ class SessionOrchestrator:
             await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
             secrets_list = self._instance_secrets.get(instance_id, ())
             fail_timings = timer.finish(status="failed")
+            diag_logs = attempt_logs if (current_stage == "build" and attempt_logs) else recent_logs
             diag = classify_failure(
                 exc,
                 failing_stage=current_stage,
-                logs=recent_logs,
+                logs=diag_logs,
                 secret_values=secrets_list,
             )
             err_msg = diag.summary or scrub_diagnostic_text(str(exc) or exc.__class__.__name__, secret_values=secrets_list)
@@ -1944,6 +2517,7 @@ class SessionOrchestrator:
                 timings=fail_timings,
                 container_id="",
                 tap_container_id="",
+                auto_heals=list(heal_state.applied_actions),
             )
             await sys_log(f"[branchbox] ERROR ({err_code}): {err_msg}")
             self._instance_secrets.pop(instance_id, None)
@@ -2320,6 +2894,10 @@ class SessionOrchestrator:
         session = await self.get_session(session_id)
         if session is None:
             return None
+        if session.source_type == "upload":
+            raise GitOnlyOperationError(
+                "Code diff is only supported for Git repository sessions."
+            )
 
         target_compare = (
             validate_branch_name(compare_branch)
@@ -2361,6 +2939,10 @@ class SessionOrchestrator:
         session = await self.get_session(session_id)
         if session is None:
             return None
+        if session.source_type == "upload":
+            raise GitOnlyOperationError(
+                "File diff inspection is only supported for Git repository sessions."
+            )
 
         base_ref = base_branch or session.base_branch
         compare_ref = compare_branch or session.compare_branch or session.base_branch
@@ -2675,6 +3257,7 @@ class SessionOrchestrator:
         self._session_overrides.pop(session_id, None)
         self._session_env_overrides.pop(session_id, None)
         self._session_tokens.pop(session_id, None)
+        self._upload_fingerprints.pop(session_id, None)
         self._instance_secrets.pop(f"__session_{session_id}", None)
         self._inc_metric("sessions_deleted")
 
@@ -2891,7 +3474,11 @@ class SessionOrchestrator:
             )
             hydration = await asyncio.to_thread(hydrate_env_file, clone_dir, write_file=False)
             runtime_hydrated_vars = dict(hydration.hydrated_vars)
-            stack = await asyncio.to_thread(detect_stack, clone_dir)
+            stack = await asyncio.to_thread(
+                detect_stack,
+                clone_dir,
+                default_preview_mode=self.settings.js_preview_mode,
+            )
             if runtime_hydrated_vars:
                 stack = stack.model_copy(
                     update={
@@ -2910,11 +3497,9 @@ class SessionOrchestrator:
                 owner_id="system:warm-pool",
                 is_private=False,
             )
-            layer_cache_key = compute_build_key(
+            layer_cache_key = compute_shared_layer_cache_key(
                 canonical_repo_url=canonical_url,
-                commit_sha="shared-layers",
                 stack=stack,
-                public_env={},
                 owner_id="system:warm-pool",
                 is_private=False,
             )

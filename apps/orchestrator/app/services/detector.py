@@ -1,5 +1,6 @@
 import ast
 import json
+import os
 import re
 from pathlib import Path
 from typing import Literal
@@ -11,6 +12,7 @@ from app.schemas import (
     BuildMode,
     DetectedStack,
     HealthcheckConfig,
+    PreviewMode,
     ResourceProfile,
     ServiceKind,
     ServiceSpec,
@@ -40,7 +42,7 @@ from app.services.detectors.capabilities import (
     _select_primary_package_json,
     _walk_repo_files,
 )
-from app.services.env_hydrator import inspect_writable_needs
+from app.services.env_hydrator import compute_repo_source_size_mb, inspect_writable_needs
 
 __all__ = [
     "BranchboxConfigError",
@@ -80,6 +82,33 @@ def _normalize_container_cwd(cwd: str | None) -> str:
     return f"/app/{val.lstrip('./')}"
 
 
+def _default_js_preview_mode(explicit: PreviewMode | None = None) -> PreviewMode:
+    if explicit in {"fast", "production"}:
+        return explicit
+    env_val = os.environ.get("JS_PREVIEW_MODE", "fast").strip().lower()
+    return "production" if env_val == "production" else "fast"
+
+
+def _cmd_is_fast_preview_node(cmd: str) -> bool:
+    low = cmd.lower()
+    return any(
+        tok in low
+        for tok in (
+            "next dev",
+            "next start",
+            "vite --host",
+            "vite dev",
+            "vite preview",
+            "astro dev",
+            "astro preview",
+            "nuxt dev",
+            "pnpm run dev",
+            "npm run dev",
+            "yarn dev",
+        )
+    )
+
+
 def _finalize_stack(
     *,
     repo_dir: Path,
@@ -98,6 +127,8 @@ def _finalize_stack(
     caps: _RepoCapabilities,
     forced_profile: ResourceProfile | None = None,
     forced_mode: BuildMode | None = None,
+    forced_preview_mode: PreviewMode | None = None,
+    default_preview_mode: PreviewMode = "fast",
     root_subdir: str = ".",
     dockerfile_path: str | None = None,
     dockerfile_exposed_ports: list[int] | None = None,
@@ -207,20 +238,26 @@ def _finalize_stack(
             mode = "nixpacks"
         elif (caps.has_rust and not caps.has_node and not caps.has_python) or has_rust_service or caps.has_go or caps.has_dart:
             mode = "recipe"
-        elif has_python_service and not caps.has_node and (
-            caps.has_pyproject
-            or caps.has_django
-            or caps.has_streamlit
-            or caps.has_gradio
-            or caps.has_flask
-            or caps.has_fastapi
-            or not caps.has_python_manifest
+        elif (
+            has_python_service
+            and not caps.has_node
+            and (
+                caps.has_pyproject
+                or caps.has_django
+                or caps.has_streamlit
+                or caps.has_gradio
+                or caps.has_flask
+                or caps.has_fastapi
+                or not caps.has_python_manifest
+            )
         ):
             mode = "recipe"
+        elif caps.has_node or caps.has_python or has_python_service:
+            mode = "standard"
         else:
             mode = "nixpacks"
 
-    if mode in {"nixpacks", "static_html"}:
+    if mode in {"standard", "nixpacks", "static_html"}:
         primary_web_port = 3000
         for svc in services_sorted:
             if svc.is_primary_web:
@@ -253,7 +290,29 @@ def _finalize_stack(
     elif mode == "native_dockerfile" and not languages:
         languages.append("Dockerfile")
 
+    if mode in {"native_dockerfile", "static_html"}:
+        effective_preview_mode: PreviewMode = "production"
+    elif forced_preview_mode is not None:
+        effective_preview_mode = forced_preview_mode
+    elif caps.has_node and any(s.kind == "node_web" and _cmd_is_fast_preview_node(s.cmd) for s in services_sorted):
+        effective_preview_mode = default_preview_mode
+    else:
+        effective_preview_mode = "production"
+
+    if effective_preview_mode == "fast":
+        updated_fast_svcs: list[ServiceSpec] = []
+        for s in services_sorted:
+            if s.kind == "node_web" and s.env.get("NODE_ENV") == "production" and _cmd_is_fast_preview_node(s.cmd):
+                cleaned_env = {k: v for k, v in s.env.items() if k != "NODE_ENV"}
+                updated_fast_svcs.append(s.model_copy(update={"env": cleaned_env}))
+            else:
+                updated_fast_svcs.append(s)
+        services_sorted = updated_fast_svcs
+
     writable = inspect_writable_needs(repo_dir, has_env_example=caps.has_env_example)
+    fast_js_writable = effective_preview_mode == "fast" and caps.has_node
+    needs_writable = writable.needs_writable_workspace or fast_js_writable
+    use_workspace = (writable.use_workspace_copy or (fast_js_writable and writable.repo_size_mb < 64.0)) and mode != "native_dockerfile"
 
     effective_source = source
     if source == "heuristic" and mode == "recipe":
@@ -282,6 +341,7 @@ def _finalize_stack(
         node_is_monorepo=caps.node_is_monorepo,
         node_has_build_script=caps.node_has_build,
         node_root_has_build_script=caps.node_root_has_build,
+        preview_mode=effective_preview_mode,
         python_tool=caps.python_tool,
         python_version_hint=caps.python_version_hint,
         runtime_versions=dict(caps.runtime_versions),
@@ -294,8 +354,8 @@ def _finalize_stack(
         root_subdir=root_subdir,
         dockerfile_path=dockerfile_path,
         dockerfile_exposed_ports=dockerfile_exposed_ports or [],
-        needs_writable_workspace=writable.needs_writable_workspace,
-        use_workspace_copy=writable.use_workspace_copy and mode != "native_dockerfile",
+        needs_writable_workspace=needs_writable,
+        use_workspace_copy=use_workspace,
         writable_paths=writable.writable_paths,
         has_env_example=caps.has_env_example,
         apt_pkgs=list(apt_pkgs or []),
@@ -412,6 +472,7 @@ def _detect_from_branchbox_yml(
     files: list[Path],
     *,
     allow_native_dockerfile: bool = True,
+    default_preview_mode: PreviewMode = "fast",
 ) -> DetectedStack:
     cfg = load_branchbox_yml_config(yml_path)
     effective_subdir = (
@@ -512,6 +573,7 @@ def _detect_from_branchbox_yml(
         base_stack = detect_stack(
             scan_dir,
             allow_native_dockerfile=allow_native_dockerfile,
+            default_preview_mode=default_preview_mode,
             _ignore_branchbox_yml=True,
         )
         services = list(base_stack.services)
@@ -528,6 +590,11 @@ def _detect_from_branchbox_yml(
                 port=cfg.port,
                 cwd=_normalize_container_cwd(norm_subdir),
             )
+
+    has_yml_cmd_override = bool(cfg.services or top_start_cmd or top_build_cmd or df_rel)
+    yml_preview_mode: PreviewMode | None = cfg.preview_mode
+    if yml_preview_mode is None and has_yml_cmd_override:
+        yml_preview_mode = "production"
 
     if caps.has_mosquitto and not any(s.kind == "broker" for s in services):
         broker_name = _sanitize_service_name("mosquitto", seen_names)
@@ -550,6 +617,8 @@ def _detect_from_branchbox_yml(
         services=services,
         caps=caps,
         forced_profile=forced_profile,
+        forced_preview_mode=yml_preview_mode,
+        default_preview_mode=default_preview_mode,
         root_subdir=norm_subdir,
         apt_pkgs=apt_pkgs,
         setup_cmd=setup_cmd,
@@ -938,18 +1007,21 @@ def _detect_primary_node_service(
     else:
         exec_prefix = "npx --no-install "
 
-    if "next" in deps:
+    start_script = str(scripts.get("start") or "").strip().lower()
+    bin_path = 'PATH="./node_modules/.bin:../node_modules/.bin:../../node_modules/.bin:$PATH"; '
+
+    if "next" in deps and (not start_script or "next" in start_script):
         next_bin = (
-            'PATH="./node_modules/.bin:../node_modules/.bin:$PATH"; '
+            f"{bin_path}"
             'NEXT_CMD=$(command -v next || true); '
             'NEXT_DEV_FLAGS=""; '
-            'if [ -L node_modules ] && [ -n "$NEXT_CMD" ] && '
+            'if ( [ -L node_modules ] || [ -L ../node_modules ] || [ -L ../../node_modules ] ) && [ -n "$NEXT_CMD" ] && '
             '"$NEXT_CMD" dev --help 2>&1 | grep -q -- "--webpack"; then '
             'NEXT_DEV_FLAGS="--webpack"; fi; '
         )
         cmd = (
             f"{next_bin}"
-            "if [ -f .next/BUILD_ID ]; then "
+            'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -f .next/BUILD_ID ]; then '
             'if [ -n "$NEXT_CMD" ]; then NODE_ENV=production "$NEXT_CMD" start -H 0.0.0.0 -p 3000; '
             f"else NODE_ENV=production {exec_prefix}next start -H 0.0.0.0 -p 3000; fi; "
             "else "
@@ -962,34 +1034,70 @@ def _detect_primary_node_service(
             "HOST": "0.0.0.0",
             "HOSTNAME": "0.0.0.0",
         }
-    elif "vite" in deps and "start" not in scripts:
+    elif "vite" in deps and (not start_script or "vite" in start_script):
         cmd = (
-            'PATH="./node_modules/.bin:../node_modules/.bin:$PATH"; '
+            f"{bin_path}"
             'VITE_CMD=$(command -v vite || true); '
-            'if [ -d dist ]; then '
-            'if [ -n "$VITE_CMD" ]; then "$VITE_CMD" preview --host 0.0.0.0 --port 3000; '
-            f'else {exec_prefix}vite preview --host 0.0.0.0 --port 3000; fi; '
-            'elif [ -d build ]; then '
-            'if [ -n "$VITE_CMD" ]; then "$VITE_CMD" preview --outDir build --host 0.0.0.0 --port 3000; '
-            f'else {exec_prefix}vite preview --outDir build --host 0.0.0.0 --port 3000; fi; '
+            'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -d dist ]; then '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=production "$VITE_CMD" preview --host 0.0.0.0 --port 3000; '
+            f'else NODE_ENV=production {exec_prefix}vite preview --host 0.0.0.0 --port 3000; fi; '
+            'elif [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -d build ]; then '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=production "$VITE_CMD" preview --outDir build --host 0.0.0.0 --port 3000; '
+            f'else NODE_ENV=production {exec_prefix}vite preview --outDir build --host 0.0.0.0 --port 3000; fi; '
             'else '
-            'if [ -n "$VITE_CMD" ]; then "$VITE_CMD" --host 0.0.0.0 --port 3000; '
-            f'else {exec_prefix}vite --host 0.0.0.0 --port 3000; fi; '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=development "$VITE_CMD" --host 0.0.0.0 --port 3000; '
+            f'else NODE_ENV=development {exec_prefix}vite --host 0.0.0.0 --port 3000; fi; '
             'fi'
         )
         node_env = {
             "PORT": "3000",
             "HOST": "0.0.0.0",
             "HOSTNAME": "0.0.0.0",
-            "NODE_ENV": "production",
         }
-    elif "astro" in deps and "start" not in scripts:
+    elif "@sveltejs/kit" in deps and (not start_script or "vite" in start_script or "svelte" in start_script):
         cmd = (
-            'PATH="./node_modules/.bin:../node_modules/.bin:$PATH"; '
+            f"{bin_path}"
+            'VITE_CMD=$(command -v vite || true); '
+            'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && { [ -d build ] || [ -d .svelte-kit/output ]; }; then '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=production "$VITE_CMD" preview --host 0.0.0.0 --port 3000; '
+            f'else NODE_ENV=production {exec_prefix}vite preview --host 0.0.0.0 --port 3000; fi; '
+            'else '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=development "$VITE_CMD" dev --host 0.0.0.0 --port 3000; '
+            f'else NODE_ENV=development {exec_prefix}vite dev --host 0.0.0.0 --port 3000; fi; '
+            'fi'
+        )
+        node_env = {
+            "PORT": "3000",
+            "HOST": "0.0.0.0",
+            "HOSTNAME": "0.0.0.0",
+        }
+    elif "nuxt" in deps and (not start_script or "nuxt" in start_script):
+        cmd = (
+            f"{bin_path}"
+            'NUXT_CMD=$(command -v nuxt || true); '
+            'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -f .output/server/index.mjs ]; then '
+            'NODE_ENV=production node .output/server/index.mjs; '
+            'else '
+            'if [ -n "$NUXT_CMD" ]; then NODE_ENV=development "$NUXT_CMD" dev --host 0.0.0.0 --port 3000; '
+            f'else NODE_ENV=development {exec_prefix}nuxt dev --host 0.0.0.0 --port 3000; fi; '
+            'fi'
+        )
+        node_env = {
+            "PORT": "3000",
+            "HOST": "0.0.0.0",
+            "HOSTNAME": "0.0.0.0",
+        }
+    elif "astro" in deps and (not start_script or "astro" in start_script):
+        cmd = (
+            f"{bin_path}"
             'ASTRO_CMD=$(command -v astro || true); '
-            'if [ -n "$ASTRO_CMD" ]; then '
-            '"$ASTRO_CMD" preview --host 0.0.0.0 --port 3000 || "$ASTRO_CMD" dev --host 0.0.0.0 --port 3000; '
-            f'else {exec_prefix}astro preview --host 0.0.0.0 --port 3000 || {exec_prefix}astro dev --host 0.0.0.0 --port 3000; fi'
+            'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -d dist ]; then '
+            'if [ -n "$ASTRO_CMD" ]; then NODE_ENV=production "$ASTRO_CMD" preview --host 0.0.0.0 --port 3000; '
+            f'else NODE_ENV=production {exec_prefix}astro preview --host 0.0.0.0 --port 3000; fi; '
+            'else '
+            'if [ -n "$ASTRO_CMD" ]; then NODE_ENV=development "$ASTRO_CMD" dev --host 0.0.0.0 --port 3000; '
+            f'else NODE_ENV=development {exec_prefix}astro dev --host 0.0.0.0 --port 3000; fi; '
+            'fi'
         )
         node_env = {
             "PORT": "3000",
@@ -1041,6 +1149,8 @@ def _detect_heuristic(
     repo_dir: Path,
     files: list[Path],
     caps: _RepoCapabilities | None = None,
+    *,
+    default_preview_mode: PreviewMode = "fast",
 ) -> DetectedStack:
     caps = caps or _scan_repo_capabilities(repo_dir, files)
 
@@ -1603,6 +1713,7 @@ def _detect_heuristic(
         source="heuristic",
         services=services,
         caps=caps,
+        default_preview_mode=default_preview_mode,
     )
 
 
@@ -1708,7 +1819,7 @@ def _apply_session_overrides(
             cwd=_normalize_container_cwd(root_subdir),
         )
         if mode == "static_html" and overrides.start_cmd:
-            mode = "nixpacks"
+            mode = "standard" if (stack.has_node or stack.has_python) else "nixpacks"
         if overrides.port:
             primary_web_port = overrides.port
 
@@ -1723,6 +1834,22 @@ def _apply_session_overrides(
         if all(existing.kind != bs.kind for existing in merged_backing):
             merged_backing.append(bs)
 
+    has_explicit_cmd_override = bool(
+        overrides.dockerfile_path or overrides.build_cmd or overrides.start_cmd or overrides.services
+    )
+    if overrides.preview_mode is not None:
+        effective_preview_mode: PreviewMode = "production" if mode == "native_dockerfile" else overrides.preview_mode
+    elif has_explicit_cmd_override:
+        effective_preview_mode = "production"
+    else:
+        effective_preview_mode = "production" if mode == "native_dockerfile" else stack.preview_mode
+
+    needs_writable = stack.needs_writable_workspace
+    use_workspace = stack.use_workspace_copy and mode != "native_dockerfile"
+    if effective_preview_mode == "fast" and stack.has_node and mode != "native_dockerfile":
+        needs_writable = True
+        use_workspace = compute_repo_source_size_mb(repo_dir) < 64.0
+
     primary_port_resolved = next((s.port for s in services if s.is_primary_web and s.port), primary_web_port)
     return stack.model_copy(
         update={
@@ -1731,6 +1858,9 @@ def _apply_session_overrides(
             "root_subdir": root_subdir,
             "dockerfile_path": dockerfile_path,
             "resource_profile": overrides.resource_profile or stack.resource_profile,
+            "preview_mode": effective_preview_mode,
+            "needs_writable_workspace": needs_writable,
+            "use_workspace_copy": use_workspace,
             "services": services,
             "primary_web_port": primary_port_resolved,
             "apt_pkgs": merged_apt,
@@ -1750,6 +1880,7 @@ def _detect_compose_in_dir(
     files: list[Path],
     *,
     caps: _RepoCapabilities,
+    default_preview_mode: PreviewMode = "fast",
 ) -> DetectedStack | None:
     """Translate a security-safe Compose service subset into a supervisor stack."""
     compose_path: Path | None = None
@@ -1798,6 +1929,7 @@ def _detect_compose_in_dir(
         services=services,
         caps=caps,
         forced_mode="polyglot_supervisor",
+        default_preview_mode=default_preview_mode,
     )
     return stack
 
@@ -1808,6 +1940,7 @@ def _detect_stack_in_dir(
     *,
     allow_native_dockerfile: bool = True,
     ignore_branchbox_yml: bool = False,
+    default_preview_mode: PreviewMode = "fast",
 ) -> DetectedStack:
     if not ignore_branchbox_yml:
         for candidate_name in (".branchbox.yml", ".branchbox.yaml"):
@@ -1818,6 +1951,7 @@ def _detect_stack_in_dir(
                     scan_dir,
                     files,
                     allow_native_dockerfile=allow_native_dockerfile,
+                    default_preview_mode=default_preview_mode,
                 )
 
     caps = _scan_repo_capabilities(scan_dir, files)
@@ -1828,7 +1962,12 @@ def _detect_stack_in_dir(
             if df_path.is_file() and not _should_prefer_polyglot_over_dockerfile(df_path, caps):
                 return _detect_from_dockerfile(df_path, scan_dir, files, caps=caps)
 
-    compose_stack = _detect_compose_in_dir(scan_dir, files, caps=caps)
+    compose_stack = _detect_compose_in_dir(
+        scan_dir,
+        files,
+        caps=caps,
+        default_preview_mode=default_preview_mode,
+    )
     if compose_stack is not None:
         return compose_stack
 
@@ -1842,7 +1981,7 @@ def _detect_stack_in_dir(
         if proc_stack is not None:
             return proc_stack
 
-    return _detect_heuristic(scan_dir, files, caps=caps)
+    return _detect_heuristic(scan_dir, files, caps=caps, default_preview_mode=default_preview_mode)
 
 
 def detect_stack(
@@ -1850,9 +1989,11 @@ def detect_stack(
     *,
     allow_native_dockerfile: bool = True,
     overrides: SessionOverrides | None = None,
+    default_preview_mode: PreviewMode | None = None,
     _ignore_branchbox_yml: bool = False,
 ) -> DetectedStack:
     """Scan repo with precedence: overrides > .branchbox.yml -> Dockerfile -> Static -> Procfile -> Heuristic."""
+    eff_default_preview = _default_js_preview_mode(default_preview_mode)
     files = _walk_repo_files(repo_dir, max_depth=5)
 
     # Multi-app monorepo selection override
@@ -1865,9 +2006,16 @@ def detect_stack(
         has_py = False
         has_go = False
         has_rust = False
+        any_fast_preview = False
         for idx, rel_app in enumerate(overrides.selected_apps):
             app_dir, norm_app = _resolve_contained_path(repo_dir, rel_app, expect_dir=True)
-            sub_stack = detect_stack(app_dir, allow_native_dockerfile=False)
+            sub_stack = detect_stack(
+                app_dir,
+                allow_native_dockerfile=False,
+                default_preview_mode=eff_default_preview,
+            )
+            if sub_stack.preview_mode == "fast":
+                any_fast_preview = True
             for lang in sub_stack.languages:
                 if lang not in merged_langs:
                     merged_langs.append(lang)
@@ -1906,6 +2054,7 @@ def detect_stack(
             has_python=has_py,
             has_go=has_go,
             has_rust=has_rust,
+            preview_mode="fast" if any_fast_preview else "production",
             primary_web_port=3000,
             services=combined_services,
         )
@@ -1927,6 +2076,7 @@ def detect_stack(
             scan_files,
             allow_native_dockerfile=allow_native_dockerfile,
             ignore_branchbox_yml=_ignore_branchbox_yml,
+            default_preview_mode=eff_default_preview,
         )
         rel_cwd = _normalize_container_cwd(norm_subdir)
         rewritten_svcs = [
@@ -1966,6 +2116,7 @@ def detect_stack(
             files,
             allow_native_dockerfile=allow_native_dockerfile,
             ignore_branchbox_yml=_ignore_branchbox_yml,
+            default_preview_mode=eff_default_preview,
         )
         norm_subdir = stack.root_subdir
 

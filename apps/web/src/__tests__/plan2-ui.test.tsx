@@ -6,8 +6,27 @@ import {
   createEmptyOverridesDraft,
   serializeOverridesDraft,
 } from "../components/OverridesEditor";
+import { PreviewToolbar } from "../components/PreviewToolbar";
 import { RepoForm } from "../components/RepoForm";
-import { BranchInstance } from "../components/types";
+import { BranchInstance, SandboxSession } from "../components/types";
+
+function makeSession(instance: BranchInstance): SandboxSession {
+  return {
+    session_id: "sess1",
+    repo_url: "https://github.com/acme/app",
+    owner: "acme",
+    repo_name: "app",
+    base_branch: instance.branch_name,
+    preview_url: instance.preview_url,
+    instances: [instance],
+    status: instance.status === "running" ? "running" : instance.status === "failed" ? "failed" : "initializing",
+    created_at: new Date(Date.now() - 60_000).toISOString(),
+    expires_at: new Date(Date.now() + 900_000).toISOString(),
+    max_expires_at: new Date(Date.now() + 3_500_000).toISOString(),
+    extended_count: 0,
+    updated_at: new Date().toISOString(),
+  };
+}
 
 describe("Plan 2 UI diagnostics, timings, overrides, and preflight", () => {
   it("renders C8 diagnostics card, S0 timing chips, C2 backing pills, and triggers Retry with Overrides", () => {
@@ -50,20 +69,33 @@ describe("Plan 2 UI diagnostics, timings, overrides, and preflight", () => {
     };
 
     render(
-      <BranchPreviewPane
-        instance={instance}
-        isDraggingDivider={false}
-        onRestartBranch={vi.fn(async () => {})}
-        onRetryWithOverrides={onRetry}
-      />
+      <>
+        <PreviewToolbar
+          session={makeSession(instance)}
+          instances={[instance]}
+          viewport="full"
+          onViewportChange={vi.fn()}
+          onReloadBranch={vi.fn()}
+          onRestartBranch={vi.fn(async () => {})}
+          restartingByBranch={{}}
+          onExtendSession={vi.fn(async () => {})}
+        />
+        <BranchPreviewPane
+          instance={instance}
+          isDraggingDivider={false}
+          onRetryWithOverrides={onRetry}
+        />
+      </>
     );
+
+    fireEvent.click(screen.getByTitle("Inspect Stack, Isolation & Timings"));
 
     expect(screen.getByText("cfg:branchbox_yml")).toBeInTheDocument();
     expect(screen.getByText("postgres")).toBeInTheDocument();
     expect(screen.getByText("redis")).toBeInTheDocument();
     expect(screen.getByText("cache-hit")).toBeInTheDocument();
     expect(screen.getByText("deduped")).toBeInTheDocument();
-    expect(screen.getByText("build 12.4s")).toBeInTheDocument();
+    expect(screen.getByText(/build 12\.4s/)).toBeInTheDocument();
     expect(screen.getByText("loopback_bind")).toBeInTheDocument();
     expect(screen.getByText("stage: health_probe")).toBeInTheDocument();
     expect(screen.getByText(/Enable loopback forwarder/)).toBeInTheDocument();
@@ -105,6 +137,62 @@ describe("Plan 2 UI diagnostics, timings, overrides, and preflight", () => {
 
     fireEvent.click(screen.getByText("Advanced Overrides"));
     expect(screen.getByPlaceholderText("e.g. apps/web")).toBeInTheDocument();
+    expect(screen.getByLabelText("JS/TS Preview Mode")).toBeInTheDocument();
+  });
+
+  it("serializes JS/TS preview_mode override and displays fast-preview chip in RuntimeInspectorPopover", () => {
+    const fastDraft = createEmptyOverridesDraft({ preview_mode: "production" });
+    expect(fastDraft.preview_mode).toBe("production");
+    expect(serializeOverridesDraft(fastDraft).overrides).toEqual({ preview_mode: "production" });
+
+    const autoDraft = createEmptyOverridesDraft({});
+    expect(serializeOverridesDraft(autoDraft).overrides).toBeNull();
+
+    const instance: BranchInstance = {
+      instance_id: "sess2-0",
+      branch_name: "main",
+      branch_slug: "main--next-sess2",
+      status: "running",
+      network_name: "isolated",
+      preview_url: "http://main--next-sess2.localtest.me",
+      secondary_urls: {},
+      resource_profile: "standard",
+      mode: "nixpacks",
+      detected_stack: {
+        mode: "nixpacks",
+        resource_profile: "standard",
+        source: "heuristic",
+        languages: ["Next.js"],
+        has_mosquitto: false,
+        has_c: false,
+        has_python: false,
+        has_ml: false,
+        has_node: true,
+        preview_mode: "fast",
+        services: [],
+      },
+      services: [],
+    };
+    render(
+      <>
+        <PreviewToolbar
+          session={makeSession(instance)}
+          instances={[instance]}
+          viewport="full"
+          onViewportChange={vi.fn()}
+          onReloadBranch={vi.fn()}
+          onRestartBranch={vi.fn(async () => {})}
+          restartingByBranch={{}}
+          onExtendSession={vi.fn(async () => {})}
+        />
+        <BranchPreviewPane
+          instance={instance}
+          isDraggingDivider={false}
+        />
+      </>
+    );
+    fireEvent.click(screen.getByTitle("Inspect Stack, Isolation & Timings"));
+    expect(screen.getByText("fast-preview")).toBeInTheDocument();
   });
 });
 

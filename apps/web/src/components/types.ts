@@ -17,7 +17,9 @@ export type SessionAggregateStatus =
   | "stopped";
 
 export type ResourceProfile = "small" | "standard" | "large" | "ml" | "polyglot_ml";
+export type PreviewMode = "fast" | "production";
 export type BuildMode =
+  | "standard"
   | "nixpacks"
   | "polyglot_supervisor"
   | "native_dockerfile"
@@ -129,6 +131,7 @@ export interface SessionOverrides {
   setup_cmd?: string | null;
   port?: number | null;
   resource_profile?: ResourceProfile | null;
+  preview_mode?: PreviewMode | null;
   startup_timeout_seconds?: number | null;
   loopback_forwarder?: boolean;
   backing_services?: Array<BackingServiceKind | BackingServiceConfig>;
@@ -212,6 +215,7 @@ export interface DetectedStack {
   has_python: boolean;
   has_ml: boolean;
   has_node: boolean;
+  preview_mode?: PreviewMode;
   runtime_versions?: Record<string, string>;
   has_compose_file?: boolean;
   compose_services_count?: number;
@@ -296,11 +300,20 @@ export interface BranchInstance {
   backing_services?: string[];
   backing_service_status?: BackingServiceHealth[];
   effective_config_source?: string | null;
+  auto_heals?: string[];
+  source_type?: "git" | "upload";
+  project_name?: string | null;
+  upload_file_count?: number | null;
+  upload_size_bytes?: number | null;
 }
 
 export interface SandboxSession {
   session_id: string;
   owner_id?: string;
+  source_type?: "git" | "upload";
+  project_name?: string | null;
+  upload_file_count?: number | null;
+  upload_size_bytes?: number | null;
   repo_url: string;
   owner: string;
   repo_name: string;

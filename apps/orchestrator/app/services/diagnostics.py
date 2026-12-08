@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import re
 from collections.abc import Sequence
 
@@ -20,6 +21,10 @@ ERROR_CODES: tuple[str, ...] = (
     "missing_env",
     "missing_backing_service",
     "unsupported_compose_feature",
+    "typescript_error",
+    "eslint_error",
+    "lockfile_mismatch",
+    "build_oom",
     "build_failed",
     "dependency_failed",
     "egress_blocked",
@@ -46,6 +51,10 @@ RETRYABLE_WITH_OVERRIDES_CODES: frozenset[str] = frozenset(
         "ambiguous_app",
         "missing_env",
         "missing_backing_service",
+        "typescript_error",
+        "eslint_error",
+        "lockfile_mismatch",
+        "build_oom",
         "build_failed",
         "dependency_failed",
         "build_timeout",
@@ -64,6 +73,49 @@ _HOST_PATH_RE = re.compile(
 _URI_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^@\s]+@)")
 _OOM_PATTERN = re.compile(
     r"\b(?:oom(?:[- _]?kill(?:ed)?)?|out of memory|exit(?:ed)?(?:\s+with)?(?:\s+status|\s+code)?\s*:?\s*137|sigkill)\b"
+)
+_BUILDKIT_STEP_PREFIX_RE = re.compile(r"^#\d+\s+(?:\d+\.\d+\s+|DONE\s+|ERROR\s+)?")
+_TS_CODE_RE = re.compile(r"\berror\s+TS\d+\s*:\s*.+", re.IGNORECASE)
+_TS_FILE_LOC_RE = re.compile(
+    r"(?P<file>(?:\./)?[A-Za-z0-9_@./-]+\.(?:tsx?|mts|cts))(?:\(\d+,\d+\)|:\d+:\d+)?"
+)
+_NEXT_TYPE_ERR_RE = re.compile(r"\bType error:\s*.+", re.IGNORECASE)
+_ESLINT_RULE_LINE_RE = re.compile(
+    r"^\s*\d+:\d+\s+Error:\s+.+?\s+[a-z0-9@_-]+(?:/[a-z0-9@._-]+)+\s*$"
+)
+_ESLINT_SUMMARY_RE = re.compile(r"[✖×]\s*\d+\s+problems?\s*\(\s*\d+\s+errors?", re.IGNORECASE)
+_BUILDKIT_PROCESS_FAIL_RE = re.compile(
+    r'process\s+"(?:/bin/)?(?:ba)?sh\s+-c\s+(?P<cmd>.+?)"\s+did not complete successfully',
+    re.IGNORECASE,
+)
+_PKG_INSTALL_CMD_RE = re.compile(
+    r"\b(?:npm\s+(?:ci|install|i)\b|pnpm\s+(?:install|i)\b|yarn\s+install\b|"
+    r"(?:uv\s+)?pip\s+install\b|poetry\s+install\b|apt-get\s+install\b|"
+    r"cargo\s+fetch\b|bundle\s+install\b|composer\s+install\b)",
+    re.IGNORECASE,
+)
+_JS_BUILD_CMD_RE = re.compile(
+    r"\b(?:pnpm\s+(?:run\s+)?build|npm\s+run\s+build|yarn\s+(?:run\s+)?build|next\s+build|vite\s+build)\b",
+    re.IGNORECASE,
+)
+_INSTALL_ERROR_TOKENS: tuple[str, ...] = (
+    "eresolve",
+    "etarget",
+    "enotfound",
+    "err_pnpm_no_matching_version",
+    "err_pnpm_fetch_",
+    "err_pnpm_peer_",
+    "err_pnpm_workspace_pkg_not_found",
+    "no matching distribution",
+    "resolutionimpossible",
+    "could not find a version",
+    "unable to locate package",
+    "has no installation candidate",
+    "could not resolve dependency",
+    "could not satisfy dependencies",
+    "failed building wheel for",
+    "failed to download",
+    "bb_pip_install.py",
 )
 
 
@@ -115,6 +167,22 @@ _SUGGESTIONS: dict[str, tuple[str, str]] = {
     "unsupported_compose_feature": (
         "repo_config",
         "Remove privileged/host-network/host-bind mounts from docker-compose.yml or configure .branchbox.yml.",
+    ),
+    "typescript_error": (
+        "repo_config",
+        "Fix the TypeScript compilation error or retry in fast preview mode / override build_cmd.",
+    ),
+    "eslint_error": (
+        "repo_config",
+        "Fix the ESLint error reported during build or retry in fast preview mode / override build_cmd.",
+    ),
+    "lockfile_mismatch": (
+        "repo_config",
+        "Update the outdated lockfile (pnpm-lock.yaml / package-lock.json) or retry with relaxed install flags.",
+    ),
+    "build_oom": (
+        "capacity",
+        "Build exceeded available memory (OOM). Retry with resource_profile='large' or 'polyglot_ml'.",
     ),
     "build_failed": (
         "repo_config",
@@ -187,27 +255,252 @@ _SUGGESTIONS: dict[str, tuple[str, str]] = {
 }
 
 
-def classify_failure(
+@dataclass(frozen=True)
+class BuildFailureAnalysis:
+    detail: DiagnosticDetail
+    offending_file: str | None = None
+    offending_line: str | None = None
+
+
+def _strip_buildkit_prefix(line: str) -> str:
+    return _BUILDKIT_STEP_PREFIX_RE.sub("", line).strip()
+
+
+def _clean_file_ref(raw_path: str) -> str:
+    cleaned = raw_path.strip()
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _extract_typescript_context(lines: Sequence[str]) -> tuple[str | None, str | None, int | None]:
+    """Return (offending_file, snippet, line_idx) if a TypeScript compile error is found."""
+    for idx in range(len(lines) - 1, -1, -1):
+        clean = _strip_buildkit_prefix(lines[idx])
+        if _TS_CODE_RE.search(clean):
+            file_match = _TS_FILE_LOC_RE.search(clean)
+            if not file_match:
+                for back in range(1, min(4, idx + 1)):
+                    prev_clean = _strip_buildkit_prefix(lines[idx - back])
+                    file_match = _TS_FILE_LOC_RE.search(prev_clean)
+                    if file_match:
+                        break
+            offending_file = _clean_file_ref(file_match.group("file")) if file_match else None
+            return offending_file, clean, idx
+
+    has_failed_compile = any("failed to compile" in _strip_buildkit_prefix(ln).lower() for ln in lines)
+    for idx in range(len(lines) - 1, -1, -1):
+        clean = _strip_buildkit_prefix(lines[idx])
+        if _NEXT_TYPE_ERR_RE.search(clean):
+            file_match = None
+            file_line = ""
+            for back in range(1, min(5, idx + 1)):
+                prev_clean = _strip_buildkit_prefix(lines[idx - back])
+                candidate = _TS_FILE_LOC_RE.search(prev_clean)
+                if candidate:
+                    file_match = candidate
+                    file_line = prev_clean
+                    break
+            if has_failed_compile or file_match is not None:
+                offending_file = _clean_file_ref(file_match.group("file")) if file_match else None
+                snippet = f"{file_line} — {clean}" if file_line else clean
+                return offending_file, snippet, idx
+    return None, None, None
+
+
+def _extract_eslint_context(lines: Sequence[str]) -> tuple[str | None, str | None, int | None]:
+    """Return (offending_file, snippet, line_idx) if an ESLint build/lint failure is found."""
+    has_failed_compile = any("failed to compile" in _strip_buildkit_prefix(ln).lower() for ln in lines)
+    for idx in range(len(lines) - 1, -1, -1):
+        clean = _strip_buildkit_prefix(lines[idx])
+        if _ESLINT_RULE_LINE_RE.match(clean):
+            offending_file: str | None = None
+            for back in range(1, min(4, idx + 1)):
+                prev = _strip_buildkit_prefix(lines[idx - back])
+                if prev and ("/" in prev or prev.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs"))):
+                    offending_file = _clean_file_ref(prev.split(":", 1)[0])
+                    break
+            return offending_file, clean, idx
+        low = clean.lower()
+        if "eslint" in low and "ignoreduringbuilds" not in low:
+            if (
+                has_failed_compile
+                or "parsing error" in low
+                or "eslint error" in low
+                or "need to disable some eslint rules" in low
+            ):
+                return None, clean, idx
+        if _ESLINT_SUMMARY_RE.search(clean):
+            return None, clean, idx
+    return None, None, None
+
+
+def _extract_lockfile_context(lines: Sequence[str]) -> tuple[str | None, int | None]:
+    for idx in range(len(lines) - 1, -1, -1):
+        clean = _strip_buildkit_prefix(lines[idx])
+        low = clean.lower()
+        if "err_pnpm_outdated_lockfile" in low:
+            return clean, idx
+        if "can only install packages when your package.json and package-lock.json" in low:
+            return clean, idx
+        if "your lockfile needs to be updated" in low:
+            return clean, idx
+        if "eusage" in low and any(tok in low for tok in ("npm ci", "lock", "sync")):
+            return clean, idx
+        if "frozen-lockfile" in low and any(tok in low for tok in ("outdated", "lockfile", "err_pnpm", "needs to be updated")):
+            return clean, idx
+    return None, None
+
+
+def _extract_build_oom_context(lines: Sequence[str]) -> tuple[str | None, int | None]:
+    for idx in range(len(lines) - 1, -1, -1):
+        clean = _strip_buildkit_prefix(lines[idx])
+        low = clean.lower()
+        if "javascript heap out of memory" in low:
+            return clean, idx
+        if "allocation failed" in low and "fatal error" in low:
+            return clean, idx
+        if re.search(r"(?:^|[:\s])Killed(?:\s|$|!)", clean) or _OOM_PATTERN.search(low):
+            return clean, idx
+    return None, None
+
+
+def _is_install_step_failure(lines: Sequence[str], lower: str) -> tuple[bool, str | None, int | None]:
+    """Return True only when an actual package manager install step failed."""
+    for idx in range(len(lines) - 1, -1, -1):
+        clean = _strip_buildkit_prefix(lines[idx])
+        low = clean.lower()
+        if any(tok in low for tok in _INSTALL_ERROR_TOKENS):
+            return True, clean, idx
+        proc_match = _BUILDKIT_PROCESS_FAIL_RE.search(clean)
+        if proc_match:
+            failed_cmd = proc_match.group("cmd")
+            if _PKG_INSTALL_CMD_RE.search(failed_cmd) and not _JS_BUILD_CMD_RE.search(failed_cmd):
+                return True, clean, idx
+        if "npm err!" in low or "npm error " in low:
+            # Exclude lifecycle failures from JS build scripts (e.g. `pnpm/npm run build`).
+            if (
+                "lifecycle script" not in low
+                and "run build" not in low
+                and any(tok in lower for tok in ("npm ci", "npm install", "eresolve", "etarget", "enotfound", "404 not found"))
+            ):
+                return True, clean, idx
+        if ("pnpm install" in low or "yarn install" in low) and (
+            "err_pnpm" in lower or "error" in low or "failed" in low
+        ):
+            if not _JS_BUILD_CMD_RE.search(clean):
+                return True, clean, idx
+    if any(tok in lower for tok in _INSTALL_ERROR_TOKENS):
+        return True, None, None
+    return False, None, None
+
+
+def _slice_relevant_tail(safe_lines: Sequence[str], focus_idx: int | None) -> list[str]:
+    if not safe_lines:
+        return []
+    if focus_idx is None or focus_idx < 0 or focus_idx >= len(safe_lines):
+        return list(safe_lines[-15:])
+    start = max(0, focus_idx - 5)
+    end = min(len(safe_lines), focus_idx + 10)
+    return list(safe_lines[start:end])
+
+
+def _classify_build_failure(
+    safe_msg: str,
+    scan_lines: Sequence[str],
+) -> tuple[str, str, str | None, str | None, int | None]:
+    """Return (code, summary, offending_file, offending_line, focus_idx) for a BuildError."""
+    haystack = f"{safe_msg}\n" + "\n".join(scan_lines)
+    lower = haystack.lower()
+    all_lines = [*scan_lines, safe_msg] if safe_msg else list(scan_lines)
+
+    if any(k in lower for k in ("timed out", "timeout", "deadline exceeded")):
+        return "build_timeout", safe_msg, None, None, None
+    if any(
+        k in lower
+        for k in (
+            "403 forbidden",
+            "proxy blocked",
+            "egress",
+            "tunnel connection failed",
+            "could not resolve host",
+            "temporary failure in name resolution",
+        )
+    ):
+        return "egress_blocked", safe_msg, None, None, None
+
+    oom_line, oom_idx = _extract_build_oom_context(all_lines)
+    if oom_line is not None:
+        summary = f"Build out of memory (OOM): {oom_line}"
+        return "build_oom", summary, None, oom_line, oom_idx
+
+    ts_file, ts_snippet, ts_idx = _extract_typescript_context(all_lines)
+    if ts_snippet is not None:
+        summary = (
+            f"TypeScript error in {ts_file}: {ts_snippet}"
+            if ts_file
+            else f"TypeScript error: {ts_snippet}"
+        )
+        return "typescript_error", summary, ts_file, ts_snippet, ts_idx
+
+    eslint_file, eslint_snippet, eslint_idx = _extract_eslint_context(all_lines)
+    if eslint_snippet is not None:
+        summary = (
+            f"ESLint error in {eslint_file}: {eslint_snippet}"
+            if eslint_file
+            else f"ESLint error: {eslint_snippet}"
+        )
+        return "eslint_error", summary, eslint_file, eslint_snippet, eslint_idx
+
+    lock_line, lock_idx = _extract_lockfile_context(all_lines)
+    if lock_line is not None:
+        return "lockfile_mismatch", f"Lockfile mismatch: {lock_line}", None, lock_line, lock_idx
+
+    if any(
+        k in lower
+        for k in (
+            "unsupported engine",
+            "unsupported python",
+            "unsupported node",
+            "does not match runtime",
+            "err_pnpm_unsupported_engine",
+        )
+    ):
+        return "unsupported_version", safe_msg, None, None, None
+
+    is_dep_fail, dep_line, dep_idx = _is_install_step_failure(all_lines, lower)
+    if is_dep_fail:
+        summary = f"Package installation failed: {dep_line}" if dep_line else safe_msg
+        return "dependency_failed", summary, None, dep_line, dep_idx
+
+    return "build_failed", safe_msg, None, None, None
+
+
+def analyze_failure(
     exc: BaseException,
     *,
     failing_stage: str = "provision",
     logs: Sequence[str] = (),
     secret_values: Sequence[str] = (),
     explicit_code: str | None = None,
-) -> DiagnosticDetail:
-    """Classify a failure exception and log tail into a safe C8 DiagnosticDetail."""
+) -> BuildFailureAnalysis:
+    """Classify a failure exception and logs into a DiagnosticDetail plus offending file/line context."""
     raw_msg = str(exc) or exc.__class__.__name__
     safe_msg = scrub_diagnostic_text(raw_msg, secret_values=secret_values)
-    safe_tail = [
+    safe_scan = [
         scrub_diagnostic_text(line, secret_values=secret_values)
-        for line in list(logs)[-15:]
+        for line in list(logs)[-80:]
         if line and line.strip()
     ]
-    haystack = f"{safe_msg}\n" + "\n".join(safe_tail)
+    safe_tail = list(safe_scan[-15:])
+    haystack = f"{safe_msg}\n" + "\n".join(safe_scan)
     lower = haystack.lower()
 
     code = explicit_code or getattr(exc, "error_code", None)
     stage = getattr(exc, "failing_stage", None) or failing_stage
+    summary = safe_msg
+    offending_file: str | None = None
+    offending_line: str | None = None
 
     if not code:
         exc_name = exc.__class__.__name__
@@ -239,45 +532,11 @@ def classify_failure(
             stage = "migrate"
         elif "BuildError" in exc_name:
             stage = "build"
-            if any(k in lower for k in ("timed out", "timeout", "deadline exceeded")):
-                code = "build_timeout"
-            elif any(
-                k in lower
-                for k in (
-                    "403 forbidden",
-                    "proxy blocked",
-                    "egress",
-                    "tunnel connection failed",
-                    "could not resolve host",
-                    "temporary failure in name resolution",
-                )
-            ):
-                code = "egress_blocked"
-            elif any(k in lower for k in ("unsupported engine", "unsupported python", "unsupported node", "does not match runtime")):
-                code = "unsupported_version"
-            elif any(
-                k in lower
-                for k in (
-                    "pip install",
-                    "npm err!",
-                    "eresolve",
-                    "no matching distribution",
-                    "resolutionimpossible",
-                    "could not find a version",
-                    "failed to solve",
-                    "npm ci",
-                    "pnpm install",
-                    "yarn install",
-                    "cargo build",
-                    "go: ",
-                    "bundle install",
-                    "composer install",
-                    "mvn ",
-                )
-            ):
-                code = "dependency_failed"
-            else:
-                code = "build_failed"
+            code, summary, offending_file, offending_line, focus_idx = _classify_build_failure(
+                safe_msg, safe_scan
+            )
+            if focus_idx is not None and focus_idx < len(safe_scan):
+                safe_tail = _slice_relevant_tail(safe_scan, focus_idx)
         elif "PolyglotStartupError" in exc_name or "SandboxStartupError" in exc_name:
             stage = "health_probe"
             if "crashed repeatedly" in safe_msg.lower() or "entered fatal state" in safe_msg.lower():
@@ -306,12 +565,35 @@ def classify_failure(
         code,
         ("platform", "Inspect logs and retry or adjust configuration overrides."),
     )
-    return DiagnosticDetail(
+    detail = DiagnosticDetail(
         error_code=code,
         failing_stage=stage,
         category=category,  # type: ignore[arg-type]
-        summary=safe_msg[:500],
+        summary=summary[:500],
         suggested_action=hint,
         retryable_with_overrides=code in RETRYABLE_WITH_OVERRIDES_CODES,
         log_tail=safe_tail,
     )
+    return BuildFailureAnalysis(
+        detail=detail,
+        offending_file=offending_file,
+        offending_line=offending_line,
+    )
+
+
+def classify_failure(
+    exc: BaseException,
+    *,
+    failing_stage: str = "provision",
+    logs: Sequence[str] = (),
+    secret_values: Sequence[str] = (),
+    explicit_code: str | None = None,
+) -> DiagnosticDetail:
+    """Classify a failure exception and log tail into a safe C8 DiagnosticDetail."""
+    return analyze_failure(
+        exc,
+        failing_stage=failing_stage,
+        logs=logs,
+        secret_values=secret_values,
+        explicit_code=explicit_code,
+    ).detail

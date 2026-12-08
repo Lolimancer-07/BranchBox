@@ -5,38 +5,53 @@ FROM {{ prewarmed_base or python_base_image or "python:3.12-slim" }}
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DEFAULT_TIMEOUT=120 \
+    PIP_NO_CACHE_DIR=0 \
+    PIP_CACHE_DIR=/root/.cache/pip \
+    UV_CACHE_DIR=/root/.cache/uv \
+    UV_LINK_MODE=copy \
     PYTHONPATH=/app \
     PORT={{ primary_port }} \
     HOST=0.0.0.0
 
 WORKDIR /app
-RUN --mount=type=cache,target=/root/.cache/pip \
-    (command -v uv >/dev/null 2>&1 || pip install --no-cache-dir uv)
+{% if stack.apt_pkgs %}
+RUN --mount=type=cache,id=bb-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=bb-apt-lib,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends {{ stack.apt_pkgs | join(" ") }}
+{% endif %}
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    (command -v uv >/dev/null 2>&1 || pip install uv)
 COPY .branchbox/bb_pip_install.py /tmp/bb_pip_install.py
 
 {% for req_file in stack.python_requirements_files %}
 COPY {{ req_file }} /app/{{ req_file }}
-RUN --mount=type=cache,target=/root/.cache/pip \
-    --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
     python3 /tmp/bb_pip_install.py --files /app/{{ req_file }}
 {% endfor %}
 
+{% if python_manifest_copy_lines is defined and python_manifest_copy_lines %}
+{% for copy_line in python_manifest_copy_lines %}
+{{ copy_line }}
+{% endfor %}
+{% if standard_pyproject_dirs is defined and standard_pyproject_dirs %}
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
+    for ppdir in {{ standard_pyproject_dirs | join(" ") }}; do \
+      python3 /tmp/bb_pip_install.py --pyproject "$ppdir"; \
+    done
+{% endif %}
+{% endif %}
+
 {% if not stack.python_requirements_files and stack.inferred_python_packages %}
-RUN --mount=type=cache,target=/root/.cache/pip \
-    --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
     python3 /tmp/bb_pip_install.py --pkgs {{ stack.inferred_python_packages | join(" ") }}
 {% endif %}
 
 COPY . /app
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
-
-{% if stack.apt_pkgs %}
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    rm -f /etc/apt/apt.conf.d/docker-clean \
-    && apt-get update && apt-get install -y --no-install-recommends {{ stack.apt_pkgs | join(" ") }} \
-    && rm -rf /var/lib/apt/lists/*
-{% endif %}
 {% if stack.setup_cmd %}
 RUN cd {{ "/app" if stack.root_subdir == "." else "/app/" + stack.root_subdir }} && ({{ stack.setup_cmd }})
 {% endif %}
@@ -45,7 +60,7 @@ RUN cd {{ "/app" if stack.root_subdir == "." else "/app/" + stack.root_subdir }}
 {% endif %}
 
 {% for pkg in stack.python_editable_packages %}
-RUN --mount=type=cache,target=/root/.cache/pip \
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
     pip install --disable-pip-version-check --no-deps -e /app/{{ pkg }}
 {% endfor %}
 
@@ -60,6 +75,7 @@ ENV BRANCHBOX_SUBDIR={{ stack.root_subdir }}
 WORKDIR /app/{{ stack.root_subdir }}
 {% endif %}
 EXPOSE {{ primary_port }}
+LABEL branchbox.mode="standard"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/bash", "-c", {{ start_cmd_json }}]
 {% else %}
 FROM {{ prewarmed_base or "node:22-bookworm-slim" }}
@@ -72,72 +88,115 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
     PORT={{ primary_port }} \
     HOST=0.0.0.0 \
     HOSTNAME=0.0.0.0
+{% if node_max_old_space_mb %}
+ENV NODE_OPTIONS="--max-old-space-size={{ node_max_old_space_mb }}"
+{% endif %}
 
 WORKDIR /app
 
+{% if stack.apt_pkgs %}
+RUN --mount=type=cache,id=bb-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=bb-apt-lib,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends {{ stack.apt_pkgs | join(" ") }}
+{% endif %}
+
 {% if not prewarmed_has_node %}
 {% if stack.node_package_manager == "pnpm" %}
-RUN --mount=type=cache,target=/root/.npm npm install -g --force pnpm --prefer-offline --no-audit --no-fund
+RUN --mount=type=cache,id=bb-npm,target=/root/.npm npm install -g --force pnpm --no-audit --no-fund
 {% elif stack.node_package_manager == "yarn" %}
-RUN npm install -g --force yarn --prefer-offline --no-audit --no-fund
+RUN --mount=type=cache,id=bb-npm,target=/root/.npm npm install -g --force yarn --no-audit --no-fund
 {% endif %}
 {% endif %}
 
 {% set node_dir = "/app" if stack.node_workdir == "." else "/app/" + stack.node_workdir %}
 {% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
 {% set node_prefix = "" if stack.node_workdir == "." else stack.node_workdir + "/" %}
-{% if stack.node_is_monorepo %}
-COPY . /app
-{% else %}
+{% if node_manifest_copy_lines is defined %}
+{% for copy_line in node_manifest_copy_lines %}
+{{ copy_line }}
+{% endfor %}
+{% elif not stack.node_is_monorepo %}
 COPY {{ node_prefix }}package.json {{ node_prefix }}package-lock.json* {{ node_prefix }}pnpm-lock.yaml* {{ node_prefix }}pnpm-workspace.yaml* {{ node_prefix }}yarn.lock* {{ install_dir }}/
+{% else %}
+COPY {{ node_prefix }}package.json {{ install_dir }}/
 {% endif %}
 
 {% if stack.node_package_manager == "pnpm" %}
-RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
-    cd {{ install_dir }} && (pnpm install --frozen-lockfile --prefer-offline --trust-lockfile || pnpm install --frozen-lockfile --prefer-offline || pnpm install --prefer-offline --trust-lockfile || pnpm install --prefer-offline || pnpm install --no-frozen-lockfile --ignore-scripts)
+RUN --mount=type=cache,id=bb-pnpm,target=/root/.local/share/pnpm/store \
+    mkdir -p {{ install_dir }} && cd {{ install_dir }} && if [ -f package.json ]; then \
+        {% if relaxed_node_install %}
+        pnpm install --no-frozen-lockfile --prefer-offline || \
+        pnpm install --no-frozen-lockfile || \
+        (pnpm install --no-frozen-lockfile --ignore-scripts && touch /tmp/.bb_node_ignored_scripts); \
+        {% else %}
+        pnpm install --frozen-lockfile --prefer-offline --trust-lockfile || \
+        pnpm install --frozen-lockfile --prefer-offline || \
+        pnpm install --prefer-offline --trust-lockfile || \
+        pnpm install --prefer-offline || \
+        (pnpm install --no-frozen-lockfile --ignore-scripts && touch /tmp/.bb_node_ignored_scripts); \
+        {% endif %}
+    fi
 {% elif stack.node_package_manager == "yarn" %}
-RUN --mount=type=cache,target=/usr/local/share/.cache/yarn \
-    cd {{ install_dir }} && (yarn install --frozen-lockfile || yarn install || yarn install --ignore-scripts)
+RUN --mount=type=cache,id=bb-yarn,target=/usr/local/share/.cache/yarn \
+    mkdir -p {{ install_dir }} && cd {{ install_dir }} && if [ -f package.json ]; then \
+        {% if relaxed_node_install %}
+        yarn install --no-immutable || \
+        yarn install || \
+        (yarn install --ignore-scripts && touch /tmp/.bb_node_ignored_scripts); \
+        {% else %}
+        yarn install --frozen-lockfile || \
+        yarn install || \
+        (yarn install --ignore-scripts && touch /tmp/.bb_node_ignored_scripts); \
+        {% endif %}
+    fi
 {% else %}
-RUN --mount=type=cache,target=/root/.npm \
-    cd {{ install_dir }} && if [ -f package-lock.json ]; then \
-        npm ci --prefer-offline --no-audit --no-fund || \
-        npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps || \
-        npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps || \
-        npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps --ignore-scripts; \
-    else \
-        npm install --prefer-offline --no-audit --no-fund || \
-        npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps || \
-        npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps --ignore-scripts; \
+RUN --mount=type=cache,id=bb-npm,target=/root/.npm \
+    mkdir -p {{ install_dir }} && cd {{ install_dir }} && if [ -f package.json ]; then \
+        if [ -f package-lock.json ]{% if relaxed_node_install %} && false{% endif %}; then \
+            npm ci --prefer-offline --no-audit --no-fund || \
+            npm ci --prefer-offline --no-audit --no-fund --legacy-peer-deps || \
+            npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps || \
+            (npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps --ignore-scripts && touch /tmp/.bb_node_ignored_scripts); \
+        else \
+            {% if relaxed_node_install %}
+            npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps || \
+            npm install --no-audit --no-fund --legacy-peer-deps || \
+            (npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps --ignore-scripts && touch /tmp/.bb_node_ignored_scripts); \
+            {% else %}
+            npm install --prefer-offline --no-audit --no-fund || \
+            npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps || \
+            (npm install --prefer-offline --no-audit --no-fund --legacy-peer-deps --ignore-scripts && touch /tmp/.bb_node_ignored_scripts); \
+            {% endif %}
+        fi; \
     fi
 {% endif %}
 
-{% if not stack.node_is_monorepo %}
 COPY . /app
-{% endif %}
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
-
-{% if stack.apt_pkgs %}
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    rm -f /etc/apt/apt.conf.d/docker-clean \
-    && apt-get update && apt-get install -y --no-install-recommends {{ stack.apt_pkgs | join(" ") }} \
-    && rm -rf /var/lib/apt/lists/*
-{% endif %}
+RUN if [ -f /tmp/.bb_node_ignored_scripts ]; then \
+      cd {{ install_dir }} && (pnpm rebuild || yarn install || npm rebuild || true) && rm -f /tmp/.bb_node_ignored_scripts; \
+    fi
 {% if stack.setup_cmd %}
 RUN cd {{ node_dir }} && ({{ stack.setup_cmd }})
 {% endif %}
 {% if build_cmd %}
 RUN cd {{ node_dir }} && ({{ build_cmd }})
-{% elif stack.node_has_build_script or (stack.node_is_monorepo and stack.node_root_has_build_script) %}
+{% elif stack.preview_mode != "fast" and (stack.node_has_build_script or (stack.node_is_monorepo and stack.node_root_has_build_script)) %}
 {% set node_build_cmd = "pnpm run build" if stack.node_package_manager == "pnpm" else ("yarn build" if stack.node_package_manager == "yarn" else "npm run build") %}
 COPY .branchbox/bb_node_build.mjs /tmp/bb_node_build.mjs
-RUN --mount=type=cache,target={{ node_dir }}/.next/cache \
+RUN --mount=type=cache,id=bb-next-cache,target={{ node_dir }}/.next/cache \
     node /tmp/bb_node_build.mjs --dir "{{ node_dir }}" --cmd "{{ node_build_cmd }}"{% if stack.node_is_monorepo and stack.node_root_has_build_script %} --alt-dir "{{ install_dir }}" --alt-cmd "{{ node_build_cmd }}"{% endif %}
+
 {% endif %}
 
 RUN chmod +x /usr/local/bin/branchbox-entry.sh \
     && mkdir -p /app/data /opt/branchbox-seed \
+       {{ node_dir }}/.next/cache \
+       {{ install_dir }}/node_modules/.vite \
+       {{ install_dir }}/node_modules/.cache \
+       {% if node_dir != install_dir %}{{ node_dir }}/node_modules/.vite {{ node_dir }}/node_modules/.cache {% endif %}\
+       {% if stack.preview_mode == "fast" %}{{ node_dir }}/.nuxt {{ node_dir }}/.svelte-kit {{ node_dir }}/.astro {% endif %}\
     && for d in data instance uploads storage media; do \
          if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
        done
@@ -152,5 +211,6 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     npm_config_manage_package_manager_versions=false
 WORKDIR {{ node_dir }}
 EXPOSE {{ primary_port }}
+LABEL branchbox.mode="standard"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
 {% endif %}

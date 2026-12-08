@@ -17,9 +17,15 @@ if [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] && [ -d "/workspace" ] && [ -w "/w
                 --exclude='./.git' \
                 --exclude='./node_modules' \
                 --exclude='./*/node_modules' \
+                --exclude='./*/*/node_modules' \
+                --exclude='./*/*/*/node_modules' \
                 --exclude='./.next/cache' \
                 --exclude='./*/.next/cache' \
                 --exclude='./*/*/.next/cache' \
+                --exclude='./.svelte-kit' \
+                --exclude='./*/.svelte-kit' \
+                --exclude='./.nuxt' \
+                --exclude='./*/.nuxt' \
                 --exclude='__pycache__' \
                 --exclude='./.venv' \
                 --exclude='./venv' \
@@ -29,7 +35,7 @@ if [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] && [ -d "/workspace" ] && [ -w "/w
                 -cf - .
         ) | (cd /workspace && tar -xf -)
 
-        for d in /app/node_modules /app/*/node_modules /app/*/*/node_modules /app/.venv /app/*/venv; do
+        for d in /app/node_modules /app/*/node_modules /app/*/*/node_modules /app/*/*/*/node_modules /app/.venv /app/*/venv; do
             if [ -d "$d" ]; then
                 rel="${d#/app/}"
                 mkdir -p "/workspace/$(dirname "$rel")"

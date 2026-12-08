@@ -129,6 +129,7 @@ def compute_build_key(
         "dockerfile_path": stack.dockerfile_path,
         "static_root": stack.static_root,
         "profile": stack.resource_profile,
+        "preview_mode": stack.preview_mode,
         "npm": stack.node_package_manager,
         "py_ver": stack.python_version_hint,
         "versions": dict(sorted(stack.runtime_versions.items())),
@@ -140,6 +141,28 @@ def compute_build_key(
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+def compute_shared_layer_cache_key(
+    *,
+    canonical_repo_url: str,
+    stack: DetectedStack,
+    owner_id: str,
+    is_private: bool,
+    prewarmed_base: str | None = None,
+    lockfile_fingerprint: str | None = None,
+) -> str:
+    """Compute a branch-independent BuildKit layer cache key shared across branches/uploads of a project."""
+    commit_tag = f"lock:{lockfile_fingerprint}" if lockfile_fingerprint else "shared-layers"
+    return compute_build_key(
+        canonical_repo_url=canonical_repo_url,
+        commit_sha=commit_tag,
+        stack=stack,
+        public_env={},
+        owner_id=owner_id,
+        is_private=is_private,
+        prewarmed_base=prewarmed_base,
+    )
 
 
 class PriorityBuildScheduler:
@@ -318,9 +341,44 @@ class SingleFlightBuildCoordinator:
         self.lock_ttl_seconds = lock_ttl_seconds
         self._inflight: dict[str, asyncio.Future[str]] = {}
 
-    def _try_reuse_local_image(self, cache_tag: str, instance_img_name: str) -> bool:
+    def _try_reuse_local_image(
+        self,
+        cache_tag: str,
+        instance_img_name: str,
+        *,
+        expected_mode: str | None = None,
+    ) -> bool:
         try:
             img = self.docker.images.get(cache_tag)
+            if expected_mode:
+                labels = getattr(img, "labels", None) or {}
+                cached_mode = str(labels.get("branchbox.mode") or "").strip() if isinstance(labels, dict) else ""
+                if cached_mode and cached_mode != expected_mode:
+                    logger.warning(
+                        "Evicting mismatched cached image %s (expected mode=%s, cached mode=%s)",
+                        cache_tag,
+                        expected_mode,
+                        cached_mode,
+                    )
+                    try:
+                        self.docker.images.remove(cache_tag, noprune=True)
+                    except DockerException:
+                        pass
+                    return False
+                if expected_mode == "polyglot_supervisor" and not cached_mode:
+                    attrs = getattr(img, "attrs", None) or {}
+                    cmd = ((attrs.get("Config") or {}).get("Cmd") or []) if isinstance(attrs, dict) else []
+                    cmd_str = " ".join(str(part) for part in cmd) if isinstance(cmd, list) else str(cmd)
+                    if "supervisord" not in cmd_str:
+                        logger.warning(
+                            "Evicting legacy cached image %s lacking supervisord CMD for polyglot_supervisor",
+                            cache_tag,
+                        )
+                        try:
+                            self.docker.images.remove(cache_tag, noprune=True)
+                        except DockerException:
+                            pass
+                        return False
             repo, tag = instance_img_name.rsplit(":", 1) if ":" in instance_img_name else (instance_img_name, "latest")
             img.tag(repo, tag=tag)
             return True
@@ -364,6 +422,8 @@ class SingleFlightBuildCoordinator:
         build_fn: Callable[[], Awaitable[None]],
         log_cb: Callable[[str], Awaitable[None]],
         dedupe_enabled: bool = True,
+        expected_mode: str | None = None,
+        allow_cache_store: Callable[[], bool] | None = None,
     ) -> tuple[bool, bool]:
         """Execute build_fn or reuse identical cached/in-flight image.
 
@@ -376,7 +436,9 @@ class SingleFlightBuildCoordinator:
         cache_tag = build_cache_tag(build_key)
 
         # 1. Fast local image cache check
-        if await asyncio.to_thread(self._try_reuse_local_image, cache_tag, instance_img_name):
+        if await asyncio.to_thread(
+            self._try_reuse_local_image, cache_tag, instance_img_name, expected_mode=expected_mode
+        ):
             await self.register_image_ref(cache_tag, instance_id)
             await log_cb(f"[build-cache] Hit cached image {cache_tag} -> {instance_img_name}")
             return True, False
@@ -386,7 +448,9 @@ class SingleFlightBuildCoordinator:
         if existing_fut is not None:
             await log_cb(f"[build-dedupe] Coalescing onto identical in-flight build {build_key[:12]}...")
             await asyncio.shield(existing_fut)
-            if await asyncio.to_thread(self._try_reuse_local_image, cache_tag, instance_img_name):
+            if await asyncio.to_thread(
+                self._try_reuse_local_image, cache_tag, instance_img_name, expected_mode=expected_mode
+            ):
                 await self.register_image_ref(cache_tag, instance_id)
                 await log_cb(f"[build-dedupe] Reused coalesced image {cache_tag} -> {instance_img_name}")
                 return True, True
@@ -413,7 +477,9 @@ class SingleFlightBuildCoordinator:
                     break
                 # Another worker holds lock: wait briefly and check cache image
                 await asyncio.sleep(2.0)
-                if await asyncio.to_thread(self._try_reuse_local_image, cache_tag, instance_img_name):
+                if await asyncio.to_thread(
+                    self._try_reuse_local_image, cache_tag, instance_img_name, expected_mode=expected_mode
+                ):
                     await self.register_image_ref(cache_tag, instance_id)
                     if not my_fut.done():
                         my_fut.set_result(cache_tag)
@@ -421,7 +487,8 @@ class SingleFlightBuildCoordinator:
                     return True, True
 
             await build_fn()
-            if await asyncio.to_thread(self._tag_cache_image, instance_img_name, cache_tag):
+            should_store = True if allow_cache_store is None else bool(allow_cache_store())
+            if should_store and await asyncio.to_thread(self._tag_cache_image, instance_img_name, cache_tag):
                 await self.register_image_ref(cache_tag, instance_id)
             if not my_fut.done():
                 my_fut.set_result(cache_tag)

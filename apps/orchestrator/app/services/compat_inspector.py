@@ -17,6 +17,7 @@ from app.schemas import (
     CompatibilityReport,
     CompatTier,
     MonorepoAppCandidate,
+    PreviewMode,
     SessionOverrides,
 )
 from app.services.backing_services import detect_backing_requirements
@@ -298,6 +299,7 @@ def analyze_cloned_repo(
     commit_sha: str | None = None,
     provider: str = "github",
     overrides: SessionOverrides | None = None,
+    default_preview_mode: PreviewMode = "fast",
 ) -> CompatibilityReport:
     """Analyze a cloned repo tree on disk and produce a C0 CompatibilityReport."""
     hydration = hydrate_env_file(repo_dir, write_file=False)
@@ -315,7 +317,7 @@ def analyze_cloned_repo(
     error_code: str | None = None
 
     try:
-        stack = detect_stack(repo_dir, overrides=overrides)
+        stack = detect_stack(repo_dir, overrides=overrides, default_preview_mode=default_preview_mode)
     except BranchboxConfigError as exc:
         unsupported_reasons.append(str(exc))
         return CompatibilityReport(
@@ -416,6 +418,9 @@ def analyze_cloned_repo(
     elif stack.mode == "static_html":
         cold_band = (5, 15)
         warm_band = (2, 8)
+    elif stack.preview_mode == "fast" and stack.has_node and not stack.has_rust:
+        cold_band = (10, 30)
+        warm_band = (3, 10)
     elif stack.has_rust or stack.mode == "native_dockerfile":
         cold_band = (35, 120)
         warm_band = (8, 25)
@@ -547,6 +552,7 @@ async def inspect_repository(
             branch=target_branch,
             commit_sha=checked_sha,
             overrides=overrides,
+            default_preview_mode=settings.js_preview_mode,
         )
         if cache_eligible and cache_key and redis_client is not None:
             try:

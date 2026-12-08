@@ -18,7 +18,7 @@ export function setCsrfToken(token: string): void {
   inMemoryCsrfToken = token || "";
 }
 
-async function ensureCsrfToken(): Promise<string> {
+export async function ensureCsrfToken(): Promise<string> {
   if (inMemoryCsrfToken) {
     return inMemoryCsrfToken;
   }

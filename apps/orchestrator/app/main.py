@@ -24,6 +24,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from redis.asyncio import Redis
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -59,6 +60,7 @@ from app.schemas import (
     RetrySessionRequest,
     RuntimeDeltaEvent,
     SandboxSession,
+    SessionOverrides,
     SessionServicesResponse,
     SnapshotRecord,
     SystemHealthResponse,
@@ -84,11 +86,17 @@ from app.services.session_orchestrator import (
     ACTIVE_SESSIONS_SET_KEY,
     BranchRestartConflictError,
     BranchRestartFailedError,
+    GitOnlyOperationError,
     SessionOrchestrator,
 )
 from app.services.snapshot_service import SnapshotService
 from app.services.stream_service import serve_multiplexed_stream
 from app.services.terminal_service import handle_terminal_connection
+from app.services.upload_service import (
+    MULTIPART_OVERHEAD_BYTES,
+    UploadError,
+    stream_multipart_upload_to_tempfile,
+)
 from app.services.warm_pool import WarmPoolManager
 
 configure_structured_logging(settings.log_level)
@@ -730,6 +738,101 @@ async def create_session(
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
+@app.post("/api/sessions/upload", response_model=SandboxSession, status_code=status.HTTP_201_CREATED)
+async def create_upload_session(
+    request: Request,
+    response: Response,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    orchestrator: SessionOrchestrator = Depends(get_orchestrator),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+) -> SandboxSession:
+    active_settings = get_active_settings()
+    if not active_settings.upload_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Local folder/archive uploads are disabled on this server (UPLOAD_ENABLED=false).",
+        )
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            declared_len = int(content_length.strip())
+        except ValueError:
+            declared_len = -1
+        if declared_len > active_settings.max_upload_compressed_bytes + MULTIPART_OVERHEAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=(
+                    f"Uploaded archive exceeds {active_settings.max_upload_compressed_bytes} byte "
+                    "compressed limit."
+                ),
+            )
+
+    rl_status = await rate_limiter.check_and_consume(
+        request,
+        requested_instances=1,
+        check_capacity=True,
+    )
+    for k, v in rate_limit_headers(rl_status).items():
+        response.headers[k] = v
+
+    staging_dir = active_settings.sandbox_base_dir / ".uploads"
+    try:
+        upload_res = await stream_multipart_upload_to_tempfile(
+            content_type=request.headers.get("content-type"),
+            content_length=content_length,
+            body_stream=request.stream,
+            staging_dir=staging_dir,
+            max_compressed_bytes=active_settings.max_upload_compressed_bytes,
+        )
+    except UploadError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    parsed_overrides: SessionOverrides | None = None
+    try:
+        if upload_res.overrides_json:
+            if not active_settings.session_overrides_enabled:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
+                )
+            try:
+                raw_overrides = json.loads(upload_res.overrides_json)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Invalid overrides_json JSON: {exc.msg}",
+                ) from exc
+            if not isinstance(raw_overrides, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Invalid overrides_json payload: expected a JSON object.",
+                )
+            try:
+                parsed_overrides = SessionOverrides.model_validate(raw_overrides)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Invalid overrides_json configuration: {exc.errors()[0].get('msg', str(exc))}",
+                ) from exc
+
+        raw_project_name = upload_res.project_name or upload_res.filename
+        session = await orchestrator.create_upload_session(
+            staged_zip_path=upload_res.zip_path,
+            raw_project_name=raw_project_name,
+            compressed_size_bytes=upload_res.compressed_bytes,
+            owner_id=principal.user_id,
+            overrides=parsed_overrides,
+        )
+        return sanitize_session_for_client(session, include_internals=principal.is_admin)
+    except UploadError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except (SecurityPolicyError, BranchboxConfigError) as exc:
+        raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
+    finally:
+        upload_res.zip_path.unlink(missing_ok=True)
+
+
 @app.get("/api/sessions", response_model=list[SandboxSession])
 async def list_sessions(
     principal: Annotated[AuthPrincipal, Depends(require_auth)],
@@ -912,6 +1015,8 @@ async def add_compare_branch(
             payload.branch,
             token=token,
         )
+    except GitOnlyOperationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except GitHubValidationError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     except GitHubAPIError as exc:
@@ -978,6 +1083,8 @@ async def get_session_diff(
             compare_branch=compare,
             token=token,
         )
+    except GitOnlyOperationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except GitHubValidationError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     except DiffError as exc:
@@ -1022,6 +1129,8 @@ async def get_session_diff_file(
             previous_path=previous_path,
             token=token,
         )
+    except GitOnlyOperationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except DiffError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
@@ -1272,6 +1381,8 @@ async def get_snapshot_diff_file(
             previous_path=previous_path,
             token=gh_token,
         )
+    except GitOnlyOperationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except DiffError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
@@ -1314,6 +1425,11 @@ async def relaunch_snapshot(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found.")
     if not _has_snapshot_access(record, principal, share_token):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Snapshot access denied.")
+    if record.repo_url.startswith("upload://"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Local upload snapshots do not have a Git remote to relaunch; upload the folder again to launch a fresh sandbox.",
+        )
 
     branches = [record.base_branch]
     if record.compare_branch and record.compare_branch != record.base_branch:

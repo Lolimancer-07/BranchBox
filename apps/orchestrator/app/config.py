@@ -96,12 +96,27 @@ class Settings(BaseSettings):
     )
     build_dedupe_enabled: bool = Field(default=True, alias="BUILD_DEDUPE_ENABLED")
     build_cache_registry: str = Field(default="", alias="BUILD_CACHE_REGISTRY")
+    js_preview_mode: Literal["fast", "production"] = Field(default="fast", alias="JS_PREVIEW_MODE")
+    auto_heal_builds: bool = Field(default=True, alias="AUTO_HEAL_BUILDS")
+    auto_heal_max_attempts: int = Field(default=2, ge=0, le=5, alias="AUTO_HEAL_MAX_ATTEMPTS")
     backing_services_enabled: bool = Field(default=True, alias="BACKING_SERVICES_ENABLED")
     compose_translation_enabled: bool = Field(default=True, alias="COMPOSE_TRANSLATION_ENABLED")
     session_overrides_enabled: bool = Field(default=True, alias="SESSION_OVERRIDES_ENABLED")
     warm_pool_enabled: bool = Field(default=False, alias="WARM_POOL_ENABLED")
     warm_pool_target_count: int = Field(default=1, ge=0, le=4, alias="WARM_POOL_TARGET_COUNT")
     private_repos_enabled: bool = Field(default=True, alias="PRIVATE_REPOS_ENABLED")
+    upload_enabled: bool = Field(default=True, alias="UPLOAD_ENABLED")
+    max_upload_compressed_bytes: int = Field(
+        default=50 * 1024 * 1024,
+        ge=1024,
+        alias="MAX_UPLOAD_COMPRESSED_BYTES",
+    )
+    max_upload_uncompressed_bytes: int = Field(
+        default=200 * 1024 * 1024,
+        ge=1024,
+        alias="MAX_UPLOAD_UNCOMPRESSED_BYTES",
+    )
+    max_upload_files: int = Field(default=5000, ge=1, alias="MAX_UPLOAD_FILES")
     perf_budget_enforcement: bool = Field(default=False, alias="PERF_BUDGET_ENFORCEMENT")
     egress_ecosystem_scoping: bool = Field(default=False, alias="EGRESS_ECOSYSTEM_SCOPING")
     git_mirror_cache_enabled: bool = Field(default=True, alias="GIT_MIRROR_CACHE_ENABLED")

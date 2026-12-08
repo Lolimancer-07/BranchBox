@@ -11,6 +11,7 @@ from app.schemas import (
     BackingServiceConfig,
     BackingServiceKind,
     HealthcheckConfig,
+    PreviewMode,
     ResourceProfile,
     validate_safe_relpath,
 )
@@ -95,6 +96,7 @@ class BranchboxYmlConfig(BaseModel):
     build: BranchboxYmlBuild | None = None
     services: list[BranchboxYmlService] = Field(default_factory=list)
     resource_profile: ResourceProfile | None = None
+    preview_mode: PreviewMode | None = None
     backing_services: list[BackingServiceKind | BackingServiceConfig] = Field(default_factory=list, max_length=6)
     healthcheck: HealthcheckConfig | None = None
     migrate_cmd: str | None = Field(default=None, max_length=1024)
@@ -129,9 +131,9 @@ class BranchboxYmlConfig(BaseModel):
     @model_validator(mode="after")
     def _ensure_actionable_v2(self) -> BranchboxYmlConfig:
         if not self.services and not (self.build and (self.build.start_cmd or self.build.dockerfile or self.build.root_subdir)) and not (
-            self.start_cmd or self.root_subdir or self.backing_services
+            self.start_cmd or self.root_subdir or self.backing_services or self.preview_mode
         ):
-            raise ValueError(".branchbox.yml version 2 must define 'services', 'build', 'start_cmd', 'root_subdir', or 'backing_services'.")
+            raise ValueError(".branchbox.yml version 2 must define 'services', 'build', 'start_cmd', 'root_subdir', 'backing_services', or 'preview_mode'.")
         return self
 
 

@@ -230,3 +230,54 @@ def test_docker_proxy_rewrites_keepalive_to_connection_close() -> None:
     assert "Connection: keep-alive" not in text
     assert "Proxy-Connection" not in text
     assert "Connection: close\r\n\r\n" in text
+
+
+def test_build_worker_registry_output_spec_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = _load_module("branchbox_build_worker_default", REPO_ROOT / "apps" / "build-worker" / "worker.py")
+    assert worker.BUILDKIT_EXPORT_COMPRESSION == "uncompressed"
+    spec = worker._build_registry_output_spec("registry:5000/branchbox/builds:app-1")
+    assert spec == "type=image,name=registry:5000/branchbox/builds:app-1,push=true,registry.insecure=true,compression=uncompressed"
+    assert "force-compression" not in spec
+
+    monkeypatch.setenv("BUILDKIT_EXPORT_COMPRESSION", "zstd")
+    worker_zstd = _load_module("branchbox_build_worker_zstd", REPO_ROOT / "apps" / "build-worker" / "worker.py")
+    assert worker_zstd.BUILDKIT_EXPORT_COMPRESSION == "zstd"
+    assert worker_zstd._build_registry_output_spec("registry:5000/branchbox/builds:app-1") == (
+        "type=image,name=registry:5000/branchbox/builds:app-1,push=true,registry.insecure=true,compression=zstd,compression-level=1"
+    )
+
+    monkeypatch.setenv("BUILDKIT_EXPORT_COMPRESSION", "invalid,mode")
+    worker_bad = _load_module("branchbox_build_worker_bad", REPO_ROOT / "apps" / "build-worker" / "worker.py")
+    assert worker_bad.BUILDKIT_EXPORT_COMPRESSION == "uncompressed"
+
+
+def test_build_worker_cache_specs_and_buildkit_gc_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tomllib
+
+    worker = _load_module("branchbox_build_worker_cache_default", REPO_ROOT / "apps" / "build-worker" / "worker.py")
+    assert worker.BUILDKIT_IMPORT_CACHE is True
+    assert worker.BUILDKIT_EXPORT_CACHE is False
+    assert worker.BUILDKIT_EXPORT_CACHE_MODE == "min"
+    assert worker._build_registry_cache_import_spec("registry:5000/branchbox/cache:abc123") == (
+        "type=registry,ref=registry:5000/branchbox/cache:abc123,registry.insecure=true"
+    )
+    assert worker._build_registry_cache_export_spec("registry:5000/branchbox/cache:abc123") == (
+        "type=registry,ref=registry:5000/branchbox/cache:abc123,mode=min,registry.insecure=true,ignore-error=true"
+    )
+
+    monkeypatch.setenv("BUILDKIT_EXPORT_CACHE_MODE", "max")
+    worker_max = _load_module("branchbox_build_worker_cache_max", REPO_ROOT / "apps" / "build-worker" / "worker.py")
+    assert worker_max.BUILDKIT_EXPORT_CACHE_MODE == "max"
+    assert "mode=max" in worker_max._build_registry_cache_export_spec("registry:5000/branchbox/cache:abc123")
+
+    monkeypatch.setenv("BUILDKIT_EXPORT_CACHE_MODE", "invalid_mode")
+    worker_inv = _load_module("branchbox_build_worker_cache_inv", REPO_ROOT / "apps" / "build-worker" / "worker.py")
+    assert worker_inv.BUILDKIT_EXPORT_CACHE_MODE == "min"
+
+    toml_data = tomllib.loads((REPO_ROOT / "infra" / "buildkitd.toml").read_text(encoding="utf-8"))
+    oci = toml_data["worker"]["oci"]
+    assert oci["gc"] is True
+    assert oci["gcKeepStorage"] >= 8192
+    assert len(oci["gcpolicy"]) >= 2
+    assert "type==exec.cachemount" in oci["gcpolicy"][0]["filters"]
+    assert toml_data["registry"]["registry:5000"]["insecure"] is True

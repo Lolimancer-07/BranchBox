@@ -170,12 +170,23 @@ export function useSessionWorkspace(sessionId: string) {
     }
   }, [viewMode]);
 
-  const setViewModeSafe = useCallback((nextMode: ViewMode) => {
-    setViewMode(nextMode);
-    if (nextMode === "runtime" || nextMode === "split_runtime") {
-      setUnreadDivergences(0);
-    }
-  }, []);
+  const isUploadSession = Boolean(
+    session && (session.source_type === "upload" || session.repo_url.startsWith("upload://"))
+  );
+
+  const setViewModeSafe = useCallback(
+    (nextMode: ViewMode) => {
+      if (isUploadSession && (nextMode === "diff" || nextMode === "both")) {
+        setViewMode("split");
+        return;
+      }
+      setViewMode(nextMode);
+      if (nextMode === "runtime" || nextMode === "split_runtime") {
+        setUnreadDivergences(0);
+      }
+    },
+    [isUploadSession]
+  );
 
   const handleOpenTerminal = useCallback((_instanceId: string, branchName: string) => {
     setTerminalBranch(branchName);
@@ -234,6 +245,7 @@ export function useSessionWorkspace(sessionId: string) {
 
   const fetchDiff = useCallback(
     async (explicitCompare?: string) => {
+      if (isUploadSession) return;
       mark("diff-open-start");
       setDiffLoading(true);
       setDiffError(null);
@@ -252,7 +264,7 @@ export function useSessionWorkspace(sessionId: string) {
         setDiffLoading(false);
       }
     },
-    [sessionId]
+    [isUploadSession, sessionId]
   );
 
   const handleEnvelope = useCallback((env: StreamEnvelope) => {
@@ -322,6 +334,7 @@ export function useSessionWorkspace(sessionId: string) {
         timings?: StageTimings | null;
         backing_services?: string[];
         effective_config_source?: string | null;
+        auto_heals?: string[];
       };
       setSession((prev) => {
         if (!prev) return prev;
@@ -358,6 +371,7 @@ export function useSessionWorkspace(sessionId: string) {
               p.effective_config_source !== undefined
                 ? p.effective_config_source
                 : inst.effective_config_source,
+            auto_heals: p.auto_heals !== undefined ? p.auto_heals : inst.auto_heals,
           };
         });
         return {
@@ -564,7 +578,7 @@ export function useSessionWorkspace(sessionId: string) {
   }, [sessionStatus, fetchSession]);
 
   const loadRepoBranches = useCallback(async () => {
-    if (!session || repoBranches.length > 0) return;
+    if (!session || isUploadSession || repoBranches.length > 0) return;
     if (!session.repo_url.startsWith("https://")) return;
 
     setBranchesLoading(true);
@@ -591,9 +605,10 @@ export function useSessionWorkspace(sessionId: string) {
     } finally {
       setBranchesLoading(false);
     }
-  }, [session, repoBranches.length]);
+  }, [session, isUploadSession, repoBranches.length]);
 
   const handleToggleCompare = () => {
+    if (isUploadSession) return;
     const next = !compareOpen;
     setCompareOpen(next);
     setCompareActionError(null);
@@ -603,6 +618,7 @@ export function useSessionWorkspace(sessionId: string) {
   };
 
   const handleInspectCodeDiff = async (targetBranch?: string) => {
+    if (isUploadSession) return;
     const target = (targetBranch ?? selectedCompareBranch).trim();
     if (!target || !session) return;
     setCompareActionError(null);
@@ -613,6 +629,7 @@ export function useSessionWorkspace(sessionId: string) {
   };
 
   const handleLaunchSideBySide = async (targetBranch?: string) => {
+    if (isUploadSession) return;
     const target = (targetBranch ?? selectedCompareBranch).trim();
     if (!target || !session) return;
     setCompareActionLoading(true);
@@ -691,6 +708,10 @@ export function useSessionWorkspace(sessionId: string) {
 
   const handleRelaunchRepo = async () => {
     if (!session) return;
+    if (isUploadSession) {
+      setRelaunchError("Local upload sessions cannot be cloned from Git; drop your folder again to launch a fresh sandbox.");
+      return;
+    }
     setIsRelaunching(true);
     setRelaunchError(null);
     try {
@@ -877,6 +898,7 @@ export function useSessionWorkspace(sessionId: string) {
     latestLogsByBranch,
     serviceNames,
     isMultiBranch,
+    isUploadSession,
     activeCompareRef,
     showCompareTabs,
     hasSecondaryApi,

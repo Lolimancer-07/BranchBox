@@ -12,8 +12,17 @@ PIP_BASE = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check
 SPEC_SPLIT_RE = re.compile(r"^([A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?)\s*(?:==|>=|<=|~=|!=|<|>|===).+$")
 
 
+def _subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("UV_CACHE_DIR", "/root/.cache/uv")
+    env["UV_LINK_MODE"] = "copy"
+    env["PIP_NO_CACHE_DIR"] = "0"
+    env.setdefault("PIP_CACHE_DIR", "/root/.cache/pip")
+    return env
+
+
 def _run_pip(args: list[str]) -> int:
-    proc = subprocess.run([*PIP_BASE, *args], check=False)
+    proc = subprocess.run([*PIP_BASE, *args], env=_subprocess_env(), check=False)
     return int(proc.returncode)
 
 
@@ -21,8 +30,11 @@ def _run_uv_pip(args: list[str]) -> int:
     uv_bin = shutil.which("uv")
     if not uv_bin:
         return 1
+    env = _subprocess_env()
+    cache_dir = env["UV_CACHE_DIR"]
     proc = subprocess.run(
-        [uv_bin, "pip", "install", "--system", "--break-system-packages", "--cache-dir", "/root/.cache/uv", *args],
+        [uv_bin, "pip", "install", "--system", "--break-system-packages", "--cache-dir", cache_dir, *args],
+        env=env,
         check=False,
     )
     return int(proc.returncode)
@@ -92,6 +104,7 @@ def _install_specs_resilient(specs: list[str], *, label: str) -> None:
             print(f"[branchbox] WARN: relaxing '{spec}' -> '{unpinned}'", flush=True)
             if _run_uv_pip([unpinned]) == 0:
                 continue
+        print(f"[branchbox] WARN: uv install failed for '{spec}'; falling back to pip...", flush=True)
         if _run_pip([spec]) == 0:
             continue
         if unpinned and unpinned != spec and _run_pip([unpinned]) == 0:
@@ -119,7 +132,45 @@ def install_packages(pkgs: list[str]) -> None:
     _install_specs_resilient(clean, label="inferred packages")
 
 
+def _export_uv_lock_requirements(pp_dir: Path) -> list[str]:
+    uv_bin = shutil.which("uv")
+    uv_lock = pp_dir / "uv.lock"
+    if not uv_bin or not uv_lock.is_file():
+        return []
+    out_path = pp_dir / ".bb_uv_export.txt"
+    try:
+        proc = subprocess.run(
+            [
+                uv_bin,
+                "export",
+                "--frozen",
+                "--no-emit-project",
+                "--no-dev",
+                "--no-hashes",
+                "-o",
+                str(out_path),
+            ],
+            cwd=str(pp_dir),
+            env=_subprocess_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not out_path.is_file():
+            return []
+        return _parse_requirements(out_path)
+    except OSError:
+        return []
+    finally:
+        out_path.unlink(missing_ok=True)
+
+
 def install_from_pyproject(pp_dir: Path) -> None:
+    locked_specs = _export_uv_lock_requirements(pp_dir)
+    if locked_specs:
+        install_packages(locked_specs)
+        return
+
     pp_file = pp_dir / "pyproject.toml"
     if not pp_file.is_file():
         return

@@ -5,25 +5,65 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowRight,
-  ExternalLink,
-  FolderGit2,
-  GitBranch,
+  Columns2,
+  Layers,
   LogOut,
   RefreshCw,
+  Shield,
   Square,
-  Terminal,
 } from "lucide-react";
 import { AuthGate } from "../components/AuthGate";
+import { BrandLogo } from "../components/BrandLogo";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { RepoForm } from "../components/RepoForm";
 import {
   HealthData,
   SandboxSession,
+  SessionAggregateStatus,
   getApiHttpBase,
   readApiJson,
-  statusBadgeStyle,
 } from "../components/types";
 import { apiFetch } from "../lib/auth-client";
+
+function homeSessionStatusMeta(status: SessionAggregateStatus): {
+  label: string;
+  dotClass: string;
+  textClass: string;
+} {
+  switch (status) {
+    case "running":
+      return {
+        label: "Running",
+        dotClass: "bg-[#22C55E]",
+        textClass: "text-[#15803D]",
+      };
+    case "failed":
+      return {
+        label: "Failed",
+        dotClass: "bg-[#DC2626]",
+        textClass: "text-[#DC2626]",
+      };
+    case "partial":
+      return {
+        label: "Partial",
+        dotClass: "bg-[#F59E0B]",
+        textClass: "text-[#B45309]",
+      };
+    case "initializing":
+      return {
+        label: "Building",
+        dotClass: "bg-[#0891B2] animate-pulse",
+        textClass: "text-[#0E7490]",
+      };
+    case "stopped":
+    default:
+      return {
+        label: "Stopped",
+        dotClass: "bg-[#CBD5E1]",
+        textClass: "text-[#64748B]",
+      };
+  }
+}
 
 export default function HomePage() {
   return (
@@ -168,34 +208,27 @@ function HomeDashboard({
   const systemHealthy = !healthOffline && health?.status === "ok";
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#FFFFFF] text-[#18181B]">
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-[#E4E4E7] bg-[#FFFFFF] px-4 sm:px-6">
-        <div className="flex items-center gap-2.5">
-          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <line x1="6" y1="5.5" x2="6" y2="14.5" stroke="#18181B" strokeWidth="1.6" strokeLinecap="round" />
-            <path d="M6 12C6 9.5 14 10 14 7.5" stroke="#0891B2" strokeWidth="1.6" strokeLinecap="round" />
-            <circle cx="6" cy="4.5" r="2.2" fill="#FFFFFF" stroke="#18181B" strokeWidth="1.6" />
-            <circle cx="6" cy="15.5" r="2.2" fill="#FFFFFF" stroke="#18181B" strokeWidth="1.6" />
-            <circle cx="14" cy="6.5" r="2.4" fill="#0891B2" />
-          </svg>
-          <span className="text-sm font-semibold tracking-tight text-[#18181B]">branchbox</span>
-          <span className="hidden rounded border border-[#E4E4E7] bg-[#F4F4F5] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#52525B] sm:inline">
-            ephemeral runner
-          </span>
-        </div>
+    <div className="flex min-h-screen flex-col bg-[#F8FAFC] text-[#111827]">
+      {/* 1. Top Navigation Bar (48px height, full-width #FFFFFF, 1px bottom border #E5E7EB) */}
+      <header className="flex h-12 w-full shrink-0 items-center justify-between border-b border-[#E5E7EB] bg-[#FFFFFF] px-4 sm:px-6">
+        <Link
+          href="/"
+          className="inline-flex items-center rounded px-1 py-1 transition-colors duration-100 hover:bg-[#F1F5F9] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2]"
+        >
+          <BrandLogo />
+        </Link>
 
-        <div className="flex items-center gap-2.5">
-          {activeSessions.length > 0 && (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#0891B2]/30 bg-[#0891B2]/10 px-2.5 py-1 font-mono text-[11px] font-medium text-[#0891B2]">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#0891B2]" />
-              {activeSessions.length} active sandbox{activeSessions.length === 1 ? "" : "es"}
-            </span>
-          )}
+        <div className="flex items-center gap-3">
           {health && !healthOffline && (
-            <span className="hidden font-mono text-[11px] text-[#52525B] md:inline">
-              {health.max_concurrent_builds} build slot{health.max_concurrent_builds === 1 ? "" : "s"} · {health.sandbox_ttl_minutes}m TTL
+            <span className="hidden font-mono text-[11px] tabular-nums text-[#64748B] sm:inline">
+              {health.max_concurrent_builds} build slot
+              {health.max_concurrent_builds === 1 ? "" : "s"} · {health.sandbox_ttl_minutes}m TTL
+              {activeSessions.length > 0 ? ` · ${activeSessions.length} active` : ""}
             </span>
           )}
+
+          <div className="hidden h-3.5 w-px bg-[#E5E7EB] sm:block" aria-hidden="true" />
+
           <button
             type="button"
             onClick={() => {
@@ -207,12 +240,18 @@ function HomeDashboard({
                 ? `${healthError || "Orchestrator unreachable"} — click to retry`
                 : "Control plane status — click to refresh"
             }
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#E4E4E7] bg-[#F4F4F5] px-2.5 py-1 text-[11px] font-medium text-[#18181B] transition-colors hover:border-[#0891B2]"
+            className="inline-flex items-center gap-2 rounded px-1.5 py-1 text-[12px] font-medium text-[#111827] transition-colors duration-100 hover:bg-[#F1F5F9] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2]"
+            role="status"
           >
             <span
-              className={`h-2 w-2 rounded-full ${
-                healthOffline ? "bg-[#DC2626]" : systemHealthy ? "bg-[#0891B2]" : "bg-[#52525B]"
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                healthOffline
+                  ? "bg-[#DC2626]"
+                  : systemHealthy
+                  ? "bg-[#22C55E]"
+                  : "bg-[#F59E0B]"
               }`}
+              aria-hidden="true"
             />
             <span>
               {healthOffline
@@ -224,22 +263,25 @@ function HomeDashboard({
                 : "Connecting..."}
             </span>
             {(healthOffline || isChecking) && (
-              <RefreshCw className={`h-3 w-3 text-[#52525B] ${isChecking ? "animate-spin" : ""}`} />
+              <RefreshCw
+                className={`h-3 w-3 text-[#64748B] ${isChecking ? "animate-spin" : ""}`}
+              />
             )}
           </button>
 
           {!userId.startsWith("guest:") && !userId.startsWith("local:") && (
             <>
-              <span className="hidden rounded border border-[#E4E4E7] bg-[#F4F4F5] px-2 py-0.5 font-mono text-[10.5px] text-[#52525B] sm:inline">
+              <div className="h-3.5 w-px bg-[#E5E7EB]" aria-hidden="true" />
+              <span className="hidden font-mono text-[11px] text-[#64748B] md:inline">
                 {userId}
               </span>
               <button
                 type="button"
                 onClick={() => void onLogout()}
                 title="Sign out"
-                className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#52525B] hover:border-[#DC2626]/40 hover:text-[#B91C1C]"
+                className="inline-flex h-7 items-center gap-1 rounded px-2 text-[12px] font-medium text-[#64748B] transition-colors hover:bg-[#F1F5F9] hover:text-[#DC2626]"
               >
-                <LogOut className="h-3 w-3" />
+                <LogOut className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Sign out</span>
               </button>
             </>
@@ -247,202 +289,223 @@ function HomeDashboard({
         </div>
       </header>
 
-      <main className="flex flex-1 flex-col items-center justify-center gap-5 bg-[#F4F4F5] px-4 py-8 sm:p-6">
-        <div className="w-full max-w-3xl rounded-xl border border-[#E4E4E7] bg-[#FFFFFF] p-6 shadow-sm sm:p-8">
-          {healthOffline && (
-            <div
-              role="status"
-              className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#DC2626]/30 bg-[#FEF2F2] px-3 py-2 text-xs text-[#B91C1C]"
+      {/* Single Centered Column (max-width 840px, generous whitespace) */}
+      <main className="mx-auto flex w-full max-w-[840px] flex-1 flex-col gap-8 px-6 py-8">
+        {healthOffline && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#DC2626]/30 bg-[#FEF2F2] px-3 py-2 text-xs text-[#DC2626]"
+          >
+            <span>
+              Orchestrator control plane is currently unreachable
+              {healthError ? ` (${healthError})` : ""}. Retrying automatically...
+            </span>
+            <button
+              type="button"
+              onClick={() => void pollHealth(true)}
+              disabled={isChecking}
+              className="rounded border border-[#DC2626]/30 bg-[#FFFFFF] px-2 py-0.5 font-mono text-[11px] font-medium text-[#DC2626] hover:bg-[#FEF2F2] disabled:opacity-50"
             >
-              <span>
-                Orchestrator control plane is currently unreachable
-                {healthError ? ` (${healthError})` : ""}. Retrying automatically...
-              </span>
-              <button
-                type="button"
-                onClick={() => void pollHealth(true)}
-                disabled={isChecking}
-                className="rounded border border-[#DC2626]/30 bg-[#FFFFFF] px-2 py-0.5 font-mono text-[11px] font-medium text-[#B91C1C] hover:bg-[#FEF2F2] disabled:opacity-50"
-              >
-                {isChecking ? "Checking..." : "Retry now"}
-              </button>
-            </div>
-          )}
+              {isChecking ? "Checking..." : "Retry now"}
+            </button>
+          </div>
+        )}
 
-          <div className="mb-6">
-            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#0891B2]/30 bg-[#0891B2]/10 px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[#0891B2]">
-              Ephemeral Branch Sandboxes
-            </div>
-            <h1 className="mt-3 text-xl font-semibold tracking-tight text-[#18181B]">
-              Launch any Git branch in an isolated live environment
+        {/* 2. Hero & Command-Bar Launcher */}
+        <section aria-label="Sandbox launcher" className="flex flex-col gap-6 pt-4">
+          <div className="flex flex-col gap-2 text-center">
+            <h1 className="text-[30px] font-semibold leading-[36px] tracking-[-0.02em] text-[#111827]">
+              Launch any Git branch in an isolated sandbox
             </h1>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#52525B]">
-              Paste any repository URL from GitHub, GitLab, Bitbucket, or Codeberg, choose a branch,
-              and spin up an isolated sandbox on{" "}
-              <code className="rounded bg-[#F4F4F5] px-1.5 py-0.5 font-mono text-[11px] text-[#18181B]">
-                *.{health?.base_domain || "localtest.me"}
-              </code>
-              . Compare branches side-by-side, replay API calls, and inspect code diffs live.
+            <p className="text-[14px] leading-[20px] text-[#64748B]">
+              Paste a GitHub, GitLab, Bitbucket, or Codeberg URL to preview branches side-by-side,
+              replay API traffic, and inspect diffs live.
             </p>
           </div>
 
           <RepoForm onSessionCreated={handleSessionCreated} />
+        </section>
 
-          <div className="mt-6 grid grid-cols-1 gap-3 border-t border-[#E4E4E7] pt-5 text-[11px] text-[#52525B] sm:grid-cols-3">
-            <div className="rounded-md border border-[#E4E4E7] bg-[#F4F4F5]/70 p-3.5">
-              <div className="font-mono font-medium text-[#18181B]">1. Isolated Containers</div>
-              <div className="mt-1 leading-relaxed">
-                Each branch runs in an internal-network sandbox with read-only rootfs, dropped capabilities, and automatic TTL cleanup.
-              </div>
+        {/* 3. Flat 3-Column Capability Strip (1px hairline top/bottom dividers) */}
+        <section
+          aria-label="Platform capabilities"
+          className="grid grid-cols-1 gap-6 border-y border-[#E5E7EB] py-6 sm:grid-cols-3"
+        >
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <Shield className="h-4 w-4 text-[#111827]" aria-hidden="true" />
+              <h2 className="text-[14px] font-semibold leading-[20px] tracking-[-0.01em] text-[#111827]">
+                Isolated containers
+              </h2>
             </div>
-            <div className="rounded-md border border-[#E4E4E7] bg-[#F4F4F5]/70 p-3.5">
-              <div className="font-mono font-medium text-[#18181B]">2. Full-Stack &amp; Polyglot</div>
-              <div className="mt-1 leading-relaxed">
-                Supports Dockerfiles, Compose stacks, Next.js, Python, Go, and Rust with automatic runtime detection and env hydration.
-              </div>
-            </div>
-            <div className="rounded-md border border-[#E4E4E7] bg-[#F4F4F5]/70 p-3.5">
-              <div className="font-mono font-medium text-[#18181B]">3. Compare &amp; Debug Live</div>
-              <div className="mt-1 leading-relaxed">
-                Preview branches side-by-side, diff HTTP responses in real time, inspect Git diffs, and attach an interactive PTY shell.
-              </div>
-            </div>
+            <p className="text-[12px] leading-[16px] text-[#64748B]">
+              Internal network, read-only rootfs, dropped capabilities, auto TTL cleanup.
+            </p>
           </div>
-        </div>
 
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="h-4 w-4 text-[#111827]" aria-hidden="true" />
+              <h2 className="text-[14px] font-semibold leading-[20px] tracking-[-0.01em] text-[#111827]">
+                Full-stack &amp; polyglot
+              </h2>
+            </div>
+            <p className="text-[12px] leading-[16px] text-[#64748B]">
+              Dockerfiles, Compose, Next.js, Python, Go, and Rust with auto runtime detection.
+            </p>
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <Columns2 className="h-4 w-4 text-[#111827]" aria-hidden="true" />
+              <h2 className="text-[14px] font-semibold leading-[20px] tracking-[-0.01em] text-[#111827]">
+                Compare &amp; debug live
+              </h2>
+            </div>
+            <p className="text-[12px] leading-[16px] text-[#64748B]">
+              Side-by-side branch previews, live HTTP traffic diffing, and interactive PTY shell.
+            </p>
+          </div>
+        </section>
+
+        {/* 4. Active & Recent Sandboxes Table */}
         {sessions.length > 0 && (
-          <div className="w-full max-w-3xl rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-5">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <section aria-label="Active and recent sandboxes" className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-4">
               <div className="flex items-center gap-2">
-                <FolderGit2 className="h-4 w-4 text-[#0891B2]" />
-                <h2 className="text-xs font-semibold uppercase tracking-wide text-[#18181B]">
-                  Your Active &amp; Recent Sandboxes ({sessions.length})
+                <h2 className="text-[12px] font-medium uppercase tracking-wider text-[#64748B]">
+                  Active &amp; Recent Sandboxes
                 </h2>
+                <span className="inline-flex h-5 items-center justify-center rounded-[4px] border border-[#E5E7EB] bg-[#FFFFFF] px-2 font-mono text-[11px] tabular-nums text-[#64748B]">
+                  {sessions.length}
+                </span>
               </div>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void fetchSessions(true)}
-                  disabled={sessionsLoading}
-                  title="Refresh sandbox list"
-                  className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#52525B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 ${sessionsLoading ? "animate-spin" : ""}`} />
-                  <span>Refresh</span>
-                </button>
-
+              <div className="flex items-center gap-1.5">
                 {activeSessions.length > 0 && (
                   <button
                     type="button"
                     onClick={() => void handleStopAllActive()}
                     disabled={stoppingAll}
                     title="Stop and remove all active sandboxes"
-                    className="inline-flex h-7 items-center gap-1 rounded border border-[#DC2626]/30 bg-[#FEF2F2] px-2.5 text-[11px] font-medium text-[#B91C1C] transition-colors hover:bg-[#FEE2E2] disabled:opacity-50"
+                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-[#DC2626] transition-colors hover:bg-[#FEF2F2] disabled:opacity-50"
                   >
                     <Square className="h-3 w-3" />
-                    <span>{stoppingAll ? "Stopping All..." : "Stop All Active"}</span>
+                    <span>{stoppingAll ? "Stopping..." : "Stop All"}</span>
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => void fetchSessions(true)}
+                  disabled={sessionsLoading}
+                  title="Refresh sandbox list"
+                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[#64748B] transition-colors duration-100 hover:bg-[#F1F5F9] hover:text-[#111827] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${sessionsLoading ? "animate-spin" : ""}`} />
+                  <span className="text-[12px] font-medium">Refresh</span>
+                </button>
               </div>
             </div>
 
             {sessionActionError && (
-              <div className="mb-2 rounded border border-[#DC2626]/30 bg-[#FEF2F2] px-3 py-1.5 text-[11px] text-[#B91C1C]">
+              <div className="rounded-md border border-[#DC2626]/30 bg-[#FEF2F2] px-3 py-1.5 text-[11px] text-[#DC2626]">
                 {sessionActionError}
               </div>
             )}
 
-            <div className="space-y-2">
+            <div className="divide-y divide-[#E5E7EB] rounded-lg border border-[#E5E7EB] bg-[#FFFFFF]">
               {sessions.slice(0, 8).map((sess) => {
-                const isRunning = sess.status === "running";
                 const isStopped = sess.status === "stopped";
+                const isUpload =
+                  sess.source_type === "upload" || sess.repo_url.startsWith("upload://");
+                const displayTitle = isUpload
+                  ? sess.project_name || sess.repo_name
+                  : `${sess.owner}/${sess.repo_name}`;
                 const isStoppingThis = Boolean(stoppingIds[sess.session_id]);
+                const statusMeta = homeSessionStatusMeta(sess.status);
+                const branchSummary =
+                  sess.instances.map((i) => i.branch_name).join(", ") || sess.base_branch;
 
                 return (
                   <div
                     key={sess.session_id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E4E4E7] bg-[#F4F4F5]/60 px-3 py-2"
+                    className="flex items-center justify-between gap-4 px-4 py-3"
                   >
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                      <span
-                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase ${statusBadgeStyle(
-                          sess.status
-                        )}`}
-                      >
-                        {sess.status}
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className="inline-flex w-20 shrink-0 items-center gap-2">
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${statusMeta.dotClass}`}
+                          aria-hidden="true"
+                        />
+                        <span className={`text-[12px] font-medium ${statusMeta.textClass}`}>
+                          {statusMeta.label}
+                        </span>
                       </span>
 
                       <Link
                         href={`/session/${sess.session_id}`}
-                        className="truncate font-mono text-xs font-semibold text-[#18181B] hover:text-[#0891B2]"
+                        className="truncate text-[14px] font-semibold tracking-[-0.01em] text-[#111827] hover:text-[#0891B2]"
                       >
-                        {sess.owner}/{sess.repo_name}
+                        {displayTitle}
                       </Link>
 
-                      <span className="inline-flex items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-1.5 py-0.5 font-mono text-[10.5px] text-[#52525B]">
-                        <GitBranch className="h-3 w-3 text-[#0891B2]" />
-                        {sess.instances.map((i) => i.branch_name).join(", ")}
+                      {isUpload && (
+                        <span className="shrink-0 rounded-[4px] border border-[#A5F3FC] bg-[#ECFEFF] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#0E7490]">
+                          local upload
+                        </span>
+                      )}
+
+                      <span
+                        className={`shrink-0 rounded-[4px] border border-[#E5E7EB] bg-[#F8FAFC] px-2 py-0.5 font-mono text-[11px] ${
+                          isStopped ? "text-[#64748B]" : "text-[#111827]"
+                        }`}
+                      >
+                        {branchSummary}
                       </span>
 
-                      <span className="font-mono text-[10px] text-[#71717A]">
-                        #{sess.session_id}
+                      <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-[#64748B] sm:inline">
+                        {sess.session_id.slice(0, 8)}
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
-                      {isRunning && (
-                        <>
-                          <a
-                            href={sess.preview_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={`Open ${sess.preview_url}`}
-                            className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#18181B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2]"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            <span className="hidden sm:inline">App</span>
-                          </a>
-
-                          <Link
-                            href={`/session/${sess.session_id}?tab=terminal`}
-                            title="Open interactive Linux terminal"
-                            className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#18181B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2]"
-                          >
-                            <Terminal className="h-3 w-3 text-[#0891B2]" />
-                            <span className="hidden sm:inline">Terminal</span>
-                          </Link>
-                        </>
-                      )}
-
+                    <div className="flex shrink-0 items-center gap-2">
                       {!isStopped && (
                         <button
                           type="button"
                           onClick={() => void handleStopSession(sess.session_id)}
                           disabled={isStoppingThis}
-                          title="Stop and destroy sandbox"
-                          className="inline-flex h-7 items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 text-[11px] font-medium text-[#B91C1C] transition-colors hover:border-[#DC2626] hover:bg-[#FEF2F2] disabled:opacity-50"
+                          aria-label={`Stop ${displayTitle}`}
+                          title="Stop sandbox"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#E5E7EB] bg-[#FFFFFF] text-[#DC2626] transition-colors hover:bg-[#FEF2F2] disabled:opacity-50"
                         >
                           <Square className="h-3 w-3" />
-                          <span className="hidden sm:inline">
-                            {isStoppingThis ? "Stopping..." : "Stop"}
-                          </span>
                         </button>
                       )}
 
-                      <Link
-                        href={`/session/${sess.session_id}`}
-                        className="inline-flex h-7 items-center gap-1 rounded bg-[#0891B2] px-2.5 text-[11px] font-medium text-[#FFFFFF] transition-colors hover:bg-[#0E7490]"
-                      >
-                        <span>{isStopped ? "Inspect Logs" : "Open"}</span>
-                        <ArrowRight className="h-3 w-3" />
-                      </Link>
+                      {!isStopped ? (
+                        <Link
+                          href={`/session/${sess.session_id}`}
+                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#0891B2] bg-[#ECFEFF] px-3 text-[12px] font-medium text-[#0E7490] transition-colors duration-100 hover:bg-[#F1F5F9] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2]"
+                        >
+                          <span>Open</span>
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </Link>
+                      ) : (
+                        <Link
+                          href={`/session/${sess.session_id}`}
+                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-3 text-[12px] font-medium text-[#64748B] transition-colors duration-100 hover:border-[#CBD5E1] hover:text-[#111827] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2]"
+                        >
+                          <span>Inspect Logs</span>
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </Link>
+                      )}
                     </div>
                   </div>
                 );
               })}
             </div>
-          </div>
+          </section>
         )}
       </main>
     </div>

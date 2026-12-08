@@ -314,6 +314,7 @@ async def inspect_polyglot_health(
     host_header: str,
     redis_client: Redis | None = None,
     instance_id: str | None = None,
+    verified_web_port: int | None = None,
 ) -> tuple[str, list[ServiceHealth], bool, int | None, list[int]]:
     ports_to_check = sorted({svc.port for svc in stack.services if svc.port is not None})
     broker_ports = sorted({svc.port for svc in stack.services if svc.port is not None and svc.kind == "broker"})
@@ -403,6 +404,7 @@ async def inspect_polyglot_health(
     router_ready = False
     http_verified = False
     verified_port: int | None = None
+    primary_blocker: str | None = None
 
     has_primary_web = any(s.is_primary_web for s in services_health)
     if has_primary_web:
@@ -427,7 +429,17 @@ async def inspect_polyglot_health(
         if declared_port and port_map.get(declared_port, False) and declared_port not in candidate_ports:
             candidate_ports.append(declared_port)
 
-        if candidate_ports:
+        if (
+            verified_web_port is not None
+            and verified_web_port in candidate_ports
+            and primary_svc.state not in {"FATAL", "BACKOFF", "EXITED", "STOPPED"}
+        ):
+            # Primary web already passed HTTP readiness and its port remains open; avoid re-probing every tick.
+            router_ready = True
+            http_verified = True
+            verified_port = verified_web_port
+            primary_blocker = "ready"
+        elif candidate_ports:
             # Prefer declared port first if it is listening & reachable, otherwise highest-ranked candidate
             ordered_try: list[int] = []
             if declared_port and declared_port in candidate_ports:
@@ -438,7 +450,7 @@ async def inspect_polyglot_health(
 
             for cand_port in ordered_try:
                 await publish_discovered_upstream_port(redis_client, instance_id, cand_port)
-                router_ready, http_verified, _code, _err = await probe_http_via_traefik(
+                router_ready, http_verified, code, err = await probe_http_via_traefik(
                     http_client,
                     traefik_api_url,
                     traefik_proxy_url,
@@ -452,7 +464,21 @@ async def inspect_polyglot_health(
                 )
                 if router_ready and http_verified:
                     verified_port = cand_port
+                    primary_blocker = "ready"
                     break
+                if not router_ready:
+                    primary_blocker = "waiting on Traefik router"
+                elif code is not None:
+                    primary_blocker = f"HTTP {code}"
+                elif err:
+                    primary_blocker = err[:120]
+        else:
+            if discovery.loopback_only_ports:
+                primary_blocker = f"loopback-only on 127.0.0.1:{discovery.loopback_only_ports[0]}"
+            elif declared_port:
+                primary_blocker = f"waiting on :{declared_port} listener"
+            else:
+                primary_blocker = "waiting on web listener"
     else:
         router_ready = True
         http_verified = True
@@ -464,7 +490,54 @@ async def inspect_polyglot_health(
             port_map.get(item.port) if item.port is not None else None
         )
         http_ok = http_verified if item.is_primary_web else None
-        updated.append(item.model_copy(update={"port": eff_port, "port_open": is_open, "http_ok": http_ok}))
+        detail = item.detail
+        if item.is_primary_web and primary_blocker:
+            detail = primary_blocker
+        elif not item.is_primary_web and item.port is not None and is_open is False and not detail:
+            detail = f"waiting on :{item.port}"
+        updated.append(
+            item.model_copy(
+                update={
+                    "port": eff_port,
+                    "port_open": is_open,
+                    "http_ok": http_ok,
+                    "detail": detail,
+                }
+            )
+        )
+
+    sup_low = sup_out.lower()
+    sup_unavailable = (
+        c_status == "running"
+        and bool(updated)
+        and all(item.state == "UNKNOWN" for item in updated)
+        and (
+            not sup_low.strip()
+            or "no such file" in sup_low
+            or "cannot open" in sup_low
+            or "cant open" in sup_low
+            or "could not find" in sup_low
+            or "refused connection" in sup_low
+            or "not found" in sup_low
+        )
+    )
+    if sup_unavailable and router_ready and http_verified and verified_port is not None:
+        updated = [
+            (
+                item.model_copy(
+                    update={
+                        "state": "RUNNING",
+                        "port": verified_port,
+                        "port_open": True,
+                        "http_ok": True,
+                        "detail": "supervisorctl unavailable; HTTP probe verified",
+                    }
+                )
+                if item.is_primary_web
+                else item
+            )
+            for item in updated
+        ]
 
     return c_status, updated, router_ready, verified_port or discovery.selected_port, discovery.loopback_only_ports
 
@@ -510,6 +583,7 @@ async def wait_for_polyglot_ready(
     degraded_notes: dict[str, str] = {}
     primary_ready = False
     primary_ready_since: float | None = None
+    verified_web_port: int | None = None
     secondary_grace_seconds = min(25.0, float(timeout_seconds))
 
     def _apply_degraded(items: list[ServiceHealth]) -> list[ServiceHealth]:
@@ -524,7 +598,7 @@ async def wait_for_polyglot_ready(
                 out.append(item)
         return out
 
-    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
         attempt = 0
         while time.monotonic() < deadline:
             attempt += 1
@@ -539,10 +613,24 @@ async def wait_for_polyglot_ready(
                 host_header=host_header,
                 redis_client=redis_client,
                 instance_id=instance_id,
+                verified_web_port=verified_web_port,
             )
             latest_health = health_list
             if found_port:
                 discovered_port = found_port
+
+            primary_http_port = next(
+                (
+                    h.port
+                    for h in health_list
+                    if h.is_primary_web
+                    and h.http_ok is True
+                    and h.port is not None
+                    and h.state not in {"FATAL", "BACKOFF", "EXITED", "STOPPED"}
+                ),
+                None,
+            )
+            verified_web_port = primary_http_port if router_ready else None
 
             for lp in loopback_ports:
                 if lp not in warned_loopback_ports:
@@ -561,7 +649,8 @@ async def wait_for_polyglot_ready(
 
             effective_health = _apply_degraded(health_list)
             snapshot = "|".join(
-                f"{h.name}:{h.state}:{h.port}:{h.port_open}:{h.http_ok}" for h in effective_health
+                f"{h.name}:{h.state}:{h.port}:{h.port_open}:{h.http_ok}:{h.detail or ''}"
+                for h in effective_health
             )
             if snapshot != last_snapshot:
                 last_snapshot = snapshot
@@ -633,6 +722,27 @@ async def wait_for_polyglot_ready(
             )
 
             if all_running and ports_ready and router_ready:
+                break
+
+            if (
+                primary_ready
+                and all(
+                    h.is_primary_web
+                    or (h.state == "UNKNOWN" and h.detail is None)
+                    for h in health_list
+                )
+                and any(
+                    h.detail == "supervisorctl unavailable; HTTP probe verified"
+                    for h in health_list
+                    if h.is_primary_web
+                )
+            ):
+                for h in health_list:
+                    if not h.is_primary_web and h.name not in degraded_notes:
+                        degraded_notes[h.name] = "Skipped secondary supervisor check (supervisorctl unavailable)."
+                await log_cb(
+                    "[health] WARN: supervisorctl unavailable in container; verified primary HTTP endpoint directly."
+                )
                 break
 
             if (

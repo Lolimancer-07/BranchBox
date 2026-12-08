@@ -303,6 +303,7 @@ class SandboxManager:
             "npm_config_manage_package_manager_versions": "false",
             **public_env,
         }
+        container_env["BRANCHBOX_PREVIEW_MODE"] = stack.preview_mode
         if stack.use_workspace_copy:
             container_env["BRANCHBOX_WORKSPACE_COPY"] = "1"
         migration_plan = build_migration_plan(
@@ -336,7 +337,24 @@ class SandboxManager:
         if stack.use_workspace_copy:
             ws_size = "512m" if stack.resource_profile == "polyglot_ml" else "256m"
             tmpfs_mounts["/workspace"] = f"rw,noexec,nosuid,nodev,mode=1777,size={ws_size}"
-        if "Next.js" in stack.languages:
+        if stack.has_node and stack.mode != "native_dockerfile":
+            node_subdir = stack.node_workdir.strip("/")
+            node_base = f"/app/{node_subdir}" if node_subdir and node_subdir != "." else "/app"
+            install_subdir = stack.node_install_dir.strip("/")
+            install_base = f"/app/{install_subdir}" if install_subdir and install_subdir != "." else "/app"
+            if stack.preview_mode == "fast":
+                tmpfs_mounts[f"{node_base}/.next"] = "rw,noexec,nosuid,nodev,mode=1777,size=128m"
+                tmpfs_mounts[f"{node_base}/.nuxt"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+                tmpfs_mounts[f"{node_base}/.svelte-kit"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+                tmpfs_mounts[f"{node_base}/.astro"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+            elif "Next.js" in stack.languages:
+                tmpfs_mounts[f"{node_base}/.next/cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+            tmpfs_mounts[f"{install_base}/node_modules/.vite"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+            tmpfs_mounts[f"{install_base}/node_modules/.cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+            if node_base != install_base:
+                tmpfs_mounts[f"{node_base}/node_modules/.vite"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+                tmpfs_mounts[f"{node_base}/node_modules/.cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+        elif "Next.js" in stack.languages:
             node_subdir = stack.node_workdir.strip("/")
             next_base = f"/app/{node_subdir}" if node_subdir and node_subdir != "." else "/app"
             tmpfs_mounts[f"{next_base}/.next/cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
@@ -670,7 +688,11 @@ class SandboxManager:
         timeout_s = stack.startup_timeout_seconds or (
             self.settings.sandbox_polyglot_readiness_timeout_seconds
             if stack.mode in {"native_dockerfile", "recipe"}
-            else self.settings.sandbox_readiness_timeout_seconds
+            else (
+                max(90, self.settings.sandbox_readiness_timeout_seconds)
+                if stack.preview_mode == "fast"
+                else self.settings.sandbox_readiness_timeout_seconds
+            )
         )
         deadline = time.monotonic() + timeout_s
         last_err = "Traefik route or container HTTP listener did not become ready"
@@ -679,6 +701,7 @@ class SandboxManager:
             preferred_ports.append(stack.primary_web_port)
         warned_loopback: set[int] = set()
         last_announced_port: int | None = None
+        last_probe_snapshot: str = ""
 
         def _check_container() -> tuple[str, str]:
             try:
@@ -704,7 +727,7 @@ class SandboxManager:
 
             return str(c.status), tail
 
-        async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             attempt = 0
             while time.monotonic() < deadline:
                 attempt += 1
@@ -793,12 +816,50 @@ class SandboxManager:
                             ]
                         if err:
                             last_err = err
+                        probe_detail = (
+                            "waiting on Traefik router"
+                            if not router_ok
+                            else (f"HTTP {code}" if code is not None else (err or "HTTP probe pending"))
+                        )
+                        snap = f"{cand_port}:{router_ok}:{http_ok}:{probe_detail}"
+                        if snap != last_probe_snapshot and stack.services:
+                            last_probe_snapshot = snap
+                            await on_services_update(
+                                [
+                                    ServiceHealth(
+                                        name=svc.name,
+                                        state="STARTING",
+                                        port=cand_port if (svc.is_primary_web or len(stack.services) == 1) else svc.port,
+                                        port_open=True,
+                                        http_ok=False if (svc.is_primary_web or len(stack.services) == 1) else None,
+                                        is_primary_web=(svc.is_primary_web or len(stack.services) == 1),
+                                        detail=probe_detail if (svc.is_primary_web or len(stack.services) == 1) else None,
+                                    )
+                                    for svc in stack.services
+                                ]
+                            )
                 else:
                     last_err = (
                         f"Loopback-only binding detected on 127.0.0.1:{discovery.loopback_only_ports[0]}"
                         if discovery.loopback_only_ports
                         else "Waiting for container web listener to bind a TCP port"
                     )
+                    if last_err != last_probe_snapshot and stack.services:
+                        last_probe_snapshot = last_err
+                        await on_services_update(
+                            [
+                                ServiceHealth(
+                                    name=svc.name,
+                                    state="STARTING",
+                                    port=svc.port,
+                                    port_open=False,
+                                    http_ok=False if (svc.is_primary_web or len(stack.services) == 1) else None,
+                                    is_primary_web=(svc.is_primary_web or len(stack.services) == 1),
+                                    detail=last_err if (svc.is_primary_web or len(stack.services) == 1) else None,
+                                )
+                                for svc in stack.services
+                            ]
+                        )
 
                 await asyncio.sleep(0.25 if attempt <= 10 else 0.5)
 

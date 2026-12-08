@@ -12,8 +12,12 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background-color: #ffffff;
-  color: #18181b;
+  background-color: #f8fafc;
+  color: #111827;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 /* Minimalist scrollbar for log drawer */

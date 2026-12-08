@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -33,6 +34,20 @@ PREWARMED_IMAGE_CANDIDATES = (
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 SLUG_INVALID_RE = re.compile(r"[^a-z0-9-]+")
 MULTI_HYPHEN_RE = re.compile(r"-{2,}")
+BRANCHBOX_FAST_PREVIEW_MARKER = "// branchbox:fast-preview-wrapper"
+_NEXT_CONFIG_CANDIDATES = (
+    "next.config.ts",
+    "next.config.mts",
+    "next.config.mjs",
+    "next.config.js",
+    "next.config.cjs",
+)
+_TSC_BUILD_PREFIX_RE = re.compile(
+    r"^\s*(?:npx\s+)?(?:vue-)?tsc\b(?:\s+[^&|;]+)?\s*&&\s*(.+)$"
+)
+_NIX_NPM_CI_RE = re.compile(r"\bnpm\s+ci\b")
+_NIX_PNPM_FROZEN_RE = re.compile(r"\bpnpm\s+(?:install|i)\s+--frozen-lockfile\b")
+_NIX_YARN_FROZEN_RE = re.compile(r"\byarn\s+install\s+--frozen-lockfile\b")
 logger = logging.getLogger(__name__)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
@@ -46,6 +61,279 @@ _JINJA_ENV = Environment(
 
 class BuildError(RuntimeError):
     """Raised when git clone, Nixpacks, or polyglot Docker build fails."""
+
+
+@dataclass
+class BuildHealOptions:
+    """Per-build auto-heal flags applied across Docker/Nixpacks retries."""
+
+    relaxed_node_install: bool = False
+    node_max_old_space_mb: int | None = None
+    ts_eslint_bypassed: bool = False
+
+
+def compute_capped_node_heap_mb(mem_limit: str, *, requested_mb: int = 2048) -> int:
+    """Cap NODE_OPTIONS --max-old-space-size cleanly within container RAM bounds."""
+    raw = (mem_limit or "").strip().lower()
+    total_mb = 512
+    match = re.match(r"^(\d+)\s*([kmg]?)$", raw)
+    if match:
+        val = int(match.group(1))
+        unit = match.group(2)
+        if unit == "g":
+            total_mb = val * 1024
+        elif unit == "m":
+            total_mb = val
+        elif unit == "k":
+            total_mb = max(1, val // 1024)
+        else:
+            total_mb = max(1, val // (1024 * 1024))
+    if total_mb >= requested_mb:
+        return requested_mb
+    return max(256, int(total_mb * 0.85))
+
+
+def strip_tsc_build_prefix(script: str) -> tuple[str, bool]:
+    """Strip leading `tsc &&` / `tsc -b &&` / `vue-tsc &&` prefix when followed by a bundler command."""
+    current = (script or "").strip()
+    changed = False
+    while current:
+        match = _TSC_BUILD_PREFIX_RE.match(current)
+        if not match:
+            break
+        remainder = match.group(1).strip()
+        if not remainder:
+            break
+        current = remainder
+        changed = True
+    return current, changed
+
+
+def _is_nextjs_dir(node_dir: Path) -> bool:
+    if any((node_dir / name).is_file() for name in _NEXT_CONFIG_CANDIDATES):
+        return True
+    pkg_path = node_dir / "package.json"
+    if not pkg_path.is_file():
+        return False
+    try:
+        pkg = json.loads(pkg_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(pkg, dict):
+        return False
+    deps = pkg.get("dependencies") if isinstance(pkg.get("dependencies"), dict) else {}
+    dev_deps = pkg.get("devDependencies") if isinstance(pkg.get("devDependencies"), dict) else {}
+    return "next" in deps or "next" in dev_deps
+
+
+def _build_nextjs_wrapper_source(
+    *,
+    ext: str,
+    backup_name: str,
+    pkg_is_esm: bool,
+    orig_text: str,
+) -> str:
+    patch_expr = (
+        "{ ...(cfg || {}), "
+        "typescript: { ...((cfg && cfg.typescript) || {}), ignoreBuildErrors: true }, "
+        "eslint: { ...((cfg && cfg.eslint) || {}), ignoreDuringBuilds: true } }"
+    )
+    if ext in {".ts", ".mts"}:
+        import_base = "./" + backup_name[: -len(ext)]
+        return "\n".join(
+            [
+                BRANCHBOX_FAST_PREVIEW_MARKER,
+                "// @ts-nocheck",
+                f'import orig from "{import_base}";',
+                f"const wrap = (cfg: any) => ({patch_expr});",
+                "const resolved = (orig as any)?.default ?? orig;",
+                'export default typeof resolved === "function" ? async (...args: any[]) => wrap(await resolved(...args)) : wrap(resolved);',
+                "",
+            ]
+        )
+
+    looks_esm = ext == ".mjs" or (
+        ext == ".js"
+        and (
+            pkg_is_esm
+            or bool(re.search(r"^\s*(?:export\s+default\b|import\s+)", orig_text, re.MULTILINE))
+        )
+    )
+    if looks_esm:
+        return "\n".join(
+            [
+                BRANCHBOX_FAST_PREVIEW_MARKER,
+                f'import * as origMod from "./{backup_name}";',
+                "const orig = origMod && origMod.default !== undefined ? origMod.default : origMod;",
+                f"const wrap = (cfg) => ({patch_expr});",
+                'export default typeof orig === "function" ? async (...args) => wrap(await orig(...args)) : wrap(orig);',
+                "",
+            ]
+        )
+
+    return "\n".join(
+        [
+            BRANCHBOX_FAST_PREVIEW_MARKER,
+            f'const orig = require("./{backup_name}");',
+            "const resolved = orig && orig.__esModule ? orig.default : orig;",
+            f"const wrap = (cfg) => ({patch_expr});",
+            'module.exports = typeof resolved === "function" ? async (...args) => wrap(await resolved(...args)) : wrap(resolved);',
+            "",
+        ]
+    )
+
+
+def inject_nextjs_fast_preview_guard(node_dir: Path) -> str | None:
+    """Safely wrap or create next.config.* in workspace to skip TS & ESLint checks."""
+    if not _is_nextjs_dir(node_dir):
+        return None
+
+    existing = next((name for name in _NEXT_CONFIG_CANDIDATES if (node_dir / name).is_file()), None)
+    pkg_is_esm = False
+    pkg_path = node_dir / "package.json"
+    if pkg_path.is_file():
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8", errors="replace"))
+            pkg_is_esm = isinstance(pkg, dict) and pkg.get("type") == "module"
+        except Exception:
+            pkg_is_esm = False
+
+    if existing is not None:
+        orig_path = node_dir / existing
+        orig_text = orig_path.read_text(encoding="utf-8", errors="replace")
+        if BRANCHBOX_FAST_PREVIEW_MARKER in orig_text:
+            return None
+        ext = orig_path.suffix
+        backup_name = f"next.config.branchbox_orig{ext}"
+        backup_path = node_dir / backup_name
+        if backup_path.exists():
+            return None
+        wrapper = _build_nextjs_wrapper_source(
+            ext=ext,
+            backup_name=backup_name,
+            pkg_is_esm=pkg_is_esm,
+            orig_text=orig_text,
+        )
+        orig_path.rename(backup_path)
+        try:
+            orig_path.write_text(wrapper, encoding="utf-8")
+        except Exception:
+            if not orig_path.exists() and backup_path.exists():
+                backup_path.rename(orig_path)
+            raise
+        return f"Wrapped {existing} with typescript.ignoreBuildErrors and eslint.ignoreDuringBuilds"
+
+    mjs_path = node_dir / "next.config.mjs"
+    mjs_path.write_text(
+        "\n".join(
+            [
+                BRANCHBOX_FAST_PREVIEW_MARKER,
+                "export default {",
+                "  typescript: { ignoreBuildErrors: true },",
+                "  eslint: { ignoreDuringBuilds: true },",
+                "};",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return "Created next.config.mjs with typescript.ignoreBuildErrors and eslint.ignoreDuringBuilds"
+
+
+def apply_fast_preview_node_guards(
+    clone_dir: Path,
+    stack: DetectedStack | None = None,
+    *,
+    target_dir: Path | None = None,
+    has_custom_build_cmd: bool = False,
+    force: bool = False,
+) -> list[str]:
+    """Apply non-destructive Next.js config wrapper & Vite `tsc &&` strip in temp workspace.
+
+    Never applies in ``production`` build mode or when a custom build_cmd was provided,
+    unless explicitly requested for fast-preview recovery.
+    """
+    if has_custom_build_cmd and not force:
+        return []
+    if stack is not None:
+        if stack.mode == "native_dockerfile":
+            return []
+        if stack.preview_mode != "fast":
+            return []
+        if not force and not stack.has_node:
+            return []
+
+    candidates: list[Path] = []
+    if target_dir is not None:
+        candidates.append(target_dir)
+    if stack is not None:
+        for rel in (stack.node_workdir, stack.node_install_dir, "."):
+            p = clone_dir / rel if rel and rel != "." else clone_dir
+            candidates.append(p)
+    else:
+        candidates.append(clone_dir)
+
+    seen: set[Path] = set()
+    actions: list[str] = []
+    for raw_dir in candidates:
+        if not raw_dir.is_dir():
+            continue
+        resolved = raw_dir.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+
+        next_action = inject_nextjs_fast_preview_guard(raw_dir)
+        if next_action:
+            actions.append(next_action)
+
+        pkg_path = raw_dir / "package.json"
+        if pkg_path.is_file():
+            try:
+                pkg = json.loads(pkg_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                pkg = None
+            if isinstance(pkg, dict) and isinstance(pkg.get("scripts"), dict):
+                raw_build = pkg["scripts"].get("build")
+                if isinstance(raw_build, str):
+                    stripped, changed = strip_tsc_build_prefix(raw_build)
+                    if changed and stripped:
+                        pkg["scripts"]["build"] = stripped
+                        pkg_path.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+                        actions.append(
+                            f"Bypassed tsc prefix in package.json build script ('{raw_build}' -> '{stripped}')"
+                        )
+    return actions
+
+
+def patch_nixpacks_dockerfile_for_heal(
+    dockerfile_path: Path,
+    *,
+    relaxed_node_install: bool = False,
+    node_max_old_space_mb: int | None = None,
+) -> None:
+    """Apply Auto-Heal install/memory adjustments to a generated Nixpacks Dockerfile."""
+    try:
+        raw = dockerfile_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    updated = raw
+    if relaxed_node_install:
+        updated = _NIX_PNPM_FROZEN_RE.sub("pnpm install --no-frozen-lockfile", updated)
+        updated = _NIX_NPM_CI_RE.sub("npm install --legacy-peer-deps", updated)
+        updated = _NIX_YARN_FROZEN_RE.sub("yarn install", updated)
+    if node_max_old_space_mb is not None and "NODE_OPTIONS=" not in updated:
+        env_line = (
+            f'ENV NODE_OPTIONS="--max-old-space-size={int(node_max_old_space_mb)}" '
+            f'NEXT_TELEMETRY_DISABLED=1\n'
+        )
+        run_idx = updated.find("\nRUN ")
+        if run_idx != -1:
+            updated = updated[: run_idx + 1] + env_line + updated[run_idx + 1 :]
+        else:
+            updated = updated + ("\n" if not updated.endswith("\n") else "") + env_line
+    if updated != raw:
+        dockerfile_path.write_text(updated, encoding="utf-8")
 
 
 def _sanitize_dns_part(value: str, fallback: str) -> str:
@@ -275,6 +563,8 @@ async def build_with_nixpacks(
     cache_registry: str = "",
     cache_key: str = "",
     telemetry_out: dict[str, Any] | None = None,
+    relaxed_node_install: bool = False,
+    node_max_old_space_mb: int | None = None,
 ) -> None:
     await asyncio.to_thread(_ensure_fast_dockerignore, clone_dir, exclude_vcs=True)
     await asyncio.to_thread(_scrub_env_files, clone_dir)
@@ -297,6 +587,8 @@ async def build_with_nixpacks(
             cache_registry=cache_registry,
             cache_key=cache_key,
             telemetry_out=telemetry_out,
+            relaxed_node_install=relaxed_node_install,
+            node_max_old_space_mb=node_max_old_space_mb,
         )
         await log_cb(f"[nixpacks] Image '{image_name}' built successfully")
         return
@@ -310,6 +602,64 @@ async def build_with_nixpacks(
     env = os.environ.copy()
     env["DOCKER_BUILDKIT"] = "1" if docker_buildkit else "0"
     env["BUILDKIT_PROGRESS"] = "plain"
+
+    if relaxed_node_install or node_max_old_space_mb is not None:
+        out_cmd = [
+            "nixpacks",
+            "build",
+            str(clone_dir),
+            "--out",
+            str(clone_dir),
+            "--env",
+            "PORT=3000",
+            "--env",
+            "PYTHONDONTWRITEBYTECODE=1",
+        ]
+        if node_max_old_space_mb is not None:
+            out_cmd.extend(
+                [
+                    "--env",
+                    f"NODE_OPTIONS=--max-old-space-size={int(node_max_old_space_mb)}",
+                    "--env",
+                    "NEXT_TELEMETRY_DISABLED=1",
+                ]
+            )
+        if pkgs:
+            for pkg in pkgs:
+                out_cmd.extend(["--pkgs", pkg])
+        if build_cmd:
+            out_cmd.extend(["--build-cmd", build_cmd])
+        if start_cmd:
+            out_cmd.extend(["--start-cmd", start_cmd])
+
+        rc_plan = await _run_streaming_command(
+            out_cmd,
+            env=env,
+            log_cb=log_cb,
+            timeout_seconds=120,
+            step_label=f"nixpacks plan ({image_name})",
+        )
+        if rc_plan != 0:
+            raise BuildError(f"nixpacks build failed with exit code {rc_plan}.")
+        nix_df = clone_dir / ".nixpacks" / "Dockerfile"
+        await asyncio.to_thread(
+            patch_nixpacks_dockerfile_for_heal,
+            nix_df,
+            relaxed_node_install=relaxed_node_install,
+            node_max_old_space_mb=node_max_old_space_mb,
+        )
+        await _build_with_buildx(
+            clone_dir=clone_dir,
+            dockerfile_path=nix_df,
+            image_name=image_name,
+            docker_buildkit=docker_buildkit,
+            log_cb=log_cb,
+            timeout_seconds=timeout_seconds,
+            step_label=f"nixpacks build ({image_name})",
+            build_secrets=build_secrets,
+        )
+        await log_cb(f"[nixpacks] Image '{image_name}' built successfully")
+        return
 
     cmd = [
         "nixpacks",
@@ -346,7 +696,7 @@ async def build_with_nixpacks(
 
 def can_use_fast_standard(clone_dir: Path, stack: DetectedStack) -> bool:
     """Return True when a single-service Python or Node app can build via cached slim base images."""
-    if stack.mode != "nixpacks":
+    if stack.mode not in {"standard", "nixpacks"}:
         return False
     if stack.has_go or (clone_dir / "go.mod").is_file():
         return False
@@ -354,12 +704,13 @@ def can_use_fast_standard(clone_dir: Path, stack: DetectedStack) -> bool:
         return False
     if not stack.services:
         return False
-    for cfg in ("Dockerfile", "dockerfile", "nixpacks.toml", "nixpacks.json", "railway.toml", "railway.json"):
+    for cfg in ("nixpacks.toml", "nixpacks.json", "railway.toml", "railway.json"):
         if (clone_dir / cfg).is_file():
             return False
     if stack.has_python and not stack.python_requirements_files:
-        for alt in ("pyproject.toml", "Pipfile", "poetry.lock", "setup.py"):
-            if (clone_dir / alt).is_file():
+        has_pyproject = (clone_dir / "pyproject.toml").is_file()
+        for alt in ("Pipfile", "poetry.lock", "setup.py"):
+            if (clone_dir / alt).is_file() and (alt != "setup.py" or not has_pyproject):
                 return False
     return True
 
@@ -561,16 +912,44 @@ _REGISTRY_BASE_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
 
 
 def _worker_base_candidate(stack: DetectedStack, *, mode: str) -> str | None:
-    """Pick a prewarmed base variant only when it meaningfully accelerates worker builds."""
+    """Pick a prewarmed base variant cached in the local worker registry when compatible."""
+    desired_py = stack.python_version_hint or "3.12"
     if stack.has_node and (stack.has_python or stack.has_c or stack.has_mosquitto or stack.has_ml):
+        if stack.has_python and desired_py != "3.12":
+            return None
         return PREWARMED_BASE_POLYGLOT
-    if stack.has_ml or stack.has_c or stack.has_mosquitto:
-        return PREWARMED_BASE_PYTHON_ML
-    if mode == "fast_standard" and stack.has_node and (
-        stack.node_package_manager in {"pnpm", "yarn"} or bool(stack.apt_pkgs) or bool(stack.setup_cmd)
+    if not stack.has_go and not stack.has_rust and (
+        stack.has_ml
+        or stack.has_c
+        or stack.has_mosquitto
+        or (stack.has_python and not stack.has_node and desired_py == "3.12")
     ):
+        if stack.has_python and desired_py != "3.12":
+            return None
+        return PREWARMED_BASE_PYTHON_ML
+    if mode in {"standard", "fast_standard"} and stack.has_node:
         return PREWARMED_BASE_NODE20
     return None
+
+
+def is_prewarmed_base_error(exc: BaseException) -> bool:
+    """Return True when a BuildError indicates missing/unreachable pre-warmed base metadata."""
+    err_lower = str(exc).lower()
+    if any(
+        tok in err_lower
+        for tok in (
+            "failed to resolve source metadata",
+            "manifest",
+            "pull access denied",
+            "connection refused",
+        )
+    ):
+        return True
+    return (
+        ("not found" in err_lower or "registry" in err_lower)
+        and "did not complete successfully" not in err_lower
+        and "exit code: 127" not in err_lower
+    )
 
 
 async def _registry_has_prewarmed_base(cache_registry: str, base_tag: str) -> bool:
@@ -656,28 +1035,52 @@ def mark_worker_prewarmed_unavailable(cache_registry: str, base_tag: str) -> Non
         _REGISTRY_BASE_CACHE[(clean_reg, base_tag)] = (time.monotonic(), False)
 
 
+_DOCKERIGNORE_TRANSIENT_CACHES = (
+    "**/__pycache__",
+    "**/*.pyc",
+    "**/*.pyo",
+    ".pytest_cache",
+    "**/.pytest_cache",
+    ".mypy_cache",
+    "**/.mypy_cache",
+    ".ruff_cache",
+    "**/.ruff_cache",
+    ".agents",
+    ".claude",
+    ".cursor",
+    ".gemini",
+    ".codex",
+    ".windsurf",
+    ".gradle",
+    "**/.gradle",
+    ".next/cache",
+    "**/.next/cache",
+    ".nuxt",
+    "**/.nuxt",
+    ".svelte-kit",
+    "**/.svelte-kit",
+    ".turbo",
+    "**/.turbo",
+    ".parcel-cache",
+    "**/.parcel-cache",
+    "node_modules",
+    "**/node_modules",
+    ".venv",
+    "**/.venv",
+    "venv",
+    "**/venv",
+    "coverage",
+    "**/coverage",
+)
+
+
 def _ensure_fast_dockerignore(clone_dir: Path, *, exclude_vcs: bool = True) -> None:
     """Exclude .env secrets (always) and .git/transient caches from Docker build contexts while preserving .branchbox."""
     dockerignore_path = clone_dir / ".dockerignore"
     required_unignore = ["!.branchbox", "!.branchbox/**"]
     default_ignores = [
         *((".git", ".git/**") if exclude_vcs else ()),
-        "**/__pycache__",
-        "**/*.pyc",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".agents",
-        ".claude",
-        ".cursor",
-        ".gemini",
-        ".codex",
-        ".gradle",
-        ".next/cache",
-        ".turbo",
-        "node_modules",
-        ".venv",
-        "venv",
+        *_DOCKERIGNORE_TRANSIENT_CACHES,
         *SECRET_IGNORE_RULES,
     ]
     if not dockerignore_path.is_file():
@@ -686,15 +1089,26 @@ def _ensure_fast_dockerignore(clone_dir: Path, *, exclude_vcs: bool = True) -> N
         return
 
     existing_lines = dockerignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    stripped = {ln.strip() for ln in existing_lines}
+    raw_stripped = {ln.strip() for ln in existing_lines if ln.strip() and not ln.strip().startswith("#")}
+    norm_stripped = {ln.rstrip("/") for ln in raw_stripped}
     additions: list[str] = []
-    if exclude_vcs and ".git" not in stripped and ".git/" not in stripped and "**/.git" not in stripped:
+    if exclude_vcs and ".git" not in norm_stripped and "**/.git" not in norm_stripped:
         additions.extend([".git", ".git/**"])
+    for cache_rule in _DOCKERIGNORE_TRANSIENT_CACHES:
+        base_rule = cache_rule.removeprefix("**/").rstrip("/")
+        if (
+            cache_rule not in raw_stripped
+            and cache_rule.rstrip("/") not in norm_stripped
+            and base_rule not in norm_stripped
+            and f"!{cache_rule}" not in raw_stripped
+            and f"!{base_rule}" not in raw_stripped
+        ):
+            additions.append(cache_rule)
     for sec_rule in SECRET_IGNORE_RULES:
-        if sec_rule not in stripped:
+        if sec_rule not in raw_stripped:
             additions.append(sec_rule)
     for entry in required_unignore:
-        if entry not in stripped:
+        if entry not in raw_stripped:
             additions.append(entry)
     if additions:
         body = "\n".join(existing_lines).rstrip("\n")
@@ -702,6 +1116,176 @@ def _ensure_fast_dockerignore(clone_dir: Path, *, exclude_vcs: bool = True) -> N
             (body + "\n" if body else "") + "\n".join(additions) + "\n",
             encoding="utf-8",
         )
+
+
+_MANIFEST_SCAN_SKIP_DIRS = {
+    ".git",
+    ".branchbox",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    "dist",
+    "build",
+    "target",
+    "Pods",
+    "DerivedData",
+}
+
+_NODE_MANIFEST_NAMES = frozenset(
+    {
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "yarn.lock",
+        ".yarnrc",
+        ".yarnrc.yml",
+        "bun.lockb",
+        "bun.lock",
+        ".npmrc",
+        ".nvmrc",
+        ".node-version",
+    }
+)
+
+_PYTHON_MANIFEST_NAMES = frozenset(
+    {
+        "pyproject.toml",
+        "uv.lock",
+        "poetry.lock",
+        "poetry.toml",
+        "Pipfile",
+        "Pipfile.lock",
+        "setup.py",
+        "setup.cfg",
+    }
+)
+
+
+def _walk_manifest_relpaths(clone_dir: Path, *, max_depth: int = 4) -> list[str]:
+    """Return sorted repo-relative POSIX paths within clone_dir, pruning heavy/VCS directories."""
+    root = clone_dir.resolve()
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirpath_p = Path(dirpath)
+        rel_dir = dirpath_p.relative_to(root)
+        depth = 0 if rel_dir == Path(".") else len(rel_dir.parts)
+        kept_dirs: list[str] = []
+        if depth < max_depth:
+            for d in sorted(dirnames):
+                if d in _MANIFEST_SCAN_SKIP_DIRS:
+                    continue
+                full_d = dirpath_p / d
+                if full_d.is_symlink():
+                    continue
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            full_f = dirpath_p / fname
+            if full_f.is_symlink():
+                try:
+                    if not full_f.resolve().is_relative_to(root):
+                        continue
+                except OSError:
+                    continue
+            rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+            found.append(rel)
+    return found
+
+
+def _build_copy_lines(relpaths: list[str], *, dest_root: str = "/app") -> list[str]:
+    """Group repo-relative files by parent directory into valid Docker COPY lines."""
+    grouped: dict[str, list[str]] = {}
+    for rel in sorted(set(relpaths)):
+        if "\n" in rel or "\r" in rel:
+            continue
+        parent = Path(rel).parent.as_posix()
+        grouped.setdefault(parent, []).append(rel)
+
+    root_norm = dest_root.rstrip("/") or "/"
+    lines: list[str] = []
+    for parent in sorted(grouped):
+        files = grouped[parent]
+        if parent == ".":
+            dest_dir = "./" if root_norm == "." else f"{root_norm}/"
+        else:
+            dest_dir = f"{parent}/" if root_norm == "." else f"{root_norm}/{parent}/"
+        if any(any(ch.isspace() or ch in {'"', "[", "]"} for ch in p) for p in [*files, dest_dir]):
+            lines.append("COPY " + json.dumps([*files, dest_dir]))
+        else:
+            lines.append(f"COPY {' '.join(files)} {dest_dir}")
+    return lines
+
+
+def _collect_node_manifest_copy_lines(relpaths: list[str], *, dest_root: str = "/app") -> list[str]:
+    selected: list[str] = []
+    for rel in relpaths:
+        p = Path(rel)
+        name = p.name
+        parts = p.parts
+        if name in _NODE_MANIFEST_NAMES:
+            selected.append(rel)
+        elif "prisma" in parts[:-1] and p.suffix == ".prisma":
+            selected.append(rel)
+        elif "patches" in parts[:-1]:
+            selected.append(rel)
+        elif len(parts) >= 3 and parts[0] == ".yarn" and parts[1] in {"releases", "plugins"}:
+            selected.append(rel)
+    return _build_copy_lines(selected, dest_root=dest_root)
+
+
+def _collect_python_manifests(
+    relpaths: list[str],
+    *,
+    exclude_files: list[str] | None = None,
+    dest_root: str = "/app",
+) -> tuple[list[str], list[str]]:
+    excluded = {f.lstrip("./") for f in (exclude_files or [])}
+    manifest_files: list[str] = []
+    pp_dirs: list[str] = []
+    root_norm = dest_root.rstrip("/") or "/app"
+    for rel in relpaths:
+        p = Path(rel)
+        if p.name in _PYTHON_MANIFEST_NAMES and rel not in excluded:
+            manifest_files.append(rel)
+        if p.name == "pyproject.toml" and len(p.parts) <= 3:
+            pp_dir = root_norm if p.parent == Path(".") else f"{root_norm}/{p.parent.as_posix()}"
+            if pp_dir not in pp_dirs:
+                pp_dirs.append(pp_dir)
+    return _build_copy_lines(manifest_files, dest_root=dest_root), pp_dirs
+
+
+def _collect_go_manifests(relpaths: list[str], *, dest_root: str = "/app") -> tuple[list[str], list[str]]:
+    go_mods: set[str] = {Path(rel).parent.as_posix() for rel in relpaths if Path(rel).name == "go.mod"}
+    if not go_mods:
+        return [], []
+    selected = [
+        rel
+        for rel in relpaths
+        if Path(rel).name in {"go.mod", "go.sum"} and Path(rel).parent.as_posix() in go_mods
+    ]
+    root_norm = dest_root.rstrip("/") or "/app"
+    dirs = [root_norm if d == "." else f"{root_norm}/{d}" for d in sorted(go_mods)]
+    return _build_copy_lines(selected, dest_root=dest_root), dirs
+
+
+def _collect_rust_manifest_copy_lines(relpaths: list[str], *, dest_root: str = "/app") -> list[str]:
+    selected: list[str] = []
+    for rel in relpaths:
+        p = Path(rel)
+        if p.name in {"Cargo.toml", "Cargo.lock"} or (len(p.parts) >= 2 and p.parts[-2] == ".cargo" and p.name == "config.toml"):
+            selected.append(rel)
+    return _build_copy_lines(selected, dest_root=dest_root)
 
 
 _STATIC_CONTEXT_SKIP_DIRS = {
@@ -715,6 +1299,8 @@ _STATIC_CONTEXT_SKIP_DIRS = {
     ".idea",
     ".vscode",
     ".gradle",
+    ".nuxt",
+    ".svelte-kit",
     ".turbo",
     ".parcel-cache",
     "node_modules",
@@ -806,7 +1392,10 @@ async def _build_via_worker(
     nix_pkgs: list[str] | None = None,
     cache_registry: str = "",
     cache_key: str = "",
+    prewarmed_tag: str = "",
     telemetry_out: dict[str, Any] | None = None,
+    relaxed_node_install: bool = False,
+    node_max_old_space_mb: int | None = None,
 ) -> None:
     tmp_tar = Path(tempfile.mkstemp(prefix="bb-ctx-", suffix=".tar.gz")[1])
     try:
@@ -827,6 +1416,9 @@ async def _build_via_worker(
             "nix_pkgs": nix_pkgs or [],
             "cache_registry": cache_registry,
             "cache_key": cache_key,
+            "prewarmed_tag": prewarmed_tag,
+            "relaxed_node_install": bool(relaxed_node_install),
+            "node_max_old_space_mb": node_max_old_space_mb,
         }
         headers: dict[str, str] = {}
         if build_worker_token.strip():
@@ -890,6 +1482,7 @@ async def _build_with_buildx(
     require_build_worker: bool = False,
     cache_registry: str = "",
     cache_key: str = "",
+    prewarmed_tag: str = "",
     telemetry_out: dict[str, Any] | None = None,
 ) -> None:
     await asyncio.to_thread(_ensure_fast_dockerignore, clone_dir, exclude_vcs=exclude_vcs_context)
@@ -910,6 +1503,7 @@ async def _build_with_buildx(
             build_secrets=build_secrets,
             cache_registry=cache_registry,
             cache_key=cache_key,
+            prewarmed_tag=prewarmed_tag,
             telemetry_out=telemetry_out,
         )
         return
@@ -970,6 +1564,9 @@ def prepare_fast_standard_artifacts(
     stack: DetectedStack,
     start_cmd: str,
     prewarmed_base: str | None = None,
+    *,
+    relaxed_node_install: bool = False,
+    node_max_old_space_mb: int | None = None,
 ) -> Path:
     meta_dir = clone_dir / ".branchbox"
     meta_dir.mkdir(parents=True, exist_ok=True)
@@ -978,6 +1575,13 @@ def prepare_fast_standard_artifacts(
     primary_port = stack.primary_web_port or (primary_svc.port if primary_svc else None) or 3000
     build_cmd = primary_svc.build_cmd if primary_svc else None
     py_ver = stack.python_version_hint or "3.12"
+    relpaths = _walk_manifest_relpaths(clone_dir)
+    node_manifest_copy_lines = _collect_node_manifest_copy_lines(relpaths, dest_root="/app") if stack.has_node else []
+    py_manifest_copy_lines, pp_dirs = (
+        _collect_python_manifests(relpaths, exclude_files=stack.python_requirements_files, dest_root="/app")
+        if stack.has_python
+        else ([], [])
+    )
     template = _JINJA_ENV.get_template("Dockerfile.standard.j2")
     content = template.render(
         stack=stack,
@@ -987,6 +1591,11 @@ def prepare_fast_standard_artifacts(
         prewarmed_base=prewarmed_base,
         python_base_image=f"python:{py_ver}-slim",
         prewarmed_has_node=(prewarmed_base in (PREWARMED_BASE_NODE20, PREWARMED_BASE_POLYGLOT)),
+        node_manifest_copy_lines=node_manifest_copy_lines,
+        python_manifest_copy_lines=py_manifest_copy_lines,
+        standard_pyproject_dirs=pp_dirs,
+        relaxed_node_install=relaxed_node_install,
+        node_max_old_space_mb=node_max_old_space_mb,
     )
     df_path = meta_dir / "Dockerfile.standard"
     df_path.write_text(content, encoding="utf-8")
@@ -1010,6 +1619,8 @@ async def build_fast_standard_image(
     cache_registry: str = "",
     cache_key: str = "",
     telemetry_out: dict[str, Any] | None = None,
+    relaxed_node_install: bool = False,
+    node_max_old_space_mb: int | None = None,
 ) -> None:
     prewarmed_base = await _resolve_worker_prewarmed_base(
         stack=stack,
@@ -1020,7 +1631,13 @@ async def build_fast_standard_image(
         docker_client=docker_client,
     )
     df_path = await asyncio.to_thread(
-        prepare_fast_standard_artifacts, clone_dir, stack, start_cmd, prewarmed_base
+        prepare_fast_standard_artifacts,
+        clone_dir,
+        stack,
+        start_cmd,
+        prewarmed_base,
+        relaxed_node_install=relaxed_node_install,
+        node_max_old_space_mb=node_max_old_space_mb,
     )
     if prewarmed_base and build_worker_url.strip():
         await asyncio.to_thread(_rewrite_dockerfile_worker_base, df_path, prewarmed_base, cache_registry)
@@ -1041,6 +1658,7 @@ async def build_fast_standard_image(
         require_build_worker=require_build_worker,
         cache_registry=cache_registry,
         cache_key=cache_key,
+        prewarmed_tag=prewarmed_base or "",
         telemetry_out=telemetry_out,
     )
     await log_cb(f"[fast-build] Image '{image_name}' built successfully")
@@ -1070,6 +1688,9 @@ def prepare_polyglot_artifacts(
     clone_dir: Path,
     stack: DetectedStack,
     prewarmed_base: str | None = None,
+    *,
+    relaxed_node_install: bool = False,
+    node_max_old_space_mb: int | None = None,
 ) -> list[int]:
     meta_dir = clone_dir / ".branchbox"
     meta_dir.mkdir(parents=True, exist_ok=True)
@@ -1113,16 +1734,15 @@ def prepare_polyglot_artifacts(
     sup_conf = sup_template.render(services=rendered_services)
     (meta_dir / "branchbox.conf").write_text(sup_conf, encoding="utf-8")
 
-    pp_dirs: list[str] = []
-    for pp in sorted(clone_dir.rglob("pyproject.toml")):
-        rel = pp.relative_to(clone_dir)
-        if any(part in {".git", "node_modules", ".venv", "venv", ".branchbox"} for part in rel.parts):
-            continue
-        if len(rel.parts) > 3:
-            continue
-        pp_dir = "/app" if rel.parent == Path(".") else f"/app/{rel.parent.as_posix()}"
-        if pp_dir not in pp_dirs:
-            pp_dirs.append(pp_dir)
+    relpaths = _walk_manifest_relpaths(clone_dir)
+    py_manifest_copy_lines, pp_dirs = _collect_python_manifests(
+        relpaths,
+        exclude_files=stack.python_requirements_files,
+        dest_root="/app",
+    )
+    node_manifest_copy_lines = _collect_node_manifest_copy_lines(relpaths, dest_root="/app") if stack.has_node else []
+    go_manifest_copy_lines, polyglot_go_dirs = _collect_go_manifests(relpaths, dest_root="/app")
+    rust_manifest_copy_lines = _collect_rust_manifest_copy_lines(relpaths, dest_root="/app")
 
     df_template = _JINJA_ENV.get_template("Dockerfile.polyglot.j2")
     sorted_ports = sorted(exposed_ports)
@@ -1131,6 +1751,11 @@ def prepare_polyglot_artifacts(
         stack=stack,
         exposed_ports=sorted_ports,
         polyglot_pyproject_dirs=pp_dirs,
+        python_manifest_copy_lines=py_manifest_copy_lines,
+        node_manifest_copy_lines=node_manifest_copy_lines,
+        go_manifest_copy_lines=go_manifest_copy_lines,
+        polyglot_go_dirs=polyglot_go_dirs,
+        rust_manifest_copy_lines=rust_manifest_copy_lines,
         prewarmed_base=prewarmed_base,
         python_base_image=f"python:{py_ver}-slim",
         prewarmed_has_supervisor=(prewarmed_base is not None),
@@ -1140,6 +1765,8 @@ def prepare_polyglot_artifacts(
         prewarmed_has_node=(
             prewarmed_base in (PREWARMED_BASE_POLYGLOT, PREWARMED_BASE_NODE20)
         ),
+        relaxed_node_install=relaxed_node_install,
+        node_max_old_space_mb=node_max_old_space_mb,
     )
     (meta_dir / "Dockerfile").write_text(dockerfile_content, encoding="utf-8")
 
@@ -1163,6 +1790,8 @@ async def build_polyglot_image(
     cache_registry: str = "",
     cache_key: str = "",
     telemetry_out: dict[str, Any] | None = None,
+    relaxed_node_install: bool = False,
+    node_max_old_space_mb: int | None = None,
 ) -> None:
     prewarmed_base = await _resolve_worker_prewarmed_base(
         stack=stack,
@@ -1172,7 +1801,14 @@ async def build_polyglot_image(
         force_cold=force_cold,
         docker_client=docker_client,
     )
-    await asyncio.to_thread(prepare_polyglot_artifacts, clone_dir, stack, prewarmed_base)
+    await asyncio.to_thread(
+        prepare_polyglot_artifacts,
+        clone_dir,
+        stack,
+        prewarmed_base,
+        relaxed_node_install=relaxed_node_install,
+        node_max_old_space_mb=node_max_old_space_mb,
+    )
     if prewarmed_base and build_worker_url.strip():
         await asyncio.to_thread(
             _rewrite_dockerfile_worker_base,
@@ -1201,6 +1837,7 @@ async def build_polyglot_image(
         require_build_worker=require_build_worker,
         cache_registry=cache_registry,
         cache_key=cache_key,
+        prewarmed_tag=prewarmed_base or "",
         telemetry_out=telemetry_out,
     )
     await log_cb(f"[polyglot] Image '{image_name}' built successfully")
@@ -1347,16 +1984,14 @@ async def build_recipe_image(
         if primary_svc and primary_svc.cwd.startswith("/app/"):
             svc_subdir = primary_svc.cwd[len("/app/"):].strip("/")
 
-        pp_dirs: list[str] = []
-        for pp in sorted(clone_dir.rglob("pyproject.toml")):
-            rel = pp.relative_to(clone_dir)
-            if any(part in {".git", "node_modules", ".venv", "venv", ".branchbox"} for part in rel.parts):
-                continue
-            if len(rel.parts) > 3:
-                continue
-            pp_dir = "/app" if rel.parent == Path(".") else f"/app/{rel.parent.as_posix()}"
-            if pp_dir not in pp_dirs:
-                pp_dirs.append(pp_dir)
+        relpaths = _walk_manifest_relpaths(clone_dir)
+        py_manifest_copy_lines, pp_dirs = _collect_python_manifests(
+            relpaths,
+            exclude_files=stack.python_requirements_files,
+            dest_root="/app",
+        )
+        rust_manifest_copy_lines = _collect_rust_manifest_copy_lines(relpaths, dest_root=".") if stack.has_rust else []
+        go_manifest_copy_lines, go_mod_dirs = _collect_go_manifests(relpaths, dest_root=".") if stack.has_go else ([], [])
 
         py_ver = stack.python_version_hint or "3.12"
         tmpl = _JINJA_ENV.get_template("Dockerfile.recipe.j2")
@@ -1366,9 +2001,13 @@ async def build_recipe_image(
             start_cmd_json=json.dumps(start_cmd),
             go_build_cmd=go_build_cmd,
             has_go_sum=(clone_dir / "go.sum").is_file(),
+            go_manifest_copy_lines=go_manifest_copy_lines,
+            go_mod_dirs=go_mod_dirs,
             rust_bin_name=(stack.services[0].name if stack.has_rust and stack.services else ""),
+            rust_manifest_copy_lines=rust_manifest_copy_lines,
             has_pyproject=bool(pp_dirs),
             pyproject_dirs=pp_dirs or ["/app"],
+            python_manifest_copy_lines=py_manifest_copy_lines,
             svc_subdir=svc_subdir,
             prewarmed_base=prewarmed_base,
             python_base_image=f"python:{py_ver}-slim",
@@ -1401,6 +2040,7 @@ async def build_recipe_image(
         require_build_worker=require_build_worker,
         cache_registry=cache_registry,
         cache_key=cache_key,
+        prewarmed_tag=prewarmed_base or "",
         telemetry_out=telemetry_out,
     )
     await log_cb(f"[recipe] Image '{image_name}' built successfully")

@@ -172,10 +172,25 @@ class SandboxReaper:
             return 0
         now_epoch = time.time()
 
-        def _find() -> list[Path]:
-            stale: list[Path] = []
+        def _find() -> tuple[list[Path], list[Path]]:
+            stale_dirs: list[Path] = []
+            stale_upload_files: list[Path] = []
             for entry in base_dir.iterdir():
                 if not entry.is_dir():
+                    continue
+                if entry.name == ".uploads":
+                    upload_ttl = max(600, min_age_seconds)
+                    try:
+                        for up_entry in entry.iterdir():
+                            if not up_entry.is_file():
+                                continue
+                            try:
+                                if (now_epoch - up_entry.stat().st_mtime) >= upload_ttl:
+                                    stale_upload_files.append(up_entry)
+                            except OSError:
+                                continue
+                    except OSError:
+                        continue
                     continue
                 if self.orchestrator.has_active_session_tasks(entry.name):
                     continue
@@ -186,13 +201,20 @@ class SandboxReaper:
                 if entry.name.startswith("fixture-") and age < max(600, min_age_seconds):
                     continue
                 if age >= min_age_seconds:
-                    stale.append(entry)
-            return stale
+                    stale_dirs.append(entry)
+            return stale_dirs, stale_upload_files
 
         removed = 0
-        for stale_dir in await asyncio.to_thread(_find):
+        stale_dirs, stale_upload_files = await asyncio.to_thread(_find)
+        for stale_dir in stale_dirs:
             await asyncio.to_thread(shutil.rmtree, stale_dir, True)
             removed += 1
+        for stale_file in stale_upload_files:
+            try:
+                await asyncio.to_thread(stale_file.unlink, True)
+                removed += 1
+            except OSError:
+                pass
         return removed
 
     async def run_disk_gc(self, *, force: bool = False) -> bool:

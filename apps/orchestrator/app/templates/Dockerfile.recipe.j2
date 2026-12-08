@@ -1,17 +1,23 @@
-{% if stack.has_go %}
 # syntax=docker/dockerfile:1
+{% if stack.has_go %}
 FROM golang:1.23-alpine AS builder
 WORKDIR /app
 RUN apk add --no-cache git ca-certificates build-base
+{% if go_manifest_copy_lines is defined and go_manifest_copy_lines %}
+{% for copy_line in go_manifest_copy_lines %}
+{{ copy_line }}
+{% endfor %}
+{% else %}
 COPY go.mod ./
 {% if has_go_sum %}
 COPY go.sum ./
 {% endif %}
-RUN --mount=type=cache,target=/go/pkg/mod \
-    go mod download
+{% endif %}
+RUN --mount=type=cache,id=bb-go-mod,target=/go/pkg/mod \
+    {% if go_mod_dirs is defined and go_mod_dirs %}for godir in {{ go_mod_dirs | join(" ") }}; do (cd "$godir" && go mod download); done{% else %}go mod download{% endif %}
 COPY . .
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
+RUN --mount=type=cache,id=bb-go-mod,target=/go/pkg/mod \
+    --mount=type=cache,id=bb-go-build,target=/root/.cache/go-build \
     {{ go_build_cmd }}
 
 FROM alpine:3.20
@@ -29,18 +35,30 @@ ENV PORT={{ primary_port }} \
     HOST=0.0.0.0 \
     BIND=0.0.0.0:{{ primary_port }}
 EXPOSE {{ primary_port }}
+LABEL branchbox.mode="recipe"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
-
 {% elif stack.has_rust %}
-# syntax=docker/dockerfile:1
 FROM rust:1.82-slim-bookworm AS builder
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,id=bb-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=bb-apt-lib,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates
+{% if rust_manifest_copy_lines is defined and rust_manifest_copy_lines %}
+{% for copy_line in rust_manifest_copy_lines %}
+{{ copy_line }}
+{% endfor %}
+RUN --mount=type=cache,id=bb-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=bb-cargo-git,target=/usr/local/cargo/git \
+    if [ ! -e src/main.rs ]; then mkdir -p src && printf 'fn main() {}\n' > src/main.rs && touch /tmp/.bb_dummy_rs; fi \
+    && (cargo build --release || cargo fetch || true) \
+    && if [ -f /tmp/.bb_dummy_rs ]; then rm -f src/main.rs /tmp/.bb_dummy_rs; fi
+{% endif %}
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    cargo build --release \
+RUN --mount=type=cache,id=bb-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=bb-cargo-git,target=/usr/local/cargo/git \
+    if [ -d src ]; then find src -type f -exec touch {} +; fi \
+    && cargo build --release \
     && {% if rust_bin_name %}if [ -x "/app/target/release/{{ rust_bin_name }}" ]; then bin_path="/app/target/release/{{ rust_bin_name }}"; else bin_path=""; fi; \
        {% else %}bin_path=""; {% endif %}\
        if [ -z "$bin_path" ]; then bin_path="$(find /app/target/release -maxdepth 1 -type f -executable ! -name '*.so' ! -name 'build-script-*' | head -n 1)"; fi \
@@ -49,8 +67,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,id=bb-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=bb-apt-lib,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3
 COPY . /app
 COPY --from=builder /tmp/target_bin /usr/local/bin/bb-rust-app
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
@@ -65,10 +85,9 @@ ENV PORT={{ primary_port }} \
     ROCKET_ADDRESS=0.0.0.0 \
     ROCKET_PORT={{ primary_port }}
 EXPOSE {{ primary_port }}
+LABEL branchbox.mode="recipe"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
-
 {% elif "Dart" in stack.languages %}
-# syntax=docker/dockerfile:1
 FROM dart:stable
 WORKDIR /app
 COPY pubspec.* ./
@@ -83,16 +102,15 @@ EXPOSE {{ primary_port }}
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
 
 {% else %}
-# syntax=docker/dockerfile:1
 FROM {{ prewarmed_base or python_base_image or "python:3.12-slim" }}
 WORKDIR /app
-RUN --mount=type=cache,target=/root/.cache/pip \
-    (command -v uv >/dev/null 2>&1 || pip install --no-cache-dir uv)
-COPY .branchbox/bb_pip_install.py /tmp/bb_pip_install.py
-
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=0 \
+    PIP_CACHE_DIR=/root/.cache/pip \
+    UV_CACHE_DIR=/root/.cache/uv \
+    UV_LINK_MODE=copy \
     PORT={{ primary_port }} \
     HOST=0.0.0.0 \
     BIND=0.0.0.0:{{ primary_port }} \
@@ -101,28 +119,58 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     GRADIO_SERVER_NAME=0.0.0.0 \
     GRADIO_SERVER_PORT={{ primary_port }}
 
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    (command -v uv >/dev/null 2>&1 || pip install uv)
+COPY .branchbox/bb_pip_install.py /tmp/bb_pip_install.py
+
 {% if not prewarmed_base %}
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential git curl ca-certificates sqlite3 libsqlite3-dev \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,id=bb-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=bb-apt-lib,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential git curl ca-certificates sqlite3 libsqlite3-dev
+{% endif %}
+
+{% if stack.apt_pkgs %}
+RUN --mount=type=cache,id=bb-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=bb-apt-lib,target=/var/lib/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends {{ stack.apt_pkgs | join(" ") }}
 {% endif %}
 
 {% if has_pyproject %}
-RUN --mount=type=cache,target=/root/.cache/pip \
-    {% if stack.python_tool == "poetry" %}pip install --no-cache-dir poetry && poetry config virtualenvs.create false{% else %}(command -v uv >/dev/null 2>&1 || pip install --no-cache-dir uv){% endif %}
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    {% if stack.python_tool == "poetry" %}pip install poetry && poetry config virtualenvs.create false{% else %}(command -v uv >/dev/null 2>&1 || pip install uv){% endif %}
 {% endif %}
 
 {% if stack.python_requirements_files %}
 {% for req in stack.python_requirements_files %}
 COPY {{ req }} /app/{{ req }}
 {% endfor %}
-RUN --mount=type=cache,target=/root/.cache/pip \
-    --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
     python3 /tmp/bb_pip_install.py --files /app/{{ stack.python_requirements_files | join(" /app/") }}
 {% elif stack.inferred_python_packages %}
-RUN --mount=type=cache,target=/root/.cache/pip \
-    --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
     python3 /tmp/bb_pip_install.py --pkgs {{ stack.inferred_python_packages | join(" ") }}
+{% endif %}
+
+{% if has_pyproject and python_manifest_copy_lines is defined and python_manifest_copy_lines %}
+{% for copy_line in python_manifest_copy_lines %}
+{{ copy_line }}
+{% endfor %}
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
+    {% if stack.python_tool == "poetry" %}
+    (poetry install --no-interaction --no-ansi --no-root || python3 /tmp/bb_pip_install.py --pyproject /app)
+    {% else %}
+    for ppdir in {{ pyproject_dirs | join(" ") }}; do \
+      if [ -f "$ppdir/pyproject.toml" ]; then \
+        python3 /tmp/bb_pip_install.py --pyproject "$ppdir"; \
+      fi; \
+    done
+    {% endif %}
 {% endif %}
 
 COPY . /app
@@ -130,24 +178,36 @@ COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
 RUN chmod +x /usr/local/bin/branchbox-entry.sh
 
 {% if has_pyproject %}
-RUN --mount=type=cache,target=/root/.cache/pip \
-    --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
+    {% if python_manifest_copy_lines is defined and python_manifest_copy_lines %}
+    {% if stack.python_tool == "poetry" %}
+    (poetry install --no-interaction --no-ansi --only-root || true)
+    {% else %}
+    for ppdir in {{ pyproject_dirs | join(" ") }}; do \
+      if [ -f "$ppdir/pyproject.toml" ]; then \
+        (cd "$ppdir" && (uv pip install --system --break-system-packages --no-deps --no-build-isolation . || uv pip install --system --break-system-packages --no-deps .)) || true; \
+      fi; \
+    done
+    {% endif %}
+    {% else %}
     {% if stack.python_tool == "poetry" %}
     (poetry install --no-interaction --no-ansi || poetry install --no-interaction --no-ansi --no-root || python3 /tmp/bb_pip_install.py --pyproject /app)
     {% else %}
     for ppdir in {{ pyproject_dirs | join(" ") }}; do \
       if [ -f "$ppdir/pyproject.toml" ]; then \
-        (cd "$ppdir" && uv pip install --system --no-cache .) || \
+        (cd "$ppdir" && uv pip install --system --break-system-packages .) || \
         python3 /tmp/bb_pip_install.py --pyproject "$ppdir"; \
       fi; \
     done
     {% endif %}
+    {% endif %}
 {% endif %}
 
 {% for pkg_dir in stack.python_editable_packages %}
-RUN --mount=type=cache,target=/root/.cache/pip \
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
     if [ -f "/app/{{ pkg_dir }}/pyproject.toml" ] || [ -f "/app/{{ pkg_dir }}/setup.py" ]; then \
-      pip install --no-cache-dir --no-build-isolation --no-deps -e "/app/{{ pkg_dir }}" || pip install --no-cache-dir --no-deps -e "/app/{{ pkg_dir }}"; \
+      pip install --no-build-isolation --no-deps -e "/app/{{ pkg_dir }}" || pip install --no-deps -e "/app/{{ pkg_dir }}"; \
     fi
 {% endfor %}
 
@@ -159,9 +219,6 @@ RUN mkdir -p /app/data /opt/branchbox-seed \
 {% if svc_subdir %}
 WORKDIR /app/{{ svc_subdir }}
 {% endif %}
-{% if stack.apt_pkgs %}
-RUN apt-get update && apt-get install -y --no-install-recommends {{ stack.apt_pkgs | join(" ") }} && rm -rf /var/lib/apt/lists/*
-{% endif %}
 {% if stack.setup_cmd %}
 RUN cd {{ "/app/" + svc_subdir if svc_subdir else "/app" }} && ({{ stack.setup_cmd }})
 {% endif %}
@@ -169,5 +226,6 @@ RUN cd {{ "/app/" + svc_subdir if svc_subdir else "/app" }} && ({{ stack.setup_c
 ENV BRANCHBOX_SUBDIR={{ svc_subdir }}
 {% endif %}
 EXPOSE {{ primary_port }}
+LABEL branchbox.mode="recipe"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
 {% endif %}

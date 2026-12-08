@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch } from "../lib/auth-client";
+import { FolderDropzone } from "./FolderDropzone";
 import {
   OverridesDraft,
   OverridesEditor,
@@ -284,106 +285,116 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
       : 0);
 
   return (
-    <form onSubmit={handleLaunch} className="flex flex-col gap-3">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <div className="relative flex flex-1 items-center">
-          <Link2 className="pointer-events-none absolute left-3 h-4 w-4 text-[#52525B]" />
-          <input
-            type="url"
-            value={repoUrl}
-            onChange={(e) => {
-              setRepoUrl(e.target.value);
-              if (error) setError(null);
-            }}
-            onPaste={(e) => {
-              const pasted = e.clipboardData.getData("text").trim();
-              if (
-                /^https:\/\/(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|gitea\.com)\/[^/\s]+\/[^/\s]+/i.test(
-                  pasted
-                )
-              ) {
-                setTimeout(() => {
-                  void handleFetchBranches(pasted);
-                }, 0);
-              }
-            }}
-            placeholder="https://github.com/owner/repo (or GitLab / Bitbucket / Codeberg)"
-            aria-label="Git repository URL"
-            className={`h-10 w-full rounded-md border border-[#E4E4E7] bg-[#FFFFFF] pl-9 font-mono text-xs text-[#18181B] placeholder:text-[#52525B]/60 focus:border-[#0891B2] focus:outline-none focus:ring-1 focus:ring-[#0891B2] ${
-              repoUrl ? "pr-9" : "pr-3"
-            }`}
-          />
-          {repoUrl && !isLaunching && (
-            <button
-              type="button"
-              onClick={handleClearUrl}
-              title="Clear repository URL"
-              className="absolute right-2 rounded p-1 text-[#52525B] transition-colors hover:bg-[#F4F4F5] hover:text-[#18181B]"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
+    <div className="flex flex-col gap-3">
+      <form onSubmit={handleLaunch} className="flex flex-col gap-3">
+      {/* Unified Command-Bar Input Card */}
+      <div className="w-full overflow-hidden rounded-xl border border-[#E5E7EB] bg-[#FFFFFF] transition-colors duration-100 focus-within:border-[#0891B2] focus-within:ring-1 focus-within:ring-[#0891B2]">
+        <div className="flex min-h-[52px] items-center gap-3 px-4 py-2">
+          <Link2 className="h-4 w-4 shrink-0 text-[#64748B]" />
+          <div className="relative flex min-w-0 flex-1 items-center">
+            <input
+              type="url"
+              value={repoUrl}
+              onChange={(e) => {
+                setRepoUrl(e.target.value);
+                if (error) setError(null);
+              }}
+              onPaste={(e) => {
+                const pasted = e.clipboardData.getData("text").trim();
+                if (
+                  /^https:\/\/(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|gitea\.com)\/[^/\s]+\/[^/\s]+/i.test(
+                    pasted
+                  )
+                ) {
+                  setTimeout(() => {
+                    void handleFetchBranches(pasted);
+                  }, 0);
+                }
+              }}
+              placeholder="https://github.com/owner/repo"
+              aria-label="Git repository URL"
+              className={`w-full min-w-0 border-0 bg-transparent p-0 font-mono text-[12px] font-medium text-[#111827] placeholder:text-[#64748B] focus:outline-none focus:ring-0 ${
+                repoUrl ? "pr-7" : ""
+              }`}
+            />
+            {repoUrl && !isLaunching && (
+              <button
+                type="button"
+                onClick={handleClearUrl}
+                aria-label="Clear repository URL"
+                title="Clear repository URL"
+                className="absolute right-0 rounded p-1 text-[#64748B] transition-colors hover:bg-[#F1F5F9] hover:text-[#111827]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleFetchBranches()}
+            disabled={isFetchingBranches || !repoUrl.trim()}
+            className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-md bg-[#111827] px-4 text-[13px] font-medium text-[#FFFFFF] transition-colors duration-100 hover:bg-[#0891B2] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {isFetchingBranches ? (
+              <>
+                <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[#FFFFFF] border-t-transparent" />
+                <span>Fetching...</span>
+              </>
+            ) : (
+              <span>Fetch Branches</span>
+            )}
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleFetchBranches()}
-          disabled={isFetchingBranches || !repoUrl.trim()}
-          className="inline-flex h-10 items-center justify-center gap-1.5 rounded-md border border-[#E4E4E7] bg-[#F4F4F5] px-4 text-xs font-medium text-[#18181B] transition-colors hover:border-[#52525B]/40 hover:bg-[#E4E4E7]/60 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {isFetchingBranches ? (
-            <>
-              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[#52525B] border-t-transparent" />
-              Fetching...
-            </>
-          ) : (
-            "Fetch Branches"
-          )}
-        </button>
-      </div>
+        {/* Slim Attached Utility Footer Strip */}
+        <div className="flex min-h-9 flex-wrap items-center justify-between gap-4 border-t border-[#E5E7EB] bg-[#F8FAFC] px-4 py-1.5">
+          <span className="font-mono text-[11px] text-[#64748B]">
+            Supports GitHub · GitLab · Bitbucket · Codeberg
+          </span>
 
-      <div className="flex flex-wrap items-center justify-end gap-2 text-[11px] text-[#52525B]">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setShowTokenInput((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
-              gitToken.trim() || showTokenInput
-                ? "border-[#0891B2]/50 bg-[#0891B2]/10 text-[#0891B2]"
-                : "border-[#E4E4E7] bg-[#F4F4F5] text-[#52525B] hover:text-[#18181B]"
-            }`}
-          >
-            <KeyRound className="h-3 w-3" />
-            <span>{gitToken.trim() ? "Token set" : "Private Token"}</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-4">
+            <button
+              type="button"
+              onClick={() => setShowTokenInput((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-sm text-[12px] font-medium transition-colors duration-100 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2] ${
+                gitToken.trim() || showTokenInput
+                  ? "text-[#0E7490]"
+                  : "text-[#64748B] hover:text-[#111827]"
+              }`}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>{gitToken.trim() ? "Token set" : "Private Token"}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setShowOverrides((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
-              hasCustomOverrides || showOverrides
-                ? "border-[#0891B2]/50 bg-[#0891B2]/10 text-[#0891B2]"
-                : "border-[#E4E4E7] bg-[#F4F4F5] text-[#52525B] hover:text-[#18181B]"
-            }`}
-          >
-            <SlidersHorizontal className="h-3 w-3" />
-            <span>{hasCustomOverrides ? "Overrides active" : "Advanced Overrides"}</span>
-            {showOverrides ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-          </button>
+            <button
+              type="button"
+              onClick={() => setShowOverrides((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-sm text-[12px] font-medium transition-colors duration-100 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2] ${
+                hasCustomOverrides || showOverrides
+                  ? "text-[#0E7490]"
+                  : "text-[#64748B] hover:text-[#111827]"
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>{hasCustomOverrides ? "Overrides active" : "Advanced Overrides"}</span>
+              {showOverrides ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </button>
+          </div>
         </div>
       </div>
 
       {showTokenInput && (
-        <div className="rounded-md border border-[#E4E4E7] bg-[#F4F4F5] p-2.5 text-xs">
-          <div className="mb-1 flex items-center justify-between gap-2">
-            <label htmlFor="bb-git-token" className="text-[11px] font-medium text-[#18181B]">
+        <div className="rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] p-3 text-xs">
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <label htmlFor="bb-git-token" className="text-[11px] font-medium text-[#111827]">
               In-Memory Git Token (GitHub / GitLab / Bitbucket / Gitea)
             </label>
             {gitToken && (
               <button
                 type="button"
                 onClick={() => setGitToken("")}
-                className="font-mono text-[10px] text-[#52525B] hover:text-[#B91C1C]"
+                className="font-mono text-[10px] text-[#64748B] hover:text-[#DC2626]"
               >
                 Clear token
               </button>
@@ -396,7 +407,7 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
             value={gitToken}
             onChange={(e) => setGitToken(e.target.value)}
             placeholder="ghp_... or glpat-... (never persisted or written to images/logs)"
-            className="h-8 w-full rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2.5 font-mono text-[11px] text-[#18181B]"
+            className="h-8 w-full rounded-md border border-[#E5E7EB] bg-[#F8FAFC] px-2.5 font-mono text-[11px] text-[#111827] placeholder:text-[#64748B] focus:border-[#0891B2] focus:bg-[#FFFFFF] focus:outline-none"
           />
         </div>
       )}
@@ -694,5 +705,20 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
         </div>
       )}
     </form>
+
+      <div className="flex items-center gap-3 py-0.5" aria-hidden="true">
+        <div className="h-px flex-1 bg-[#E5E7EB]" />
+        <span className="font-mono text-[10.5px] text-[#64748B]">
+          or run a local folder without Git
+        </span>
+        <div className="h-px flex-1 bg-[#E5E7EB]" />
+      </div>
+
+      <FolderDropzone
+        onSessionCreated={onSessionCreated}
+        beforeLaunch={beforeLaunch}
+        compact={compact}
+      />
+    </div>
   );
 }

@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
-import { Check, Globe, Lock, Share2, X } from "lucide-react";
+import { useRef, useState } from "react";
+import { Bookmark, Check, Globe, Lock, X } from "lucide-react";
+import { useDismissible } from "../hooks/useDismissible";
 import { apiFetch } from "../lib/auth-client";
 import { CreateSnapshotResponse, readApiJson } from "./types";
 
@@ -20,6 +21,9 @@ export function ShareSnapshotButton({
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useDismissible(dialogOpen, () => setDialogOpen(false), containerRef);
 
   const handleSave = async () => {
     if (isPublic && !ackRedaction) {
@@ -63,38 +67,42 @@ export function ShareSnapshotButton({
   };
 
   return (
-    <div className="relative">
+    <div ref={containerRef} className="relative">
       <button
         type="button"
         disabled={disabled || saving}
+        aria-expanded={dialogOpen}
+        aria-haspopup="dialog"
         onClick={() => {
           setError(null);
           setDialogOpen((v) => !v);
         }}
         title={error || "Save snapshot archive (private by default, or generate share link)"}
-        className={`inline-flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors ${
+        className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[13px] font-medium transition-colors duration-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2] ${
           error
-            ? "border-[#DC2626]/40 bg-[#FEF2F2] text-[#B91C1C]"
+            ? "border-[#DC2626]/40 bg-[#FEF2F2] text-[#DC2626]"
             : copied
-            ? "border-[#0891B2] bg-[#0891B2] text-[#FFFFFF]"
-            : "border-[#E4E4E7] bg-[#FFFFFF] text-[#18181B] hover:border-[#0891B2] hover:text-[#0891B2]"
+            ? "border-[#0891B2] bg-[#ECFEFF] text-[#0E7490]"
+            : dialogOpen
+            ? "border-[#0891B2] bg-[#ECFEFF] text-[#0E7490]"
+            : "border-transparent text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#111827]"
         } disabled:cursor-not-allowed disabled:opacity-50`}
       >
         {copied ? (
           <>
-            <Check className="h-3.5 w-3.5" />
-            <span>Link Copied</span>
+            <Check className="h-4 w-4 text-[#0E7490]" />
+            <span>Copied</span>
           </>
         ) : (
           <>
-            <Share2 className={`h-3.5 w-3.5 ${saving ? "animate-pulse text-[#0891B2]" : "text-[#0891B2]"}`} />
-            <span className="hidden sm:inline">{saving ? "Saving..." : "Save Snapshot"}</span>
+            <Bookmark className={`h-4 w-4 ${saving ? "animate-pulse text-[#0891B2]" : ""}`} />
+            <span className="hidden sm:inline">{saving ? "Saving..." : "Snapshot"}</span>
           </>
         )}
       </button>
 
       {dialogOpen && (
-        <div className="absolute right-0 top-10 z-50 w-80 rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-4 shadow-lg">
+        <div className="absolute right-0 top-9 z-50 w-80 rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] p-4 shadow-sm">
           <div className="mb-2 flex items-center justify-between">
             <h4 className="text-xs font-semibold text-[#18181B]">Save Runtime Snapshot</h4>
             <button

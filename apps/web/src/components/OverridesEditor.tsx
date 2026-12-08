@@ -1,6 +1,12 @@
 "use client";
 
-import { BackingServiceKind, MonorepoAppCandidate, ResourceProfile, SessionOverrides } from "./types";
+import {
+  BackingServiceKind,
+  MonorepoAppCandidate,
+  PreviewMode,
+  ResourceProfile,
+  SessionOverrides,
+} from "./types";
 
 const BACKING_KINDS: { kind: BackingServiceKind; label: string }[] = [
   { kind: "postgres", label: "Postgres" },
@@ -28,6 +34,7 @@ export interface OverridesDraft {
   setup_cmd: string;
   port: string;
   resource_profile: "" | ResourceProfile;
+  preview_mode: "" | PreviewMode;
   startup_timeout_seconds: string;
   loopback_forwarder: boolean;
   backing_services: BackingServiceKind[];
@@ -60,6 +67,7 @@ export function createEmptyOverridesDraft(initial?: Partial<SessionOverrides> | 
     setup_cmd: initial?.setup_cmd ?? "",
     port: initial?.port != null ? String(initial.port) : "",
     resource_profile: initial?.resource_profile ?? "",
+    preview_mode: initial?.preview_mode ?? "",
     startup_timeout_seconds:
       initial?.startup_timeout_seconds != null ? String(initial.startup_timeout_seconds) : "",
     loopback_forwarder: initial?.loopback_forwarder ?? true,
@@ -96,6 +104,9 @@ export function serializeOverridesDraft(draft: OverridesDraft): {
 
   if (draft.resource_profile) {
     out.resource_profile = draft.resource_profile;
+  }
+  if (draft.preview_mode) {
+    out.preview_mode = draft.preview_mode;
   }
 
   if (draft.startup_timeout_seconds.trim()) {
@@ -316,6 +327,28 @@ export function OverridesEditor({
                 {p.label}
               </option>
             ))}
+          </select>
+        </div>
+
+        <div>
+          <label
+            htmlFor="bb-override-preview-mode"
+            className="mb-1 block text-[10.5px] font-medium text-[#52525B]"
+          >
+            JS/TS Preview Mode
+          </label>
+          <select
+            id="bb-override-preview-mode"
+            aria-label="JS/TS Preview Mode"
+            value={draft.preview_mode}
+            onChange={(e) =>
+              onChange({ ...draft, preview_mode: e.target.value as "" | PreviewMode })
+            }
+            className="h-8 w-full rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 font-mono text-[11px] text-[#18181B]"
+          >
+            <option value="">Auto (Fast Preview)</option>
+            <option value="fast">Fast Preview (Dev Server)</option>
+            <option value="production">Production Build</option>
           </select>
         </div>
 
