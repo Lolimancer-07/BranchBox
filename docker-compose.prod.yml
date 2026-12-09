@@ -67,8 +67,6 @@ services:
       ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required in .env.prod}
       ACME_DNS_PROVIDER: ${ACME_DNS_PROVIDER:-cloudflare}
       CF_DNS_API_TOKEN: ${CF_DNS_API_TOKEN:-}
-      CF_API_EMAIL: ${CF_API_EMAIL:-}
-      CF_API_KEY: ${CF_API_KEY:-}
     entrypoint:
       - /bin/sh
       - -ec
@@ -377,6 +375,7 @@ services:
       BUILD_CACHE_REGISTRY: ${BUILD_CACHE_REGISTRY:-registry:5000}
       REQUIRE_BUILD_WORKER: "true"
       ALLOW_INSECURE_LOCAL: "false"
+      ALLOW_LOCAL_FIXTURES: "false"
       ALLOW_PUBLIC_ACCESS: ${ALLOW_PUBLIC_ACCESS:-true}
       EXPOSE_OPENAPI_DOCS: "false"
       AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET is required in .env.prod}
@@ -470,7 +469,9 @@ services:
       - "traefik.http.routers.branchbox-api.tls=true"
       - "traefik.http.routers.branchbox-api.tls.certresolver=letsencrypt"
       - "traefik.http.routers.branchbox-api.tls.domains[0].main=${BASE_DOMAIN}"
-      - "traefik.http.routers.branchbox-api.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}},*.${DEPLOY_BASE_DOMAIN:-apps.${BASE_DOMAIN}}"
+      - "traefik.http.routers.branchbox-api.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}}"
+      - "traefik.http.routers.branchbox-api.tls.domains[1].main=${DEPLOY_BASE_DOMAIN:-apps.${BASE_DOMAIN}}"
+      - "traefik.http.routers.branchbox-api.tls.domains[1].sans=*.${DEPLOY_BASE_DOMAIN:-apps.${BASE_DOMAIN}}"
       - "traefik.http.routers.branchbox-api.priority=100"
       - "traefik.http.services.branchbox-api.loadbalancer.server.port=8000"
     healthcheck:
@@ -510,7 +511,9 @@ services:
       - "traefik.http.routers.web-root.tls=true"
       - "traefik.http.routers.web-root.tls.certresolver=letsencrypt"
       - "traefik.http.routers.web-root.tls.domains[0].main=${BASE_DOMAIN}"
-      - "traefik.http.routers.web-root.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}},*.${DEPLOY_BASE_DOMAIN:-apps.${BASE_DOMAIN}}"
+      - "traefik.http.routers.web-root.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}}"
+      - "traefik.http.routers.web-root.tls.domains[1].main=${DEPLOY_BASE_DOMAIN:-apps.${BASE_DOMAIN}}"
+      - "traefik.http.routers.web-root.tls.domains[1].sans=*.${DEPLOY_BASE_DOMAIN:-apps.${BASE_DOMAIN}}"
       - "traefik.http.routers.web-root.priority=10"
       - "traefik.http.services.web-root.loadbalancer.server.port=3000"
     healthcheck:

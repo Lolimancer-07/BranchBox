@@ -473,3 +473,73 @@ async def test_docker_proxy_sablier_listener_only_allows_deploy_start_stop(
     ):
         ok_bad, _ = await proxy.authorize_sablier_request(method, path, b"")
         assert not ok_bad, f"Sablier must block {method} {path}"
+
+
+def test_dual_domain_production_tls_cookies_and_custom_domain_guards(
+    isolated_app: Any,
+    tmp_path: Path,
+) -> None:
+    from app.config import Settings
+    from app.services.domain_service import validate_custom_domain
+    from fastapi import HTTPException, Response
+
+    app = isolated_app[0]
+    dual_settings = Settings(
+        PUBLIC_SCHEME="https",
+        BASE_DOMAIN="branchbox.rocks",
+        DEPLOY_BASE_DOMAIN="branchbox.tech",
+        AUTH_SECRET="prod-secret-key-at-least-32-chars!!",
+        BRANCHBOX_ENCRYPTION_KEY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ALLOW_INSECURE_LOCAL=False,
+    )
+    assert dual_settings.base_domain == "branchbox.rocks"
+    assert dual_settings.preview_domain == "preview.branchbox.rocks"
+    assert dual_settings.deploy_base_domain == "branchbox.tech"
+
+    for forbidden in (
+        "branchbox.rocks",
+        "app.branchbox.rocks",
+        "preview.branchbox.rocks",
+        "branch.preview.branchbox.rocks",
+        "branchbox.tech",
+        "myapp.branchbox.tech",
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            validate_custom_domain(forbidden, dual_settings)
+        assert exc_info.value.status_code == 400
+
+    assert validate_custom_domain("app.example.com", dual_settings) == "app.example.com"
+
+    # Auth cookies stay host-only (no Domain= attribute -> bound strictly to BASE_DOMAIN, never leaked to branchbox.tech)
+    resp = Response()
+    app.state.auth_service.set_auth_cookie(resp, "signed-token")
+    set_cookie_hdr = resp.headers.get("set-cookie", "").lower()
+    assert "branchbox_auth=" in set_cookie_hdr
+    assert "domain=" not in set_cookie_hdr
+
+    # Traefik dynamic route for dual-domain emits wildcard TLS SANs for DEPLOY_BASE_DOMAIN
+    from app.services.deploy_service import DeployService
+
+    dual_settings.traefik_dynamic_dir = tmp_path / "traefik-dyn"
+    deploy_svc = DeployService(
+        settings=dual_settings,
+        db=app.state.db,
+        project_service=app.state.project_service,
+        orchestrator=app.state.orchestrator,
+        sandbox_manager=app.state.sandbox_manager,
+        docker_client=app.state.docker,
+    )
+    deploy_svc._write_live_deploy_route(
+        project_id="proj_dual",
+        domain="demo.branchbox.tech",
+        tap_cname="branchbox-deploy-tap-proj_dual-rel1",
+        custom_domains=["custom.example.org"],
+        scale_to_zero=True,
+        idle_timeout_seconds=900,
+        app_container_name="branchbox-deploy-proj_dual-rel1",
+    )
+    route_yaml = (dual_settings.traefik_dynamic_dir / "deploy-proj_dual.yml").read_text(encoding="utf-8")
+    assert 'Host(`demo.branchbox.tech`)' in route_yaml
+    assert 'main: "branchbox.tech"' in route_yaml
+    assert '"*.branchbox.tech"' in route_yaml
+    assert 'certResolver: letsencrypt_http' in route_yaml

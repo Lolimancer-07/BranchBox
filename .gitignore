@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 !.env.prod.example
+*.pem
+*.key
 
 # Python caches, virtualenvs & packaging artifacts
 **/__pycache__/

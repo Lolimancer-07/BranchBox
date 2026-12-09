@@ -244,10 +244,15 @@ class DeployService:
                 ]
             )
         if use_https:
+            deploy_domain = self.settings.deploy_base_domain
             lines.extend(
                 [
                     "      tls:",
                     "        certResolver: letsencrypt",
+                    "        domains:",
+                    f"          - main: {_yaml_quote(deploy_domain)}",
+                    "            sans:",
+                    f"              - {_yaml_quote(f'*.{deploy_domain}')}",
                 ]
             )
             if ":8089" in self.settings.traefik_proxy_url:
