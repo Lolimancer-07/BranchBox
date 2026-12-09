@@ -2,6 +2,7 @@
 {% if stack.has_python and not stack.has_node %}
 {% if render_mode == "app_from_deps" and deps_base_ref %}
 FROM {{ deps_base_ref }}
+WORKDIR /app
 {% else %}
 FROM {{ prewarmed_base or python_base_image or "python:3.12-slim" }}
 
@@ -98,8 +99,12 @@ LABEL branchbox.mode="standard"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/bash", "-c", {{ start_cmd_json }}]
 {% endif %}
 {% else %}
+{% set node_dir = "/app" if stack.node_workdir == "." else "/app/" + stack.node_workdir %}
+{% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
+{% set node_prefix = "" if stack.node_workdir == "." else stack.node_workdir + "/" %}
 {% if render_mode == "app_from_deps" and deps_base_ref %}
 FROM {{ deps_base_ref }}
+WORKDIR /app
 {% else %}
 FROM {{ prewarmed_base or "node:22-bookworm-slim" }}
 
@@ -132,9 +137,6 @@ RUN --mount=type=cache,id=bb-npm,target=/root/.npm npm install -g --force yarn -
 {% endif %}
 {% endif %}
 
-{% set node_dir = "/app" if stack.node_workdir == "." else "/app/" + stack.node_workdir %}
-{% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
-{% set node_prefix = "" if stack.node_workdir == "." else stack.node_workdir + "/" %}
 {% if node_manifest_copy_lines is defined %}
 {% for copy_line in node_manifest_copy_lines %}
 {{ copy_line }}

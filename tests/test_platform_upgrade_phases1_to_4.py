@@ -266,10 +266,37 @@ def test_deps_layer_hash_templates_and_worker_shared_deps_cache(
     ).read_text(encoding="utf-8")
     assert "COPY . /app" not in deps_df
     assert f"FROM registry:5000/branchbox/deps:{h3}" in app_df
+    assert "WORKDIR /app\n" in app_df
     assert "id=bb-next-proj-abc" in app_df
     assert "id=bb-turbo-proj-abc" in app_df
     assert "id=bb-vite-proj-abc" in app_df
     assert "mv /app /opt/branchbox-app && ln -s /workspace /app" in app_df
+
+    # Monorepo subdir in app_from_deps must keep non-empty node_dir & WORKDIR
+    mono_stack = stack.model_copy(
+        update={
+            "node_workdir": "apps/web",
+            "node_install_dir": ".",
+            "node_is_monorepo": True,
+            "node_root_has_build_script": True,
+        }
+    )
+    mono_app_df = prepare_fast_standard_artifacts(
+        repo,
+        mono_stack,
+        "pnpm start",
+        render_mode="app_from_deps",
+        deps_base_ref=f"registry:5000/branchbox/deps:{h3}",
+        project_cache_id="proj-mono",
+        out_filename="Dockerfile.mono.app",
+    ).read_text(encoding="utf-8")
+    assert "WORKDIR /app/apps/web\n" in mono_app_df
+    assert '--dir "/app/apps/web"' in mono_app_df
+    assert "target=/app/apps/web/.next/cache" in mono_app_df
+
+    egress_mod = _load_module("bb_egress_prisma", "apps/build-egress-proxy/proxy.py")
+    assert egress_mod.is_host_allowlisted("binaries.prisma.sh", egress_mod.parse_allowlist(mode="build"))
+    assert egress_mod.is_host_allowlisted("binaries.prisma.sh", egress_mod.parse_allowlist(mode="workspace"))
 
     # Verify build-worker builds deps once on miss, then skips deps on hit and falls back if export-cache errors
     worker = _load_module("bb_worker_deps_reuse", "apps/build-worker/worker.py")

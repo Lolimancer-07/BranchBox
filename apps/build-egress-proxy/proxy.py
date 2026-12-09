@@ -23,6 +23,7 @@ WORKSPACE_DEFAULT_ALLOWLIST = ",".join(
         "gitlab.com",
         "bitbucket.org",
         "registry.npmjs.org",
+        "binaries.prisma.sh",
         "pypi.org",
         "files.pythonhosted.org",
     ]
@@ -32,6 +33,7 @@ DEFAULT_ALLOWLIST = ",".join(
     [
         # Node / JavaScript
         "registry.npmjs.org",
+        "binaries.prisma.sh",
         "registry.yarnpkg.com",
         "repo.yarnpkg.com",
         "dl.yarnpkg.com",

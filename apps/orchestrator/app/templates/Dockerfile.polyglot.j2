@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 {% set rm = render_mode | default("full") %}
 {% set pcache_id = project_cache_id | default("cache") or "cache" %}
+{% set node_dir = "/app" if stack.node_workdir == "." else "/app/" + stack.node_workdir %}
+{% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
+{% set node_prefix = "" if stack.node_workdir == "." else stack.node_workdir + "/" %}
 {% if rm != "app_from_deps" %}
 FROM {{ prewarmed_base or python_base_image or "python:3.12-slim" }}
 
@@ -106,9 +109,6 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
 {% endif %}
 
 {% if stack.has_node %}
-{% set node_dir = "/app" if stack.node_workdir == "." else "/app/" + stack.node_workdir %}
-{% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
-{% set node_prefix = "" if stack.node_workdir == "." else stack.node_workdir + "/" %}
 {% if node_manifest_copy_lines is defined %}
 {% for copy_line in node_manifest_copy_lines %}
 {{ copy_line }}
