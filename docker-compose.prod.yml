@@ -66,7 +66,7 @@ services:
     environment:
       ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required in .env.prod}
       ACME_DNS_PROVIDER: ${ACME_DNS_PROVIDER:-cloudflare}
-      CF_DNS_API_TOKEN: ${CF_DNS_API_TOKEN:-}
+      # CF_DNS_API_TOKEN is loaded directly via env_file (.env.prod) so invoking compose without --env-file cannot blank it out.
     entrypoint:
       - /bin/sh
       - -ec
@@ -379,12 +379,9 @@ services:
       ALLOW_PUBLIC_ACCESS: ${ALLOW_PUBLIC_ACCESS:-true}
       EXPOSE_OPENAPI_DOCS: "false"
       AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET is required in .env.prod}
-      AUTH_ACCESS_TOKEN: ${AUTH_ACCESS_TOKEN:-}
       MAX_CONCURRENT_BUILDS: ${MAX_CONCURRENT_BUILDS:-4}
       MAX_ACTIVE_SESSIONS: ${MAX_ACTIVE_SESSIONS:-8}
       RATE_LIMIT_SESSIONS_PER_HOUR: ${RATE_LIMIT_SESSIONS_PER_HOUR:-5}
-      ADMIN_BYPASS_TOKEN: ${ADMIN_BYPASS_TOKEN:-}
-      METRICS_TOKEN: ${METRICS_TOKEN:-}
       SNAPSHOT_DB_PATH: ${SNAPSHOT_DB_PATH:-/data/branchbox.db}
       TRAEFIK_API_URL: ${TRAEFIK_API_URL:-http://traefik:8080}
       TRAEFIK_PROXY_URL: ${TRAEFIK_PROXY_URL:-http://traefik:8089}
@@ -392,12 +389,7 @@ services:
       REDIS_URL: redis://orchestrator:${REDIS_ORCHESTRATOR_PASSWORD:?REDIS_ORCHESTRATOR_PASSWORD is required in .env.prod}@redis:6379/0
       TAP_REDIS_URL: redis://tap:${REDIS_TAP_PASSWORD:?REDIS_TAP_PASSWORD is required in .env.prod}@redis:6379/0
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-branchbox}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in .env.prod}@postgres:5432/${POSTGRES_DB:-branchbox}}
-      BRANCHBOX_ENCRYPTION_KEY: ${BRANCHBOX_ENCRYPTION_KEY:-}
-      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
-      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
-      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
-      GITHUB_APP_PRIVATE_KEY_B64: ${GITHUB_APP_PRIVATE_KEY_B64:-}
-      GITHUB_OAUTH_REDIRECT_URI: ${GITHUB_OAUTH_REDIRECT_URI:-}
+      # AUTH_ACCESS_TOKEN, ADMIN_BYPASS_TOKEN, METRICS_TOKEN, BRANCHBOX_ENCRYPTION_KEY, and GITHUB_* are loaded directly via env_file (.env.prod) to avoid empty ${VAR:-} overrides when compose runs without --env-file.
       MAX_PROJECTS_PER_USER: ${MAX_PROJECTS_PER_USER:-5}
       MAX_RUNNING_WORKSPACES_PER_USER: ${MAX_RUNNING_WORKSPACES_PER_USER:-2}
       WORKSPACE_IDLE_SLEEP_MINUTES: ${WORKSPACE_IDLE_SLEEP_MINUTES:-20}
