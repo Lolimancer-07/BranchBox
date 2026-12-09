@@ -1,8 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import dynamic from "next/dynamic";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { AuthGate } from "../../../components/AuthGate";
+import { BrandLogo } from "../../../components/BrandLogo";
 import { ErrorBoundary } from "../../../components/ErrorBoundary";
 import { MultiBranchLogDrawer } from "../../../components/MultiBranchLogDrawer";
 import {
@@ -25,16 +26,34 @@ import {
   serializeOverridesDraft,
 } from "../../../components/OverridesEditor";
 import { PreviewToolbar } from "../../../components/PreviewToolbar";
-import { RepoForm } from "../../../components/RepoForm";
 import { ResizableSplit } from "../../../components/ResizableSplit";
-import { RuntimeDiffPanel } from "../../../components/RuntimeDiffPanel";
 import { SplitPreviewWorkspace } from "../../../components/SplitPreviewWorkspace";
 import { WorkspaceTopBar } from "../../../components/WorkspaceTopBar";
-import { BranchInstance } from "../../../components/types";
+import {
+  AuthConfigResponse,
+  AuthUserResponse,
+  BranchInstance,
+  IdeLayoutMode,
+} from "../../../components/types";
 import { useSessionWorkspace } from "../../../hooks/useSessionWorkspace";
 import { apiFetch } from "../../../lib/auth-client";
 import { mark } from "../../../lib/perf";
 import { ViewportMode } from "../../../lib/workspace-format";
+
+const RepoForm = dynamic(
+  () => import("../../../components/RepoForm").then((mod) => mod.RepoForm),
+  { loading: () => <p role="status" className="text-xs text-[#52525B]">Loading launcher…</p> }
+);
+
+const RuntimeDiffPanel = dynamic(
+  () => import("../../../components/RuntimeDiffPanel").then((mod) => mod.RuntimeDiffPanel),
+  { loading: () => <p role="status" className="p-6 text-xs text-[#52525B]">Loading runtime diff…</p> }
+);
+
+const ProjectSecretsModal = dynamic(
+  () => import("../../../components/ProjectSecretsModal"),
+  { ssr: false, loading: () => null }
+);
 
 const CodeDiffViewer = dynamic(
   () => import("../../../components/CodeDiffViewer").then((mod) => mod.CodeDiffViewer),
@@ -60,20 +79,59 @@ const TerminalPane = dynamic(
   }
 );
 
+const WorkspaceIdeWorkbench = dynamic(
+  () =>
+    import("../../../components/ide/WorkspaceIdeWorkbench").then(
+      (mod) => mod.WorkspaceIdeWorkbench
+    ),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-full items-center justify-center bg-[#FFFFFF] p-6 text-xs text-[#64748B]">
+        Loading code editor…
+      </div>
+    ),
+  }
+);
+
 export default function SessionWorkspacePage() {
   return (
     <ErrorBoundary>
       <AuthGate>
-        {() => <SessionWorkspaceView />}
+        {({ user, onLogout, authConfig }) => (
+          <Suspense
+            fallback={
+              <div className="flex h-screen items-center justify-center bg-[#F8FAFC] text-xs text-[#64748B]">
+                Loading workspace...
+              </div>
+            }
+          >
+            <SessionWorkspaceView
+              user={user}
+              authConfig={authConfig}
+              onLogout={onLogout}
+            />
+          </Suspense>
+        )}
       </AuthGate>
     </ErrorBoundary>
   );
 }
 
-function SessionWorkspaceView() {
+function SessionWorkspaceView({
+  user,
+  authConfig,
+  onLogout,
+}: {
+  user: AuthUserResponse;
+  authConfig: AuthConfigResponse | null;
+  onLogout: () => Promise<void>;
+}) {
   const params = useParams<{ id: string }>();
+  const searchParams = useSearchParams();
   const router = useRouter();
   const sessionId = params.id;
+  const projectQueryId = searchParams.get("project");
 
   const {
     session,
@@ -137,19 +195,33 @@ function SessionWorkspaceView() {
     handleRetrySession,
     handleManualRefresh,
     handleExtendSession,
-  } = useSessionWorkspace(sessionId);
+    activeProjectId,
+    project,
+    setProject,
+    isWakingProject,
+    projectError,
+    gitStatus,
+    isPuttingToSleep,
+    isSavingPersistentProject,
+    refreshGitStatus,
+    handleWakeProject,
+    handleSleepProject,
+    handleSaveAsPersistentProject,
+  } = useSessionWorkspace(sessionId, { projectId: projectQueryId });
 
   useEffect(() => {
     mark("workspace-mount");
   }, []);
 
   const [newRepoOpen, setNewRepoOpen] = useState(false);
+  const [secretsModalOpen, setSecretsModalOpen] = useState(false);
   const [stopCurrentOnNewRepo, setStopCurrentOnNewRepo] = useState(false);
   const [retryModalOpen, setRetryModalOpen] = useState(false);
   const [retryDraft, setRetryDraft] = useState<OverridesDraft>(() => createEmptyOverridesDraft());
   const [retryValidationError, setRetryValidationError] = useState<string | null>(null);
 
   const [viewport, setViewport] = useState<ViewportMode>("full");
+  const [ideMode, setIdeMode] = useState<IdeLayoutMode>("preview");
   const [customWidthPx, setCustomWidthPx] = useState<number>(960);
   const [splitOrientation, setSplitOrientation] = useState<"horizontal" | "vertical">("horizontal");
   const [splitPercent, setSplitPercent] = useState<number>(50);
@@ -228,16 +300,22 @@ function SessionWorkspaceView() {
     }
   };
 
-  if (sessionError && !session) {
+  if (
+    (sessionError || projectError) &&
+    !session &&
+    !isWakingProject &&
+    !(projectQueryId && !project && !projectError)
+  ) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F4F4F5] p-6">
-        <div className="w-full max-w-md rounded-lg border border-[#E4E4E7] bg-[#FFFFFF] p-6 text-center">
-          <h1 className="text-sm font-semibold text-[#18181B]">Session Unavailable</h1>
-          <p className="mt-2 text-xs text-[#B91C1C]">{sessionError}</p>
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F8FAFC] p-6">
+        <div className="w-full max-w-md rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] p-6 text-center shadow-sm">
+          <BrandLogo className="mb-4" />
+          <h1 className="text-sm font-semibold text-[#111827]">Session Unavailable</h1>
+          <p className="mt-2 text-xs text-[#DC2626]">{projectError || sessionError}</p>
           <button
             type="button"
             onClick={() => router.push("/")}
-            className="mt-4 inline-flex items-center gap-1.5 rounded bg-[#0891B2] px-4 py-2 text-xs font-medium text-[#FFFFFF]"
+            className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-[#0891B2] px-4 py-2 text-xs font-medium text-[#FFFFFF] hover:bg-[#0E7490]"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             Back to BranchBox
@@ -272,6 +350,8 @@ function SessionWorkspaceView() {
             session?.instances.find((i) => i.status === "failed") ?? session?.instances[0]
           )
         }
+        onRelaunchRepo={handleRelaunchRepo}
+        isRelaunching={isRelaunching}
         isStopping={isStopping}
         isExiting={isExiting}
         isRefreshing={isRefreshing}
@@ -282,6 +362,15 @@ function SessionWorkspaceView() {
         onToggleSplitOrientation={() =>
           setSplitOrientation((prev) => (prev === "horizontal" ? "vertical" : "horizontal"))
         }
+        user={user}
+        authConfig={authConfig}
+        onLogout={onLogout}
+        project={project}
+        onOpenSecrets={() => setSecretsModalOpen(true)}
+        onSleepProject={handleSleepProject}
+        isPuttingToSleep={isPuttingToSleep}
+        onSaveAsPersistentProject={handleSaveAsPersistentProject}
+        isSavingPersistentProject={isSavingPersistentProject}
       />
 
       {session && (
@@ -297,6 +386,15 @@ function SessionWorkspaceView() {
           onExtendSession={handleExtendSession}
           splitPercent={splitPercent}
           splitOrientation={splitOrientation}
+          gitStatus={gitStatus}
+          isPersistentProject={Boolean(activeProjectId)}
+          ideMode={ideMode}
+          onIdeModeChange={(nextMode) => {
+            setIdeMode(nextMode);
+            if (viewMode !== "split") {
+              setViewMode("split");
+            }
+          }}
         />
       )}
 
@@ -316,8 +414,8 @@ function SessionWorkspaceView() {
         <div
           className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs ${
             session.status === "failed"
-              ? "border-[#DC2626]/30 bg-[#FEF2F2] text-[#B91C1C]"
-              : "border-[#E4E4E7] bg-[#F4F4F5] text-[#52525B]"
+              ? "border-[#FECACA] bg-[#FEF2F2] text-[#DC2626]"
+              : "border-[#E5E7EB] bg-[#F8FAFC] text-[#64748B]"
           }`}
         >
           <span className="font-medium">
@@ -336,7 +434,7 @@ function SessionWorkspaceView() {
               <button
                 type="button"
                 onClick={() => openRetryWithOverrides(session.instances.find((i) => i.status === "failed"))}
-                className="inline-flex h-7 items-center gap-1.5 rounded border border-[#0891B2]/50 bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#0891B2] hover:bg-[#0891B2]/10"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#111827] hover:border-[#0891B2] hover:text-[#0891B2]"
               >
                 <SlidersHorizontal className="h-3 w-3" />
                 <span>Retry with Overrides</span>
@@ -346,7 +444,7 @@ function SessionWorkspaceView() {
               <button
                 type="button"
                 onClick={() => setNewRepoOpen(true)}
-                className="inline-flex h-7 items-center gap-1.5 rounded bg-[#0891B2] px-2.5 text-[11px] font-medium text-[#FFFFFF] hover:bg-[#0E7490]"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[#0891B2] px-2.5 text-[11px] font-medium text-[#FFFFFF] hover:bg-[#0E7490]"
               >
                 <FolderPlus className="h-3 w-3" />
                 <span>Re-upload Folder</span>
@@ -356,7 +454,7 @@ function SessionWorkspaceView() {
                 type="button"
                 onClick={() => void handleRelaunchRepo()}
                 disabled={isRelaunching}
-                className="inline-flex h-7 items-center gap-1.5 rounded bg-[#0891B2] px-2.5 text-[11px] font-medium text-[#FFFFFF] hover:bg-[#0E7490] disabled:opacity-50"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[#0891B2] px-2.5 text-[11px] font-medium text-[#FFFFFF] hover:bg-[#0E7490] disabled:opacity-50"
               >
                 <RotateCcw className={`h-3 w-3 ${isRelaunching ? "animate-spin" : ""}`} />
                 <span>{isRelaunching ? "Relaunching..." : "Relaunch Repo"}</span>
@@ -453,24 +551,88 @@ function SessionWorkspaceView() {
       )}
 
       <div className="flex min-h-0 flex-1 flex-col">
-        {!session ? (
+        {isWakingProject && (!session || session.status === "stopped") ? (
+          <div className="flex flex-1 items-center justify-center bg-[#F8FAFC] p-6">
+            <div className="w-full max-w-md rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#0891B2]" />
+                  <h2 className="text-sm font-semibold text-[#111827]">
+                    Waking workspace...
+                  </h2>
+                </div>
+                <span className="rounded border border-[#A5F3FC] bg-[#ECFEFF] px-2 py-0.5 font-mono text-[10px] font-medium text-[#0E7490]">
+                  persistent
+                </span>
+              </div>
+              <p className="mt-2 text-xs text-[#64748B]">
+                Reattaching <code className="font-mono text-[#111827]">{project?.workspace_volume_name || "/workspace"}</code> and booting isolated container for{" "}
+                <span className="font-medium text-[#111827]">
+                  {project?.name || "your project"}
+                </span>
+                . Your saved files and <code className="font-mono text-[#111827]">tmux</code> history remain intact.
+              </p>
+            </div>
+          </div>
+        ) : !session ? (
           <div className="flex flex-1 items-center justify-center bg-[#F4F4F5] text-xs text-[#52525B]">
             Loading session {sessionId}...
           </div>
         ) : viewMode === "split" ? (
-          <SplitPreviewWorkspace
-            instances={session.instances}
-            latestLogsByBranch={latestLogsByBranch}
-            onRetryWithOverrides={openRetryWithOverrides}
-            viewport={viewport}
-            customWidthPx={customWidthPx}
-            onViewportChange={setViewport}
-            onCustomWidthChange={setCustomWidthPx}
-            reloadNonceByBranch={reloadNonceByBranch}
-            orientation={splitOrientation}
-            splitPercent={splitPercent}
-            onSplitPercentChange={setSplitPercent}
-          />
+          activeProjectId && session.instances.length === 1 && ideMode === "code" ? (
+            <WorkspaceIdeWorkbench
+              projectId={activeProjectId}
+              workspaceStatus={project?.workspace_status ?? session.status}
+              onFileSaved={() => void refreshGitStatus()}
+              onWakeProject={handleWakeProject}
+              isWakingProject={isWakingProject}
+            />
+          ) : activeProjectId && session.instances.length === 1 && ideMode === "split" ? (
+            <ResizableSplit
+              direction="horizontal"
+              initialPercent={50}
+              minPercent={28}
+              maxPercent={72}
+              first={
+                <WorkspaceIdeWorkbench
+                  projectId={activeProjectId}
+                  workspaceStatus={project?.workspace_status ?? session.status}
+                  onFileSaved={() => void refreshGitStatus()}
+                  onWakeProject={handleWakeProject}
+                  isWakingProject={isWakingProject}
+                />
+              }
+              second={
+                <SplitPreviewWorkspace
+                  instances={session.instances}
+                  latestLogsByBranch={latestLogsByBranch}
+                  onRetryWithOverrides={openRetryWithOverrides}
+                  viewport={viewport}
+                  customWidthPx={customWidthPx}
+                  onViewportChange={setViewport}
+                  onCustomWidthChange={setCustomWidthPx}
+                  reloadNonceByBranch={reloadNonceByBranch}
+                  orientation={splitOrientation}
+                  splitPercent={splitPercent}
+                  onSplitPercentChange={setSplitPercent}
+                />
+              }
+            />
+          ) : (
+            <SplitPreviewWorkspace
+              instances={session.instances}
+              latestLogsByBranch={latestLogsByBranch}
+              onRetryWithOverrides={openRetryWithOverrides}
+              viewport={viewport}
+              customWidthPx={customWidthPx}
+              onViewportChange={setViewport}
+              onCustomWidthChange={setCustomWidthPx}
+              reloadNonceByBranch={reloadNonceByBranch}
+              orientation={splitOrientation}
+              splitPercent={splitPercent}
+              onSplitPercentChange={setSplitPercent}
+            />
+          )
         ) : viewMode === "terminal" ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#FFFFFF]">
             {session.instances.length > 1 && (
@@ -744,6 +906,25 @@ function SessionWorkspaceView() {
             </div>
           </div>
         </div>
+      )}
+
+      {secretsModalOpen && (project || activeProjectId) && (
+        <ProjectSecretsModal
+          projectId={project?.id ?? activeProjectId ?? ""}
+          projectName={project?.name ?? session?.repo_name ?? "Project"}
+          workspaceStatus={project?.workspace_status ?? session?.status}
+          isOpen={true}
+          onClose={() => setSecretsModalOpen(false)}
+          onSecretsChanged={(count) => {
+            setProject((prev) => (prev ? { ...prev, secret_count: count } : prev));
+          }}
+          onRestartRequired={async () => {
+            const firstBranch = session?.instances[0]?.branch_name;
+            if (firstBranch && session?.status === "running") {
+              await handleRestartBranchAction(firstBranch);
+            }
+          }}
+        />
       )}
     </div>
   );

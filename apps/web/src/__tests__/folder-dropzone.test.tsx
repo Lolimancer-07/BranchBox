@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BranchPreviewPane } from "../components/BranchPreviewPane";
 import { PreviewToolbar } from "../components/PreviewToolbar";
@@ -244,5 +244,62 @@ describe("Phase 4 FolderDropzone & upload workspace UI integration", () => {
       "title",
       "Git branch comparison is available for repository sessions"
     );
+  });
+
+  it("shows Uploading -> Launching stage transitions and cancels cleanly mid-upload", async () => {
+    setCsrfToken("csrf-cancel-ui");
+    let emitProgress!: (loaded: number, total: number) => void;
+    const xhrAbortSpy = vi.fn();
+
+    class ControlledMockXHR {
+      withCredentials = false;
+      status = 201;
+      responseText = "";
+      upload: { onprogress?: (ev: { lengthComputable: boolean; loaded: number; total: number }) => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+
+      open() {}
+      setRequestHeader() {}
+      abort() {
+        xhrAbortSpy();
+        this.onabort?.();
+      }
+      send() {
+        emitProgress = (loaded: number, total: number) => {
+          this.upload.onprogress?.({ lengthComputable: true, loaded, total });
+        };
+      }
+    }
+
+    vi.stubGlobal("XMLHttpRequest", ControlledMockXHR);
+    render(<RepoForm onSessionCreated={vi.fn()} />);
+
+    const folderInput = screen.getByLabelText("Choose local project folder");
+    fireEvent.change(folderInput, {
+      target: {
+        files: [makeWebkitFile("my-site/index.html", "<h1>hi</h1>")],
+      },
+    });
+
+    await waitFor(() => expect(screen.getByLabelText("Local project name")).toHaveValue("my-site"));
+    fireEvent.click(screen.getByRole("button", { name: /Launch Local Sandbox/i }));
+
+    await waitFor(() => expect(typeof emitProgress).toBe("function"));
+    act(() => {
+      emitProgress(64, 100);
+    });
+    await waitFor(() => expect(screen.getByText("Uploading 64%...")).toBeInTheDocument());
+
+    act(() => {
+      emitProgress(100, 100);
+    });
+    await waitFor(() => expect(screen.getByText("Launching...")).toBeInTheDocument());
+
+    // Cancel aborts XHR and restores interactive Launch Local Sandbox button immediately
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(xhrAbortSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByText("Launch Local Sandbox")).toBeInTheDocument());
   });
 });

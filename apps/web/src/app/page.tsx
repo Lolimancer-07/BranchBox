@@ -7,23 +7,32 @@ import {
   ArrowRight,
   Columns2,
   Layers,
-  LogOut,
   RefreshCw,
   Shield,
   Square,
 } from "lucide-react";
 import { AuthGate } from "../components/AuthGate";
+import AccountMenu from "../components/AccountMenu";
 import { BrandLogo } from "../components/BrandLogo";
 import { ErrorBoundary } from "../components/ErrorBoundary";
+import { WorkspaceStatusBadge } from "../components/ProjectsDashboard";
 import { RepoForm } from "../components/RepoForm";
 import {
+  AuthConfigResponse,
+  AuthUserResponse,
   HealthData,
+  ProjectResponse,
   SandboxSession,
   SessionAggregateStatus,
   getApiHttpBase,
   readApiJson,
 } from "../components/types";
 import { apiFetch } from "../lib/auth-client";
+import {
+  isGitHubAccountUser,
+  listProjects,
+  wakeProject,
+} from "../lib/projects-client";
 
 function homeSessionStatusMeta(status: SessionAggregateStatus): {
   label: string;
@@ -69,20 +78,35 @@ export default function HomePage() {
   return (
     <ErrorBoundary>
       <AuthGate>
-        {({ user, onLogout }) => <HomeDashboard userId={user.user_id} onLogout={onLogout} />}
+        {({ user, onLogout, authConfig }) => (
+          <HomeDashboard
+            user={user}
+            authConfig={authConfig}
+            onLogout={onLogout}
+          />
+        )}
       </AuthGate>
     </ErrorBoundary>
   );
 }
 
 function HomeDashboard({
-  userId,
+  user,
+  authConfig,
   onLogout,
 }: {
-  userId: string;
+  user: AuthUserResponse;
+  authConfig: AuthConfigResponse | null;
   onLogout: () => Promise<void>;
 }) {
   const router = useRouter();
+  const isGitHubUser = isGitHubAccountUser(user);
+  const canUsePersistent =
+    isGitHubUser ||
+    user.auth_provider === "passcode" ||
+    user.auth_provider === "admin";
+  const [projects, setProjects] = useState<ProjectResponse[]>([]);
+  const [wakingProjectId, setWakingProjectId] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthData | null>(null);
   const [healthOffline, setHealthOffline] = useState(false);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -149,25 +173,70 @@ function HomeDashboard({
 
   useEffect(() => {
     let active = true;
-    const loop = async () => {
+    const loop = async (initial = false) => {
+      if (initial) void fetchSessions(false);
       const ok = await pollHealth(false);
       if (!active) return;
-      if (ok) {
-        void fetchSessions(false);
-      }
+      if (ok && !initial) void fetchSessions(false);
       timerRef.current = setTimeout(() => {
         void loop();
       }, ok ? 10000 : 3000);
     };
-    void loop();
+    void loop(true);
     return () => {
       active = false;
       if (timerRef.current) clearTimeout(timerRef.current);
     };
   }, [pollHealth, fetchSessions]);
 
+  useEffect(() => {
+    if (!canUsePersistent) return;
+    let active = true;
+    void listProjects()
+      .then((items) => {
+        if (active) setProjects(items);
+      })
+      .catch(() => {
+        // Non-blocking on homepage
+      });
+    return () => {
+      active = false;
+    };
+  }, [canUsePersistent]);
+
   const handleSessionCreated = (session: SandboxSession) => {
     router.push(`/session/${session.session_id}`);
+  };
+
+  const handleProjectCreated = (project: ProjectResponse) => {
+    setProjects((prev) => [project, ...prev.filter((p) => p.id !== project.id)]);
+    if (project.active_session_id) {
+      router.push(
+        `/session/${project.active_session_id}?project=${encodeURIComponent(project.id)}`
+      );
+      return;
+    }
+    router.push("/dashboard");
+  };
+
+  const handleOpenOrWakeProject = async (project: ProjectResponse) => {
+    if (project.active_session_id) {
+      router.push(
+        `/session/${project.active_session_id}?project=${encodeURIComponent(project.id)}`
+      );
+      return;
+    }
+    setWakingProjectId(project.id);
+    try {
+      const woken = await wakeProject(project.id);
+      if (woken.active_session_id) {
+        router.push(
+          `/session/${woken.active_session_id}?project=${encodeURIComponent(woken.id)}`
+        );
+      }
+    } finally {
+      setWakingProjectId(null);
+    }
   };
 
   const handleStopSession = async (sessionId: string) => {
@@ -269,23 +338,14 @@ function HomeDashboard({
             )}
           </button>
 
-          {!userId.startsWith("guest:") && !userId.startsWith("local:") && (
-            <>
-              <div className="h-3.5 w-px bg-[#E5E7EB]" aria-hidden="true" />
-              <span className="hidden font-mono text-[11px] text-[#64748B] md:inline">
-                {userId}
-              </span>
-              <button
-                type="button"
-                onClick={() => void onLogout()}
-                title="Sign out"
-                className="inline-flex h-7 items-center gap-1 rounded px-2 text-[12px] font-medium text-[#64748B] transition-colors hover:bg-[#F1F5F9] hover:text-[#DC2626]"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Sign out</span>
-              </button>
-            </>
-          )}
+          <div className="h-3.5 w-px bg-[#E5E7EB]" aria-hidden="true" />
+          <AccountMenu
+            user={user}
+            authConfig={authConfig}
+            onLogout={onLogout}
+            nextPath="/"
+            compact
+          />
         </div>
       </header>
 
@@ -323,8 +383,69 @@ function HomeDashboard({
             </p>
           </div>
 
-          <RepoForm onSessionCreated={handleSessionCreated} />
+          <RepoForm
+            onSessionCreated={handleSessionCreated}
+            isGitHubSignedIn={isGitHubUser}
+            githubOAuthEnabled={authConfig?.github_oauth_enabled}
+            onProjectCreated={handleProjectCreated}
+          />
         </section>
+
+        {canUsePersistent && projects.length > 0 && (
+          <section
+            aria-label="Saved workspaces"
+            className="rounded-lg border border-[#E5E7EB] bg-[#F8FAFC] p-4"
+          >
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-xs font-semibold text-[#111827]">
+                  Saved Workspaces
+                </h2>
+                <span className="inline-flex h-5 items-center justify-center rounded border border-[#E5E7EB] bg-white px-1.5 font-mono text-[11px] text-[#64748B]">
+                  {projects.length}
+                </span>
+              </div>
+              <Link
+                href="/dashboard"
+                className="text-xs font-medium text-[#0891B2] hover:underline"
+              >
+                Open Dashboard →
+              </Link>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {projects.slice(0, 3).map((project) => (
+                <div
+                  key={project.id}
+                  className="flex items-center justify-between gap-2 rounded-md border border-[#E5E7EB] bg-white px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-xs font-medium text-[#111827]">
+                        {project.name}
+                      </span>
+                      <WorkspaceStatusBadge status={project.workspace_status} />
+                    </div>
+                    <p className="mt-0.5 truncate font-mono text-[10px] text-[#64748B]">
+                      {project.default_branch}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={wakingProjectId === project.id}
+                    onClick={() => void handleOpenOrWakeProject(project)}
+                    className="shrink-0 rounded border border-[#E5E7EB] bg-white px-2 py-1 text-[11px] font-medium text-[#111827] hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
+                  >
+                    {wakingProjectId === project.id
+                      ? "Waking..."
+                      : project.active_session_id
+                      ? "Open"
+                      : "Wake"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* 3. Flat 3-Column Capability Strip (1px hairline top/bottom dividers) */}
         <section

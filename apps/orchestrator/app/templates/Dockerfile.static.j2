@@ -40,7 +40,11 @@ http {
 EOF
 
 COPY {{ static_copy_src }} /usr/share/nginx/html/
-RUN chmod -R a+rX /usr/share/nginx/html /etc/nginx
+RUN rm -rf /usr/share/nginx/html/.branchbox \
+    && if [ -f /usr/share/nginx/html/.dockerignore ] && head -n 1 /usr/share/nginx/html/.dockerignore | grep -qx '# branchbox-synthetic-dockerignore'; then \
+         rm -f /usr/share/nginx/html/.dockerignore; \
+       fi \
+    && chmod -R a+rX /usr/share/nginx/html /etc/nginx
 
 EXPOSE 3000
 LABEL branchbox.mode="static_html"

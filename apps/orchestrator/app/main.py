@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -23,12 +24,13 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import ValidationError
 from redis.asyncio import Redis
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import settings
+from app.db import DatabaseManager
 from app.schemas import (
     AddCompareBranchRequest,
     AuthConfigResponse,
@@ -40,12 +42,16 @@ from app.schemas import (
     CreateSessionRequest,
     CreateSnapshotRequest,
     CreateSnapshotResponse,
+    DeleteProjectResponse,
     DeleteSessionResponse,
     DeleteSnapshotResponse,
     DemoPreset,
     DiffFileContent,
     DiffResponse,
     ExtendSessionResponse,
+    GitCredentialRequest,
+    GitCredentialResponse,
+    GitStatusResponse,
     HealthResponse,
     IgnoreKeysRequest,
     IgnoreKeysResponse,
@@ -53,6 +59,10 @@ from app.schemas import (
     PaginatedLogsResponse,
     PaginatedSnapshotsResponse,
     PrewarmResponse,
+    ProjectCreateRequest,
+    ProjectResponse,
+    ProjectSecretsResponse,
+    ProjectSecretsUpsertRequest,
     RateLimitStatus,
     RelaunchSnapshotResponse,
     ReplayRequest,
@@ -64,6 +74,17 @@ from app.schemas import (
     SessionServicesResponse,
     SnapshotRecord,
     SystemHealthResponse,
+    WorkspaceDiffResponse,
+    WorkspaceFileContentResponse,
+    WorkspaceFileCreateRequest,
+    WorkspaceFileCreateResponse,
+    WorkspaceFileDeleteResponse,
+    WorkspaceFileRenameRequest,
+    WorkspaceFileRenameResponse,
+    WorkspaceFileWriteRequest,
+    WorkspaceFileWriteResponse,
+    WorkspaceSearchResponse,
+    WorkspaceTreeResponse,
     WsTokenRequest,
     WsTokenResponse,
     sanitize_instance_for_client,
@@ -73,10 +94,18 @@ from app.schemas import (
 from app.services.auth_service import AuthPrincipal, AuthService, enforce_resource_owner
 from app.services.builder import list_available_prewarmed_images
 from app.services.compat_inspector import inspect_repository
+from app.services.crypto_service import CryptoService
 from app.services.detector import BranchboxConfigError
 from app.services.diff_service import DiffError, get_file_diff_contents
+from app.services.git_credentials import WorkspaceCredentialService
+from app.services.github_auth import (
+    OAUTH_STATE_COOKIE_NAME_DEV,
+    GitHubAuthError,
+    GitHubAuthService,
+)
 from app.services.github_service import GitHubAPIError, GitHubValidationError, fetch_branches
 from app.services.logging_utils import configure_structured_logging, request_id_var, session_id_var
+from app.services.project_service import ProjectService
 from app.services.rate_limiter import RateLimiter, extract_client_ip, rate_limit_headers
 from app.services.reaper import SandboxReaper
 from app.services.resource_monitor import ResourceMonitor
@@ -98,6 +127,7 @@ from app.services.upload_service import (
     stream_multipart_upload_to_tempfile,
 )
 from app.services.warm_pool import WarmPoolManager
+from app.services.workspace_files_service import WorkspaceFilesService
 
 configure_structured_logging(settings.log_level)
 logger = logging.getLogger("branchbox.orchestrator")
@@ -128,12 +158,6 @@ async def lifespan(app: FastAPI):
         sandbox_manager=sandbox_manager,
     )
     await orchestrator.reconcile_interrupted_sessions()
-    reaper = SandboxReaper(
-        settings=settings,
-        docker_client=docker_client,
-        sandbox_manager=sandbox_manager,
-        session_orchestrator=orchestrator,
-    )
     resource_monitor = ResourceMonitor(
         settings=settings,
         docker_client=docker_client,
@@ -150,6 +174,49 @@ async def lifespan(app: FastAPI):
     await snapshot_service.purge_expired()
     rate_limiter = RateLimiter(settings=settings, redis_client=redis_client)
     auth_service = AuthService(settings=settings, redis_client=redis_client)
+    crypto_service = CryptoService(
+        encryption_key=settings.branchbox_encryption_key,
+        fallback_secret=settings.effective_auth_secret,
+        require_explicit_key=(settings.public_scheme == "https"),
+    )
+    crypto_service.validate_prod_configuration()
+    db = DatabaseManager(settings.effective_database_url)
+    await db.init_db()
+    github_auth = GitHubAuthService(
+        settings=settings,
+        db=db,
+        crypto=crypto_service,
+        redis_client=redis_client,
+    )
+    cred_service = WorkspaceCredentialService(
+        settings=settings,
+        db=db,
+        github_auth=github_auth,
+        redis_client=redis_client,
+    )
+    orchestrator.set_credential_service(cred_service)
+    project_service = ProjectService(
+        settings=settings,
+        db=db,
+        crypto=crypto_service,
+        github_auth=github_auth,
+        orchestrator=orchestrator,
+        sandbox_manager=sandbox_manager,
+        redis_client=redis_client,
+        cred_service=cred_service,
+    )
+    workspace_files_service = WorkspaceFilesService(
+        project_service=project_service,
+        orchestrator=orchestrator,
+        sandbox_manager=sandbox_manager,
+    )
+    reaper = SandboxReaper(
+        settings=settings,
+        docker_client=docker_client,
+        sandbox_manager=sandbox_manager,
+        session_orchestrator=orchestrator,
+        project_service=project_service,
+    )
     warm_pool = WarmPoolManager(settings=settings, docker_client=docker_client)
 
     reaper.start()
@@ -160,6 +227,12 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings
     app.state.redis = redis_client
     app.state.docker = docker_client
+    app.state.db = db
+    app.state.crypto_service = crypto_service
+    app.state.github_auth = github_auth
+    app.state.cred_service = cred_service
+    app.state.project_service = project_service
+    app.state.workspace_files_service = workspace_files_service
     app.state.sandbox_manager = sandbox_manager
     app.state.orchestrator = orchestrator
     app.state.reaper = reaper
@@ -176,6 +249,7 @@ async def lifespan(app: FastAPI):
         await resource_monitor.stop()
         await reaper.stop()
         await orchestrator.shutdown()
+        await db.close()
         await redis_client.aclose()
         docker_client.close()
 
@@ -250,6 +324,57 @@ def get_auth_service(request: Request) -> AuthService:
     return request.app.state.auth_service
 
 
+def get_github_auth(request: Request) -> GitHubAuthService:
+    return request.app.state.github_auth
+
+
+def get_project_service(request: Request) -> ProjectService:
+    return request.app.state.project_service
+
+
+def get_workspace_files_service(request: Request) -> WorkspaceFilesService:
+    svc = getattr(request.app.state, "workspace_files_service", None)
+    if svc is None:
+        svc = WorkspaceFilesService(
+            project_service=request.app.state.project_service,
+            orchestrator=request.app.state.orchestrator,
+            sandbox_manager=request.app.state.sandbox_manager,
+        )
+        request.app.state.workspace_files_service = svc
+    return svc
+
+
+def get_workspace_credential_service(request: Request) -> WorkspaceCredentialService:
+    return request.app.state.cred_service
+
+
+def _require_internal_peer(request: Request) -> None:
+    """Reject requests arriving through external proxies or non-internal peer IPs."""
+    for hdr in ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded"):
+        if request.headers.get(hdr):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Internal credential endpoint cannot be accessed via proxy.",
+            )
+    peer_host = (request.client.host if request.client else "").strip()
+    if peer_host == "testclient":
+        return
+    try:
+        ip = ipaddress.ip_address(peer_host.split("%", 1)[0])
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid internal peer address.",
+        ) from exc
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if not (ip.is_private or ip.is_loopback):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Internal credential endpoint is restricted to isolated workspace networks.",
+        )
+
+
 def get_active_settings() -> Any:
     return getattr(app.state, "settings", None) or settings
 
@@ -296,7 +421,74 @@ async def get_auth_config(
         allow_insecure_local=(cfg.allow_insecure_local and cfg.public_scheme == "http"),
         passcode_enabled=bool(cfg.auth_access_token.strip() or cfg.admin_bypass_token.strip()),
         preview_domain=cfg.preview_domain,
+        github_oauth_enabled=cfg.github_oauth_enabled,
     )
+
+
+def _resolve_github_oauth_redirect_uri(github_auth: GitHubAuthService) -> str:
+    """Derive explicit GitHub OAuth callback URI from configured app base URL."""
+    return github_auth.settings.effective_github_oauth_redirect_uri
+
+
+@app.get("/api/auth/github/login")
+async def auth_github_login(
+    request: Request,
+    next: str | None = Query(default=None),
+    github_auth: GitHubAuthService = Depends(get_github_auth),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+) -> RedirectResponse:
+    await rate_limiter.check_action_rate(request, bucket="auth_github_login", limit=60, window_seconds=900)
+    redirect_uri = _resolve_github_oauth_redirect_uri(github_auth)
+    try:
+        authorize_url, signed_cookie, _ = await github_auth.start_login(
+            next_path=next,
+            redirect_uri=redirect_uri,
+        )
+    except GitHubAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    redirect_resp = RedirectResponse(url=authorize_url, status_code=status.HTTP_302_FOUND)
+    github_auth.set_state_cookie(redirect_resp, signed_cookie)
+    return redirect_resp
+
+
+@app.get("/api/auth/github/callback")
+async def auth_github_callback(
+    request: Request,
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    error_description: str | None = Query(default=None),
+    github_auth: GitHubAuthService = Depends(get_github_auth),
+    auth_service: AuthService = Depends(get_auth_service),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+) -> RedirectResponse:
+    await rate_limiter.check_action_rate(request, bucket="auth_github_callback", limit=60, window_seconds=900)
+    state_cookie = request.cookies.get(github_auth.state_cookie_name) or request.cookies.get(
+        OAUTH_STATE_COOKIE_NAME_DEV
+    )
+    redirect_uri = _resolve_github_oauth_redirect_uri(github_auth)
+    try:
+        user, next_path = await github_auth.complete_callback(
+            code=code,
+            state=state,
+            error=error,
+            error_description=error_description,
+            state_cookie_value=state_cookie,
+            redirect_uri=redirect_uri,
+        )
+    except GitHubAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    session_token, _csrf_token, _ = auth_service.issue_session_cookie_token(
+        user_id=user.id,
+        role="user",
+        scopes=("sessions", "terminal"),
+    )
+    redirect_resp = RedirectResponse(url=next_path, status_code=status.HTTP_302_FOUND)
+    github_auth.clear_state_cookie(redirect_resp)
+    auth_service.set_auth_cookie(redirect_resp, session_token)
+    return redirect_resp
 
 
 @app.post("/api/auth/login", response_model=AuthUserResponse)
@@ -327,6 +519,7 @@ async def auth_login(
         role=role,
         scopes=list(scopes),
         csrf_token=csrf_token,
+        auth_provider=payload.mode,
     )
 
 
@@ -335,23 +528,49 @@ async def auth_logout(
     response: Response,
     principal: Annotated[AuthPrincipal, Depends(require_auth)],
     auth_service: AuthService = Depends(get_auth_service),
+    github_auth: GitHubAuthService = Depends(get_github_auth),
 ) -> dict[str, bool]:
     if principal.jti:
         await auth_service.revoke_token(principal.jti, principal.exp)
     auth_service.clear_auth_cookie(response)
+    github_auth.clear_state_cookie(response)
     return {"authenticated": False}
 
 
 @app.get("/api/auth/me", response_model=AuthUserResponse)
 async def auth_me(
     principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    github_auth: GitHubAuthService = Depends(get_github_auth),
 ) -> AuthUserResponse:
+    user_profile = await github_auth.get_user_profile(principal.user_id)
+    if user_profile is not None:
+        return AuthUserResponse(
+            authenticated=True,
+            user_id=principal.user_id,
+            role=principal.role,
+            scopes=list(principal.scopes),
+            csrf_token=principal.csrf_token,
+            username=user_profile.username,
+            display_name=user_profile.display_name,
+            avatar_url=user_profile.avatar_url,
+            email=user_profile.email,
+            auth_provider="github",
+        )
+    if principal.auth_method == "admin_key":
+        provider = "admin_key"
+    elif principal.user_id.startswith("guest:"):
+        provider = "guest"
+    elif principal.user_id.startswith("local:"):
+        provider = "local_dev"
+    else:
+        provider = "passcode"
     return AuthUserResponse(
         authenticated=True,
         user_id=principal.user_id,
         role=principal.role,
         scopes=list(principal.scopes),
         csrf_token=principal.csrf_token,
+        auth_provider=provider,
     )
 
 
@@ -738,15 +957,45 @@ async def create_session(
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
-@app.post("/api/sessions/upload", response_model=SandboxSession, status_code=status.HTTP_201_CREATED)
-async def create_upload_session(
+def _parse_upload_overrides_json(
+    raw_overrides_json: str | None,
+    active_settings: Any,
+) -> SessionOverrides | None:
+    if not raw_overrides_json:
+        return None
+    if not active_settings.session_overrides_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
+        )
+    try:
+        raw_overrides = json.loads(raw_overrides_json)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid overrides_json JSON: {exc.msg}",
+        ) from exc
+    if not isinstance(raw_overrides, dict):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid overrides_json payload: expected a JSON object.",
+        )
+    try:
+        return SessionOverrides.model_validate(raw_overrides)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid overrides_json configuration: {exc.errors()[0].get('msg', str(exc))}",
+        ) from exc
+
+
+async def _intake_upload_archive(
     request: Request,
     response: Response,
-    principal: Annotated[AuthPrincipal, Depends(require_auth)],
-    orchestrator: SessionOrchestrator = Depends(get_orchestrator),
-    rate_limiter: RateLimiter = Depends(get_rate_limiter),
-) -> SandboxSession:
-    active_settings = get_active_settings()
+    *,
+    rate_limiter: RateLimiter,
+    active_settings: Any,
+):
     if not active_settings.upload_enabled:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -778,7 +1027,7 @@ async def create_upload_session(
 
     staging_dir = active_settings.sandbox_base_dir / ".uploads"
     try:
-        upload_res = await stream_multipart_upload_to_tempfile(
+        return await stream_multipart_upload_to_tempfile(
             content_type=request.headers.get("content-type"),
             content_length=content_length,
             body_stream=request.stream,
@@ -788,34 +1037,24 @@ async def create_upload_session(
     except UploadError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-    parsed_overrides: SessionOverrides | None = None
-    try:
-        if upload_res.overrides_json:
-            if not active_settings.session_overrides_enabled:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
-                )
-            try:
-                raw_overrides = json.loads(upload_res.overrides_json)
-            except json.JSONDecodeError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=f"Invalid overrides_json JSON: {exc.msg}",
-                ) from exc
-            if not isinstance(raw_overrides, dict):
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="Invalid overrides_json payload: expected a JSON object.",
-                )
-            try:
-                parsed_overrides = SessionOverrides.model_validate(raw_overrides)
-            except ValidationError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=f"Invalid overrides_json configuration: {exc.errors()[0].get('msg', str(exc))}",
-                ) from exc
 
+@app.post("/api/sessions/upload", response_model=SandboxSession, status_code=status.HTTP_201_CREATED)
+async def create_upload_session(
+    request: Request,
+    response: Response,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    orchestrator: SessionOrchestrator = Depends(get_orchestrator),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+) -> SandboxSession:
+    active_settings = get_active_settings()
+    upload_res = await _intake_upload_archive(
+        request,
+        response,
+        rate_limiter=rate_limiter,
+        active_settings=active_settings,
+    )
+    try:
+        parsed_overrides = _parse_upload_overrides_json(upload_res.overrides_json, active_settings)
         raw_project_name = upload_res.project_name or upload_res.filename
         session = await orchestrator.create_upload_session(
             staged_zip_path=upload_res.zip_path,
@@ -831,6 +1070,354 @@ async def create_upload_session(
         raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
     finally:
         upload_res.zip_path.unlink(missing_ok=True)
+
+
+@app.post("/api/projects", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
+async def create_project(
+    request: Request,
+    response: Response,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+    github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
+    x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
+    x_git_token: Annotated[str | None, Header(alias="X-Git-Token")] = None,
+) -> ProjectResponse:
+    active_settings = get_active_settings()
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "multipart/form-data" in content_type:
+        upload_res = await _intake_upload_archive(
+            request,
+            response,
+            rate_limiter=rate_limiter,
+            active_settings=active_settings,
+        )
+        try:
+            parsed_overrides = _parse_upload_overrides_json(upload_res.overrides_json, active_settings)
+            raw_project_name = upload_res.project_name or upload_res.filename
+            return await project_service.create_upload_project(
+                principal=principal,
+                staged_zip_path=upload_res.zip_path,
+                raw_project_name=raw_project_name,
+                compressed_size_bytes=upload_res.compressed_bytes,
+                overrides=parsed_overrides,
+            )
+        except UploadError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except (SecurityPolicyError, BranchboxConfigError) as exc:
+            raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
+        finally:
+            upload_res.zip_path.unlink(missing_ok=True)
+
+    await rate_limiter.check_action_rate(request, bucket="projects_create", limit=30, window_seconds=3600)
+    try:
+        raw_body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON request body.") from exc
+    try:
+        payload = ProjectCreateRequest.model_validate(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=exc.errors()) from exc
+
+    if payload.overrides is not None and not active_settings.session_overrides_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Session overrides are disabled on this server (SESSION_OVERRIDES_ENABLED=false).",
+        )
+    provided_token = x_git_token or x_github_token or github_token_header
+    if provided_token and not active_settings.private_repos_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
+        )
+    try:
+        return await project_service.create_git_project(
+            principal=principal,
+            payload=payload,
+            override_github_token=provided_token,
+        )
+    except (GitHubValidationError, SecurityPolicyError, BranchboxConfigError) as exc:
+        raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
+    except GitHubAPIError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.get("/api/projects", response_model=list[ProjectResponse])
+async def list_projects(
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+) -> list[ProjectResponse]:
+    return await project_service.list_projects(principal=principal)
+
+
+@app.get("/api/projects/{project_id}", response_model=ProjectResponse)
+async def get_project(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    auto_wake: bool = Query(default=False),
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectResponse:
+    return await project_service.get_project(
+        project_id=project_id,
+        principal=principal,
+        auto_wake=auto_wake,
+    )
+
+
+@app.delete("/api/projects/{project_id}", response_model=DeleteProjectResponse)
+async def delete_project(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+) -> DeleteProjectResponse:
+    return await project_service.delete_project(project_id=project_id, principal=principal)
+
+
+@app.post("/api/projects/{project_id}/wake", response_model=ProjectResponse)
+async def wake_project(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+    github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
+    x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
+    x_git_token: Annotated[str | None, Header(alias="X-Git-Token")] = None,
+) -> ProjectResponse:
+    provided_token = x_git_token or x_github_token or github_token_header
+    try:
+        return await project_service.wake_project(
+            project_id=project_id,
+            principal=principal,
+            override_github_token=provided_token,
+        )
+    except (GitHubValidationError, SecurityPolicyError, BranchboxConfigError) as exc:
+        raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
+    except GitHubAPIError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.post("/api/projects/{project_id}/sleep", response_model=ProjectResponse)
+async def sleep_project(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectResponse:
+    return await project_service.sleep_project(
+        project_id=project_id,
+        principal=principal,
+        reason="Workspace put to sleep by user (/workspace files and terminal history preserved).",
+    )
+
+
+@app.get("/api/projects/{project_id}/secrets", response_model=ProjectSecretsResponse)
+async def list_project_secrets(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectSecretsResponse:
+    return await project_service.list_secrets(project_id=project_id, principal=principal)
+
+
+@app.put("/api/projects/{project_id}/secrets", response_model=ProjectSecretsResponse)
+async def upsert_project_secrets(
+    project_id: str,
+    payload: ProjectSecretsUpsertRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectSecretsResponse:
+    return await project_service.upsert_secrets(
+        project_id=project_id,
+        principal=principal,
+        secrets_map=payload.secrets,
+    )
+
+
+@app.delete("/api/projects/{project_id}/secrets/{secret_key}", response_model=ProjectSecretsResponse)
+async def delete_project_secret(
+    project_id: str,
+    secret_key: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectSecretsResponse:
+    return await project_service.delete_secret(
+        project_id=project_id,
+        principal=principal,
+        secret_key=secret_key,
+    )
+
+
+@app.delete("/api/projects/{project_id}/secrets", response_model=ProjectSecretsResponse)
+async def delete_project_secret_query(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    key: str = Query(..., min_length=1, max_length=128),
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectSecretsResponse:
+    return await project_service.delete_secret(
+        project_id=project_id,
+        principal=principal,
+        secret_key=key,
+    )
+
+
+@app.get("/api/projects/{project_id}/git-status", response_model=GitStatusResponse)
+async def get_project_git_status(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+) -> GitStatusResponse:
+    return await project_service.get_git_status(
+        project_id=project_id,
+        principal=principal,
+    )
+
+
+@app.get("/api/projects/{project_id}/files/tree", response_model=WorkspaceTreeResponse)
+async def get_project_files_tree(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    path: str = Query(default=""),
+    depth: int = Query(default=2, ge=1, le=5),
+    files_service: WorkspaceFilesService = Depends(get_workspace_files_service),
+) -> WorkspaceTreeResponse:
+    return await files_service.list_tree(
+        project_id=project_id,
+        principal=principal,
+        path=path,
+        depth=depth,
+    )
+
+
+@app.get("/api/projects/{project_id}/files/content", response_model=WorkspaceFileContentResponse)
+async def get_project_file_content(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    path: str = Query(..., min_length=1, max_length=1024),
+    files_service: WorkspaceFilesService = Depends(get_workspace_files_service),
+) -> WorkspaceFileContentResponse:
+    return await files_service.read_file(
+        project_id=project_id,
+        principal=principal,
+        path=path,
+    )
+
+
+@app.put("/api/projects/{project_id}/files/content", response_model=WorkspaceFileWriteResponse)
+async def put_project_file_content(
+    project_id: str,
+    payload: WorkspaceFileWriteRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    files_service: WorkspaceFilesService = Depends(get_workspace_files_service),
+) -> WorkspaceFileWriteResponse:
+    return await files_service.write_file(
+        project_id=project_id,
+        principal=principal,
+        path=payload.path,
+        content=payload.content,
+        expected_mtime_ms=payload.expected_mtime_ms,
+    )
+
+
+@app.post("/api/projects/{project_id}/files/create", response_model=WorkspaceFileCreateResponse, status_code=status.HTTP_201_CREATED)
+async def post_project_file_create(
+    project_id: str,
+    payload: WorkspaceFileCreateRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    files_service: WorkspaceFilesService = Depends(get_workspace_files_service),
+) -> WorkspaceFileCreateResponse:
+    return await files_service.create_entry(
+        project_id=project_id,
+        principal=principal,
+        path=payload.path,
+        entry_type=payload.type,
+        content=payload.content,
+        overwrite=payload.overwrite,
+    )
+
+
+@app.post("/api/projects/{project_id}/files/rename", response_model=WorkspaceFileRenameResponse)
+async def post_project_file_rename(
+    project_id: str,
+    payload: WorkspaceFileRenameRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    files_service: WorkspaceFilesService = Depends(get_workspace_files_service),
+) -> WorkspaceFileRenameResponse:
+    return await files_service.rename_entry(
+        project_id=project_id,
+        principal=principal,
+        old_path=payload.old_path,
+        new_path=payload.new_path,
+    )
+
+
+@app.delete("/api/projects/{project_id}/files", response_model=WorkspaceFileDeleteResponse)
+async def delete_project_file(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    path: str = Query(..., min_length=1, max_length=1024),
+    files_service: WorkspaceFilesService = Depends(get_workspace_files_service),
+) -> WorkspaceFileDeleteResponse:
+    return await files_service.delete_entry(
+        project_id=project_id,
+        principal=principal,
+        path=path,
+    )
+
+
+@app.get("/api/projects/{project_id}/files/search", response_model=WorkspaceSearchResponse)
+async def search_project_files(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    q: str = Query(..., min_length=1, max_length=256),
+    max_results: int = Query(default=100, ge=1, le=200),
+    files_service: WorkspaceFilesService = Depends(get_workspace_files_service),
+) -> WorkspaceSearchResponse:
+    return await files_service.search_files(
+        project_id=project_id,
+        principal=principal,
+        query=q,
+        max_results=max_results,
+    )
+
+
+@app.get("/api/projects/{project_id}/files/diff", response_model=WorkspaceDiffResponse)
+async def get_project_file_diff(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    path: str | None = Query(default=None, max_length=1024),
+    files_service: WorkspaceFilesService = Depends(get_workspace_files_service),
+) -> WorkspaceDiffResponse:
+    return await files_service.git_diff(
+        project_id=project_id,
+        principal=principal,
+        path=path,
+    )
+
+
+@app.post("/internal/git-credentials", response_model=GitCredentialResponse)
+async def exchange_internal_git_credentials(
+    request: Request,
+    response: Response,
+    payload: GitCredentialRequest,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+    cred_service: WorkspaceCredentialService = Depends(get_workspace_credential_service),
+) -> GitCredentialResponse:
+    _require_internal_peer(request)
+    raw_auth = (authorization or "").strip()
+    if not raw_auth.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing Bearer workspace credential token.",
+        )
+    raw_token = raw_auth[7:].strip()
+    username, password = await cred_service.exchange_credential(
+        raw_token=raw_token,
+        protocol=payload.protocol,
+        host=payload.host,
+        path=payload.path,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return GitCredentialResponse(username=username, password=password)
 
 
 @app.get("/api/sessions", response_model=list[SandboxSession])

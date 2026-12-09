@@ -69,8 +69,14 @@ def test_docker_proxy_rejects_dangerous_container_configs() -> None:
     import json
 
     async def fake_unix_get(path_only: str):
-        if "branchbox-app-abc-0" in path_only:
-            return 200, {"Config": {"Labels": {"branchbox.managed": "true"}}}
+        if path_only == "/containers/branchbox-app-abc-0/json":
+            return 200, {"Config": {"Labels": {"branchbox.managed": "true", "branchbox.role": "app"}}}
+        if path_only == "/containers/branchbox-tap-abc-0/json":
+            return 200, {"Config": {"Labels": {"branchbox.managed": "true", "branchbox.role": "tap"}}}
+        if path_only == "/networks/branchbox-ws-egress":
+            return 200, {"Name": "branchbox-ws-egress", "Labels": {}}
+        if path_only == "/networks/branchbox-iso-abc-0":
+            return 200, {"Name": "branchbox-iso-abc-0", "Labels": {"branchbox.managed": "true"}}
         if "sha256:bbimg" in path_only or "sha256%3Abbimg" in path_only:
             return 200, {"RepoTags": ["branchbox-cache-123:latest"]}
         if "sha256:hostimg" in path_only or "sha256%3Ahostimg" in path_only:
@@ -84,6 +90,42 @@ def test_docker_proxy_rejects_dangerous_container_configs() -> None:
         assert not asyncio.run(docker_proxy.authorize_request("DELETE", "/containers/branchbox-redis", b""))[0]
         assert not asyncio.run(docker_proxy.authorize_request("POST", "/containers/traefik/stop", b""))[0]
         assert asyncio.run(docker_proxy.authorize_request("POST", "/containers/branchbox-app-abc-0/start", b""))[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/networks/branchbox-tap-abc-0",
+                b"",
+            )
+        )[0] is False
+        # role=app cannot attach to shared workspace egress network, whereas role=tap can
+        assert not asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/networks/branchbox-ws-egress/connect",
+                json.dumps({"Container": "branchbox-app-abc-0"}).encode(),
+            )
+        )[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/networks/branchbox-iso-abc-0/connect",
+                json.dumps({"Container": "branchbox-app-abc-0"}).encode(),
+            )
+        )[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/networks/branchbox-ws-egress/connect",
+                json.dumps({"Container": "branchbox-tap-abc-0"}).encode(),
+            )
+        )[0]
+        assert not docker_proxy.validate_container_create_payload(
+            {
+                **valid_payload,
+                "HostConfig": {**valid_payload["HostConfig"], "NetworkMode": "branchbox-ws-egress"},
+            },
+            require_gvisor=True,
+        )[0]
         assert asyncio.run(docker_proxy.authorize_request("POST", "/containers/create", json.dumps(valid_payload).encode()))[0]
         assert asyncio.run(docker_proxy.authorize_request("POST", "/images/load", b""))[0]
         assert asyncio.run(

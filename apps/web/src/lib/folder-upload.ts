@@ -1,12 +1,15 @@
 "use client";
 
-import { zip, type AsyncZippable, type AsyncZippableFile } from "fflate";
 import { ensureCsrfToken } from "./auth-client";
 import { getApiHttpBase, type SandboxSession, type SessionOverrides } from "../components/types";
 
 export const MAX_UPLOAD_COMPRESSED_BYTES = 50 * 1024 * 1024;
 export const MAX_UPLOAD_UNCOMPRESSED_BYTES = 200 * 1024 * 1024;
 export const MAX_UPLOAD_FILES = 5000;
+export const STORE_ONLY_SOURCE_THRESHOLD_BYTES = 25 * 1024 * 1024;
+export const PER_FILE_READ_TIMEOUT_MS = 8000;
+const SCAN_BATCH_SIZE = 16;
+const PACK_BATCH_SIZE = 8;
 
 export const EXCLUDED_DIR_NAMES: ReadonlySet<string> = new Set([
   "node_modules",
@@ -54,6 +57,11 @@ const PRECOMPRESSED_EXTENSIONS: ReadonlySet<string> = new Set([
   ".pdf",
   ".wasm",
   ".gz",
+  ".h5",
+  ".keras",
+  ".onnx",
+  ".pt",
+  ".bin",
 ]);
 
 export class FolderUploadError extends Error {
@@ -89,6 +97,7 @@ export interface CollectedFolderSelection {
   projectName: string;
   entries: CollectedFileEntry[];
   skippedCount: number;
+  skippedUnreadableCount: number;
   skippedDirs: string[];
   skippedEnvFiles: string[];
   totalScannedBytes: number;
@@ -108,10 +117,12 @@ export interface PackedFolderArchive {
   projectName: string;
   includedCount: number;
   skippedCount: number;
+  skippedUnreadableCount: number;
   skippedDirs: string[];
   skippedEnvFiles: string[];
   uncompressedBytes: number;
   compressedBytes: number;
+  usedStoreOnly: boolean;
 }
 
 export interface FileSystemEntryLike {
@@ -367,14 +378,52 @@ function validateZipSelection(file: File): CollectedZipSelection {
   };
 }
 
+function throwIfAborted(signal?: AbortSignal, message = "Operation cancelled."): void {
+  if (signal?.aborted) {
+    throw new FolderUploadError(message, "aborted");
+  }
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function runWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error(`Timed out reading ${label} after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
 async function readAllDirectoryEntries(
-  reader: FileSystemDirectoryReaderLike
+  reader: FileSystemDirectoryReaderLike,
+  signal?: AbortSignal
 ): Promise<FileSystemEntryLike[]> {
   const entries: FileSystemEntryLike[] = [];
   while (true) {
-    const batch = await new Promise<FileSystemEntryLike[]>((resolve, reject) => {
-      reader.readEntries(resolve, reject);
-    });
+    throwIfAborted(signal, "Folder scanning cancelled.");
+    const batch = await runWithTimeout(
+      new Promise<FileSystemEntryLike[]>((resolve, reject) => {
+        reader.readEntries(resolve, reject);
+      }),
+      PER_FILE_READ_TIMEOUT_MS,
+      "directory entries"
+    );
     if (!batch || batch.length === 0) {
       break;
     }
@@ -384,86 +433,61 @@ async function readAllDirectoryEntries(
 }
 
 function readFileFromEntry(entry: FileSystemFileEntryLike): Promise<File> {
-  return new Promise((resolve, reject) => {
-    entry.file(resolve, reject);
-  });
+  return runWithTimeout(
+    new Promise((resolve, reject) => {
+      entry.file(resolve, reject);
+    }),
+    PER_FILE_READ_TIMEOUT_MS,
+    entry.name || "entry"
+  );
 }
 
-async function traverseDirectoryEntry(
-  dirEntry: FileSystemDirectoryEntryLike,
-  relPrefix: string,
-  state: {
-    entries: CollectedFileEntry[];
-    skippedDirs: Set<string>;
-    skippedCount: number;
-    skippedEnvFiles: string[];
-    totalScannedBytes: number;
-    gitignore?: GitignoreMatcher | null;
+async function readFileFromEntrySafe(entry: FileSystemFileEntryLike): Promise<File | null> {
+  try {
+    return await readFileFromEntry(entry);
+  } catch {
+    return null;
   }
-): Promise<void> {
-  const children = await readAllDirectoryEntries(dirEntry.createReader());
+}
 
-  if (relPrefix === "" && state.gitignore === undefined) {
-    const rootGitignore = children.find((c) => c.isFile && c.name === ".gitignore");
-    if (rootGitignore) {
-      try {
-        const giFile = await readFileFromEntry(rootGitignore as FileSystemFileEntryLike);
-        state.gitignore = compileGitignore(await giFile.text());
-      } catch {
-        state.gitignore = null;
-      }
-    } else {
-      state.gitignore = null;
-    }
+async function readArrayBufferSafe(file: File): Promise<Uint8Array | null> {
+  try {
+    const buf = await runWithTimeout(file.arrayBuffer(), PER_FILE_READ_TIMEOUT_MS, file.name);
+    return new Uint8Array(buf);
+  } catch {
+    return null;
   }
+}
 
-  for (const child of children) {
-    const relPath = relPrefix ? `${relPrefix}/${child.name}` : child.name;
-    if (child.isDirectory) {
-      if (EXCLUDED_DIR_NAMES.has(child.name)) {
-        state.skippedDirs.add(child.name);
-        state.skippedCount += 1;
-        continue;
-      }
-      if (state.gitignore && !state.gitignore.hasNegations && state.gitignore.isIgnored(relPath, true)) {
-        state.skippedDirs.add(relPath);
-        state.skippedCount += 1;
-        continue;
-      }
-      await traverseDirectoryEntry(child as FileSystemDirectoryEntryLike, relPath, state);
-      continue;
-    }
-    if (child.isFile) {
-      const hardCheck = isHardExcludedFile(child.name);
-      if (hardCheck.excluded) {
-        state.skippedCount += 1;
-        if (hardCheck.isEnvSecret) {
-          state.skippedEnvFiles.push(relPath);
-        }
-        continue;
-      }
-      if (relPath !== ".gitignore" && state.gitignore?.isIgnored(relPath, false)) {
-        state.skippedCount += 1;
-        continue;
-      }
-      const file = await readFileFromEntry(child as FileSystemFileEntryLike);
-      state.totalScannedBytes += file.size;
-      state.entries.push({ relativePath: relPath, file });
-    }
+async function readDirectoryChildren(
+  dir: FileSystemDirectoryEntryLike,
+  signal?: AbortSignal
+): Promise<FileSystemEntryLike[] | null> {
+  try {
+    return await readAllDirectoryEntries(dir.createReader(), signal);
+  } catch (err) {
+    if (err instanceof FolderUploadError && err.code === "aborted") throw err;
+    return null;
   }
 }
 
 async function applyRootGitignoreFilter(
   candidates: CollectedFileEntry[],
-  skippedCountInitial: number
+  skippedCountInitial: number,
+  signal?: AbortSignal
 ): Promise<{ entries: CollectedFileEntry[]; skippedCount: number }> {
+  throwIfAborted(signal, "Folder scanning cancelled.");
   const gitignoreEntry = candidates.find((e) => e.relativePath === ".gitignore");
   if (!gitignoreEntry) {
     return { entries: candidates, skippedCount: skippedCountInitial };
   }
   let gitignoreText = "";
   try {
-    gitignoreText = await gitignoreEntry.file.text();
+    gitignoreText = await runWithTimeout(
+      gitignoreEntry.file.text(),
+      PER_FILE_READ_TIMEOUT_MS,
+      ".gitignore"
+    );
   } catch {
     return { entries: candidates, skippedCount: skippedCountInitial };
   }
@@ -472,6 +496,7 @@ async function applyRootGitignoreFilter(
   let skippedCount = skippedCountInitial;
 
   for (const entry of candidates) {
+    throwIfAborted(signal, "Folder scanning cancelled.");
     if (entry.relativePath === ".gitignore") {
       kept.push(entry);
       continue;
@@ -485,7 +510,11 @@ async function applyRootGitignoreFilter(
   return { entries: kept, skippedCount };
 }
 
-export async function collectFileListEntries(fileList: FileList | File[]): Promise<CollectedSelection> {
+export async function collectFileListEntries(
+  fileList: FileList | File[],
+  options?: { signal?: AbortSignal }
+): Promise<CollectedSelection> {
+  throwIfAborted(options?.signal, "Folder scanning cancelled.");
   const files = Array.from(fileList);
   if (files.length === 0) {
     throw new FolderUploadError("No files were selected.", "empty");
@@ -515,6 +544,7 @@ export async function collectFileListEntries(fileList: FileList | File[]): Promi
   let totalScannedBytes = 0;
 
   for (let idx = 0; idx < files.length; idx += 1) {
+    throwIfAborted(options?.signal, "Folder scanning cancelled.");
     const file = files[idx];
     const segs = allShareTop ? rawSegmentsList[idx].slice(1) : rawSegmentsList[idx];
     if (segs.length === 0) {
@@ -541,7 +571,7 @@ export async function collectFileListEntries(fileList: FileList | File[]): Promi
     candidates.push({ relativePath: relPath, file });
   }
 
-  const filtered = await applyRootGitignoreFilter(candidates, skippedCount);
+  const filtered = await applyRootGitignoreFilter(candidates, skippedCount, options?.signal);
   if (filtered.entries.length === 0) {
     throw new FolderUploadError(
       "No deployable project files remained after skipping excluded directories and secrets.",
@@ -553,6 +583,7 @@ export async function collectFileListEntries(fileList: FileList | File[]): Promi
     projectName,
     entries: filtered.entries,
     skippedCount: filtered.skippedCount,
+    skippedUnreadableCount: 0,
     skippedDirs: Array.from(skippedDirs),
     skippedEnvFiles,
     totalScannedBytes,
@@ -560,10 +591,14 @@ export async function collectFileListEntries(fileList: FileList | File[]): Promi
 }
 
 export async function collectDroppedEntries(
-  dataTransfer: Pick<DataTransfer, "items" | "files">
+  dataTransfer: Pick<DataTransfer, "items" | "files">,
+  options?: { signal?: AbortSignal }
 ): Promise<CollectedSelection> {
+  const signal = options?.signal;
+  throwIfAborted(signal, "Folder scanning cancelled.");
   const items = Array.from(dataTransfer.items ?? []) as DataTransferItemWithEntry[];
   const rawEntries: FileSystemEntryLike[] = [];
+  const looseFallbackFiles: File[] = [];
   for (const item of items) {
     if (item.kind && item.kind !== "file") {
       continue;
@@ -571,12 +606,20 @@ export async function collectDroppedEntries(
     const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
     if (entry) {
       rawEntries.push(entry);
+    } else if (typeof item.getAsFile === "function") {
+      const fallbackFile = item.getAsFile();
+      if (fallbackFile) {
+        looseFallbackFiles.push(fallbackFile);
+      }
     }
   }
 
   if (rawEntries.length === 0) {
     if (dataTransfer.files && dataTransfer.files.length > 0) {
-      return collectFileListEntries(dataTransfer.files);
+      return collectFileListEntries(dataTransfer.files, { signal });
+    }
+    if (looseFallbackFiles.length > 0) {
+      return collectFileListEntries(looseFallbackFiles, { signal });
     }
     throw new FolderUploadError("Drop a project folder or a .zip archive to continue.", "empty");
   }
@@ -587,16 +630,12 @@ export async function collectDroppedEntries(
     return validateZipSelection(file);
   }
 
-  const state = {
-    entries: [] as CollectedFileEntry[],
-    skippedDirs: new Set<string>(),
-    skippedCount: 0,
-    skippedEnvFiles: [] as string[],
-    totalScannedBytes: 0,
-    gitignore: undefined as GitignoreMatcher | null | undefined,
-  };
-
   let projectName = "local-project";
+  let rootEntries = rawEntries;
+  let skippedCount = 0;
+  let skippedUnreadableCount = 0;
+  const skippedDirs = new Set<string>();
+  const skippedEnvFiles: string[] = [];
   if (rawEntries.length === 1 && rawEntries[0].isDirectory) {
     const rootDir = rawEntries[0] as FileSystemDirectoryEntryLike;
     projectName = rootDir.name || "local-project";
@@ -606,33 +645,72 @@ export async function collectDroppedEntries(
         "empty"
       );
     }
-    await traverseDirectoryEntry(rootDir, "", state);
-  } else {
-    for (const entry of rawEntries) {
-      if (entry.isDirectory) {
-        if (EXCLUDED_DIR_NAMES.has(entry.name)) {
-          state.skippedDirs.add(entry.name);
-          state.skippedCount += 1;
+    rootEntries = (await readDirectoryChildren(rootDir, signal)) ?? [];
+  }
+
+  const rootIgnore = rootEntries.find((entry) => entry.isFile && entry.name === ".gitignore");
+  let matcher: GitignoreMatcher | null = null;
+  if (rootIgnore) {
+    try {
+      const file = await readFileFromEntry(rootIgnore as FileSystemFileEntryLike);
+      matcher = compileGitignore(await runWithTimeout(file.text(), PER_FILE_READ_TIMEOUT_MS, ".gitignore"));
+    } catch {
+      // Retry filtering if the file becomes readable during collection.
+    }
+  }
+
+  const pending: { relativePath: string; entry: FileSystemFileEntryLike }[] = [];
+  async function visit(children: FileSystemEntryLike[], prefix: string): Promise<void> {
+    for (const child of children) {
+      throwIfAborted(signal, "Folder scanning cancelled.");
+      const relativePath = prefix + child.name;
+      if (child.isDirectory) {
+        const hardExcluded = EXCLUDED_DIR_NAMES.has(child.name);
+        if (hardExcluded || (matcher && !matcher.hasNegations && matcher.isIgnored(relativePath, true))) {
+          skippedDirs.add(hardExcluded ? child.name : relativePath);
+          skippedCount++;
           continue;
         }
-        await traverseDirectoryEntry(entry as FileSystemDirectoryEntryLike, entry.name, state);
-      } else if (entry.isFile) {
-        const hardCheck = isHardExcludedFile(entry.name);
-        if (hardCheck.excluded) {
-          state.skippedCount += 1;
-          if (hardCheck.isEnvSecret) {
-            state.skippedEnvFiles.push(entry.name);
-          }
+        const nested = await readDirectoryChildren(child as FileSystemDirectoryEntryLike, signal);
+        if (nested) {
+          await visit(nested, relativePath + "/");
+        } else {
+          skippedUnreadableCount++;
+          skippedCount++;
+        }
+      } else if (child.isFile) {
+        const hardCheck = isHardExcludedFile(child.name);
+        if (hardCheck.excluded || (relativePath !== ".gitignore" && matcher?.isIgnored(relativePath, false))) {
+          if (hardCheck.isEnvSecret) skippedEnvFiles.push(relativePath);
+          skippedCount++;
           continue;
         }
-        const file = await readFileFromEntry(entry as FileSystemFileEntryLike);
-        state.totalScannedBytes += file.size;
-        state.entries.push({ relativePath: entry.name, file });
+        pending.push({ relativePath, entry: child as FileSystemFileEntryLike });
       }
     }
   }
 
-  const filtered = await applyRootGitignoreFilter(state.entries, state.skippedCount);
+  await visit(rootEntries, "");
+  let totalScannedBytes = 0;
+  const entries: CollectedFileEntry[] = [];
+  for (let start = 0; start < pending.length; start += SCAN_BATCH_SIZE) {
+    throwIfAborted(signal, "Folder scanning cancelled.");
+    const batch = pending.slice(start, start + SCAN_BATCH_SIZE);
+    const files = await Promise.all(batch.map(({ entry }) => readFileFromEntrySafe(entry)));
+    for (const [index, file] of files.entries()) {
+      if (file) {
+        totalScannedBytes += file.size;
+        entries.push({ relativePath: batch[index].relativePath, file });
+      } else {
+        skippedUnreadableCount++;
+        skippedCount++;
+      }
+    }
+  }
+  throwIfAborted(signal, "Folder scanning cancelled.");
+  const filtered = rootIgnore && !matcher
+    ? await applyRootGitignoreFilter(entries, skippedCount, signal)
+    : { entries, skippedCount };
   if (filtered.entries.length === 0) {
     throw new FolderUploadError(
       "No deployable project files remained after skipping excluded directories and secrets.",
@@ -645,25 +723,49 @@ export async function collectDroppedEntries(
     projectName,
     entries: filtered.entries,
     skippedCount: filtered.skippedCount,
-    skippedDirs: Array.from(state.skippedDirs),
-    skippedEnvFiles: state.skippedEnvFiles,
-    totalScannedBytes: state.totalScannedBytes,
+    skippedUnreadableCount,
+    skippedDirs: Array.from(skippedDirs),
+    skippedEnvFiles,
+    totalScannedBytes,
   };
 }
 
-function getCompressionLevel(relPath: string): 0 | 6 {
+function isPrecompressedPath(relPath: string): boolean {
   const lower = relPath.toLowerCase();
   const dotIdx = lower.lastIndexOf(".");
-  if (dotIdx !== -1 && PRECOMPRESSED_EXTENSIONS.has(lower.slice(dotIdx))) {
-    return 0;
+  return dotIdx !== -1 && PRECOMPRESSED_EXTENSIONS.has(lower.slice(dotIdx));
+}
+
+function buildSizeOffenderHint(
+  dirBytes: Map<string, number>,
+  largestFile: { path: string; bytes: number } | null
+): string {
+  let topDir: { name: string; bytes: number } | null = null;
+  for (const [name, bytes] of dirBytes.entries()) {
+    if (!topDir || bytes > topDir.bytes) {
+      topDir = { name, bytes };
+    }
   }
-  return 6;
+  const hints: string[] = [];
+  if (topDir && topDir.bytes > 0) {
+    hints.push(`largest folder '${topDir.name}' (${formatBytes(topDir.bytes)})`);
+  }
+  if (largestFile && largestFile.bytes > 0) {
+    hints.push(`largest file '${largestFile.path}' (${formatBytes(largestFile.bytes)})`);
+  }
+  return hints.length > 0 ? ` Largest items: ${hints.join(", ")}.` : "";
 }
 
 export async function packFolderToZip(
   selection: CollectedFolderSelection,
-  options?: { signal?: AbortSignal }
+  options?: {
+    signal?: AbortSignal;
+    onPackProgress?: (processedFiles: number, totalFiles: number) => void;
+  }
 ): Promise<PackedFolderArchive> {
+  const signal = options?.signal;
+  throwIfAborted(signal, "Folder packing cancelled.");
+
   if (selection.entries.length === 0) {
     throw new FolderUploadError("Folder contains no deployable files to upload.", "empty");
   }
@@ -674,78 +776,170 @@ export async function packFolderToZip(
     );
   }
 
-  const zipInput: AsyncZippable = {};
-  let uncompressedBytes = 0;
-
+  const normalizedEntries: Array<{ normPath: string; file: File }> = [];
+  let estimatedSourceBytes = 0;
+  const estimatedDirBytes = new Map<string, number>();
+  let estimatedLargestFile: { path: string; bytes: number } | null = null;
   for (const entry of selection.entries) {
-    if (options?.signal?.aborted) {
-      throw new FolderUploadError("Folder packing cancelled.", "aborted");
-    }
     const normPath = normalizeRelativePath(entry.relativePath);
     if (!normPath) {
       continue;
     }
-    const buf = await entry.file.arrayBuffer();
-    uncompressedBytes += buf.byteLength;
-    if (uncompressedBytes > MAX_UPLOAD_UNCOMPRESSED_BYTES) {
-      throw new FolderUploadError(
-        `Total uncompressed size exceeds the ${formatBytes(MAX_UPLOAD_UNCOMPRESSED_BYTES)} limit. Add heavy assets or build artifacts to .gitignore.`,
-        "too_large_uncompressed"
-      );
-    }
-    const tuple: AsyncZippableFile = [new Uint8Array(buf), { level: getCompressionLevel(normPath) }];
-    zipInput[normPath] = tuple;
-  }
-
-  if (options?.signal?.aborted) {
-    throw new FolderUploadError("Folder packing cancelled.", "aborted");
-  }
-
-  const zipped = await new Promise<Uint8Array>((resolve, reject) => {
-    zip(zipInput, (err, data) => {
-      if (err) {
-        reject(new FolderUploadError(`Failed to create ZIP archive: ${err.message}`, "upload_failed"));
-        return;
+    normalizedEntries.push({ normPath, file: entry.file });
+    const fSize = Number.isFinite(entry.file.size) && entry.file.size > 0 ? entry.file.size : 0;
+    if (fSize > 0) {
+      estimatedSourceBytes += fSize;
+      const topSegment = normPath.includes("/") ? normPath.split("/", 1)[0] : normPath;
+      estimatedDirBytes.set(topSegment, (estimatedDirBytes.get(topSegment) ?? 0) + fSize);
+      if (!estimatedLargestFile || fSize > estimatedLargestFile.bytes) {
+        estimatedLargestFile = { path: normPath, bytes: fSize };
       }
-      resolve(data);
-    });
+    }
+  }
+
+  if (normalizedEntries.length === 0) {
+    throw new FolderUploadError("Folder contains no deployable files to upload.", "empty");
+  }
+
+  if (estimatedSourceBytes > MAX_UPLOAD_UNCOMPRESSED_BYTES) {
+    const hint = buildSizeOffenderHint(estimatedDirBytes, estimatedLargestFile);
+    throw new FolderUploadError(
+      `Total uncompressed size (${formatBytes(estimatedSourceBytes)}) exceeds the ${formatBytes(MAX_UPLOAD_UNCOMPRESSED_BYTES)} limit.${hint} Add heavy assets or build artifacts to .gitignore.`,
+      "too_large_uncompressed"
+    );
+  }
+
+  const useStoreOnly = estimatedSourceBytes <= STORE_ONLY_SOURCE_THRESHOLD_BYTES;
+  const totalFiles = normalizedEntries.length;
+
+  const { Zip, ZipDeflate, ZipPassThrough } = await import("fflate");
+  const zipChunks: BlobPart[] = [];
+  let streamError: Error | null = null;
+  const zipStream = new Zip((err, data) => {
+    if (err) {
+      streamError = err instanceof Error ? err : new Error(String(err));
+      return;
+    }
+    if (data && data.byteLength > 0) {
+      zipChunks.push(data as unknown as BlobPart);
+    }
   });
 
-  if (options?.signal?.aborted) {
-    throw new FolderUploadError("Folder packing cancelled.", "aborted");
+  let uncompressedBytes = 0;
+  let includedCount = 0;
+  let processedCount = 0;
+  let skippedUnreadableCount = selection.skippedUnreadableCount ?? 0;
+  const dirBytes = new Map<string, number>();
+  let largestFile: { path: string; bytes: number } | null = null;
+
+  let lastYield = performance.now();
+  for (let start = 0; start < totalFiles; start += PACK_BATCH_SIZE) {
+    throwIfAborted(signal, "Folder packing cancelled.");
+    const batch = normalizedEntries.slice(start, start + PACK_BATCH_SIZE);
+    const buffers = await Promise.all(batch.map((item) => readArrayBufferSafe(item.file)));
+    throwIfAborted(signal, "Folder packing cancelled.");
+
+    for (let i = 0; i < batch.length; i += 1) {
+      const { normPath } = batch[i];
+      const bytes = buffers[i];
+      processedCount += 1;
+
+      if (!bytes) {
+        skippedUnreadableCount += 1;
+        continue;
+      }
+
+      uncompressedBytes += bytes.byteLength;
+      const topSegment = normPath.includes("/") ? normPath.split("/", 1)[0] : normPath;
+      dirBytes.set(topSegment, (dirBytes.get(topSegment) ?? 0) + bytes.byteLength);
+      if (!largestFile || bytes.byteLength > largestFile.bytes) {
+        largestFile = { path: normPath, bytes: bytes.byteLength };
+      }
+
+      if (uncompressedBytes > MAX_UPLOAD_UNCOMPRESSED_BYTES) {
+        zipStream.terminate();
+        const hint = buildSizeOffenderHint(dirBytes, largestFile);
+        throw new FolderUploadError(
+          `Total uncompressed size exceeds the ${formatBytes(MAX_UPLOAD_UNCOMPRESSED_BYTES)} limit.${hint} Add heavy assets or build artifacts to .gitignore.`,
+          "too_large_uncompressed"
+        );
+      }
+
+      const fileStream =
+        useStoreOnly || isPrecompressedPath(normPath)
+          ? new ZipPassThrough(normPath)
+          : new ZipDeflate(normPath, { level: 1 });
+      zipStream.add(fileStream);
+      fileStream.push(bytes, true);
+      includedCount += 1;
+
+      if (streamError) {
+        zipStream.terminate();
+        throw new FolderUploadError(
+          `Failed to create ZIP archive: ${(streamError as Error).message}`,
+          "upload_failed"
+        );
+      }
+    }
+
+    options?.onPackProgress?.(processedCount, totalFiles);
+    throwIfAborted(signal, "Folder packing cancelled.");
+
+    if (processedCount < totalFiles && performance.now() - lastYield >= 12) {
+      await yieldToEventLoop();
+      lastYield = performance.now();
+    }
   }
 
-  if (zipped.byteLength > MAX_UPLOAD_COMPRESSED_BYTES) {
+  throwIfAborted(signal, "Folder packing cancelled.");
+  zipStream.end();
+
+  if (streamError) {
     throw new FolderUploadError(
-      `Compressed archive is ${formatBytes(zipped.byteLength)}, exceeding the ${formatBytes(MAX_UPLOAD_COMPRESSED_BYTES)} upload limit.`,
+      `Failed to create ZIP archive: ${(streamError as Error).message}`,
+      "upload_failed"
+    );
+  }
+
+  if (includedCount === 0) {
+    throw new FolderUploadError(
+      "Could not read any deployable files from the selected folder.",
+      "empty"
+    );
+  }
+
+  const zipBlob = new Blob(zipChunks, { type: "application/zip" });
+  if (zipBlob.size > MAX_UPLOAD_COMPRESSED_BYTES) {
+    const hint = buildSizeOffenderHint(dirBytes, largestFile);
+    throw new FolderUploadError(
+      `Archive is ${formatBytes(zipBlob.size)}, exceeding the ${formatBytes(MAX_UPLOAD_COMPRESSED_BYTES)} upload limit.${hint} Exclude heavy folders in .gitignore.`,
       "too_large_compressed"
     );
   }
 
-  const zipBlob = new Blob([zipped.slice() as Uint8Array<ArrayBuffer>], {
-    type: "application/zip",
-  });
-
   return {
     zipBlob,
     projectName: selection.projectName,
-    includedCount: Object.keys(zipInput).length,
-    skippedCount: selection.skippedCount,
+    includedCount,
+    skippedCount: selection.skippedCount + (skippedUnreadableCount - (selection.skippedUnreadableCount ?? 0)),
+    skippedUnreadableCount,
     skippedDirs: selection.skippedDirs,
     skippedEnvFiles: selection.skippedEnvFiles,
     uncompressedBytes,
     compressedBytes: zipBlob.size,
+    usedStoreOnly: useStoreOnly,
   };
 }
 
-export async function uploadProjectArchive(params: {
+export async function uploadProjectArchive<T = SandboxSession>(params: {
   archive: Blob;
   projectName: string;
   overrides?: SessionOverrides | null;
   onProgress?: (percent: number) => void;
   signal?: AbortSignal;
-}): Promise<SandboxSession> {
-  const { archive, projectName, overrides, onProgress, signal } = params;
+  endpoint?: string;
+}): Promise<T> {
+  const { archive, projectName, overrides, onProgress, signal, endpoint } = params;
   if (archive.size > MAX_UPLOAD_COMPRESSED_BYTES) {
     throw new FolderUploadError(
       `Archive size (${formatBytes(archive.size)}) exceeds the ${formatBytes(MAX_UPLOAD_COMPRESSED_BYTES)} upload limit.`,
@@ -773,10 +967,15 @@ export async function uploadProjectArchive(params: {
   }
 
   const csrfToken = await ensureCsrfToken();
-  const targetUrl = `${getApiHttpBase()}/api/sessions/upload`;
+  const normalizedEndpoint = endpoint
+    ? endpoint.startsWith("http")
+      ? endpoint
+      : `${getApiHttpBase()}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`
+    : `${getApiHttpBase()}/api/sessions/upload`;
+  const targetUrl = normalizedEndpoint;
 
   if (typeof XMLHttpRequest !== "undefined") {
-    return await new Promise<SandboxSession>((resolve, reject) => {
+    return await new Promise<T>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       let settled = false;
 
@@ -836,7 +1035,7 @@ export async function uploadProjectArchive(params: {
         }
         if (xhr.status >= 200 && xhr.status < 300) {
           onProgress?.(100);
-          resolve((parsed ?? {}) as SandboxSession);
+          resolve((parsed ?? {}) as T);
           return;
         }
         const detail =
@@ -888,7 +1087,7 @@ export async function uploadProjectArchive(params: {
     throw new FolderUploadError(detail, "upload_failed", res.status);
   }
   onProgress?.(100);
-  return (parsed ?? {}) as SandboxSession;
+  return (parsed ?? {}) as T;
 }
 
 export function formatBytes(bytes: number): string {

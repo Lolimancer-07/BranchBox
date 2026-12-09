@@ -25,6 +25,7 @@ coverage.xml
 **/.turbo/
 **/*.tsbuildinfo
 apps/web/out/
+apps/web/public/monaco/
 **/coverage/
 *.log
 npm-debug.log*

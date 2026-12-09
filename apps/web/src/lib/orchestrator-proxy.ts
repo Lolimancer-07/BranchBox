@@ -42,6 +42,7 @@ const FORWARDED_REQUEST_HEADERS = [
 
 const FORWARDED_RESPONSE_HEADERS = [
   "content-type",
+  "location",
   "set-cookie",
   "x-request-id",
   "x-ratelimit-limit",
@@ -139,6 +140,7 @@ export async function proxyToOrchestrator(
         headers: forwardHeaders,
         body: req.body,
         duplex: "half",
+        redirect: "manual",
         cache: "no-store",
         signal: AbortSignal.timeout(timeoutMs),
       };
@@ -179,6 +181,7 @@ export async function proxyToOrchestrator(
         method: req.method,
         headers: forwardHeaders,
         body: bodyBytes,
+        redirect: "manual",
         cache: "no-store",
         signal: AbortSignal.timeout(timeoutMs),
       });

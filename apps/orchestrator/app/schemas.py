@@ -6,7 +6,52 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_RESERVED_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "PATH",
+        "HOME",
+        "SHELL",
+        "HISTFILE",
+        "TMUX_TMPDIR",
+        "DOCKER_HOST",
+        "WORKSPACE_CRED_TOKEN",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_ASKPASS",
+        "GIT_SSH_COMMAND",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    }
+)
 _SAFE_APT_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
+
+
+def validate_env_mapping(
+    values: dict[str, str],
+    *,
+    max_keys: int = 64,
+    label: str = "env_overrides",
+    block_reserved: bool = False,
+) -> dict[str, str]:
+    if len(values) > max_keys:
+        raise ValueError(f"At most {max_keys} {label} keys are supported.")
+    cleaned: dict[str, str] = {}
+    for k, v in values.items():
+        ks = str(k).strip()
+        vs = str(v)
+        if not _SAFE_ENV_KEY_RE.match(ks):
+            raise ValueError(f"Invalid environment variable name '{ks}'.")
+        if block_reserved and (ks.upper() in _RESERVED_SECRET_KEYS or ks.upper().startswith("BRANCHBOX_")):
+            raise ValueError(f"Environment variable name '{ks}' is reserved by BranchBox.")
+        if "\x00" in vs or "\n" in vs or len(vs) > 4096:
+            raise ValueError(f"Value for env key '{ks}' contains disallowed newlines or exceeds 4096 chars.")
+        cleaned[ks] = vs
+    return cleaned
 SUPPORTED_APT_ALLOWLIST: frozenset[str] = frozenset(
     {
         "build-essential",
@@ -365,18 +410,7 @@ class SessionOverrides(BaseModel):
     @field_validator("env_overrides")
     @classmethod
     def _validate_env_overrides(cls, values: dict[str, str]) -> dict[str, str]:
-        if len(values) > 64:
-            raise ValueError("At most 64 env_overrides keys are supported per session.")
-        cleaned: dict[str, str] = {}
-        for k, v in values.items():
-            ks = str(k).strip()
-            vs = str(v)
-            if not _SAFE_ENV_KEY_RE.match(ks):
-                raise ValueError(f"Invalid environment variable name '{ks}'.")
-            if "\x00" in vs or "\n" in vs or len(vs) > 4096:
-                raise ValueError(f"Value for env key '{ks}' contains disallowed newlines or exceeds 4096 chars.")
-            cleaned[ks] = vs
-        return cleaned
+        return validate_env_mapping(values, max_keys=64, label="env_overrides")
 
 
 class CreateSessionRequest(BaseModel):
@@ -470,6 +504,8 @@ class BranchInstance(BaseModel):
     project_name: str | None = None
     upload_file_count: int | None = None
     upload_size_bytes: int | None = None
+    persistent_project_id: str | None = None
+    workspace_volume_name: str | None = None
 
 
 class SandboxSession(BaseModel):
@@ -479,6 +515,8 @@ class SandboxSession(BaseModel):
     project_name: str | None = None
     upload_file_count: int | None = None
     upload_size_bytes: int | None = None
+    persistent_project_id: str | None = None
+    workspace_volume_name: str | None = None
     repo_url: str
     owner: str
     repo_name: str
@@ -847,6 +885,7 @@ class AuthConfigResponse(BaseModel):
     allow_insecure_local: bool = False
     passcode_enabled: bool = True
     preview_domain: str = "localtest.me"
+    github_oauth_enabled: bool = False
 
 
 class AuthUserResponse(BaseModel):
@@ -856,6 +895,11 @@ class AuthUserResponse(BaseModel):
     scopes: list[str] = Field(default_factory=list)
     csrf_token: str = ""
     token: str | None = None
+    username: str | None = None
+    display_name: str | None = None
+    avatar_url: str | None = None
+    email: str | None = None
+    auth_provider: str | None = None
 
 
 def _default_ws_scopes() -> list[Literal["stream", "terminal"]]:
@@ -890,6 +934,200 @@ class RateLimitStatus(BaseModel):
     bypassed: bool = False
 
 
+WorkspaceStatus = Literal["stopped", "starting", "running", "sleeping", "error"]
+
+
+class ProjectCreateRequest(BaseModel):
+    repo_url: str = Field(..., min_length=1, max_length=512)
+    name: str | None = Field(default=None, max_length=120)
+    branch: str | None = Field(default=None, max_length=255)
+    overrides: SessionOverrides | None = None
+    secrets: dict[str, str] = Field(default_factory=dict)
+    auto_start: bool = True
+
+    @field_validator("secrets")
+    @classmethod
+    def _validate_secrets(cls, values: dict[str, str]) -> dict[str, str]:
+        return validate_env_mapping(values, max_keys=64, label="secrets", block_reserved=True)
+
+
+class ProjectSecretsUpsertRequest(BaseModel):
+    secrets: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("secrets")
+    @classmethod
+    def _validate_secrets(cls, values: dict[str, str]) -> dict[str, str]:
+        return validate_env_mapping(values, max_keys=64, label="secrets", block_reserved=True)
+
+
+class ProjectSecretInfo(BaseModel):
+    id: str
+    key: str
+    masked_value: str
+    updated_at: str
+
+
+class ProjectSecretsResponse(BaseModel):
+    project_id: str
+    items: list[ProjectSecretInfo] = Field(default_factory=list)
+
+
+class ProjectResponse(BaseModel):
+    id: str
+    name: str
+    slug: str
+    source_type: Literal["git", "upload"]
+    repo_url: str | None = None
+    default_branch: str
+    workspace_volume_name: str
+    workspace_status: WorkspaceStatus
+    active_session_id: str | None = None
+    preview_url: str | None = None
+    workspace_disk_mb: float | None = None
+    workspace_quota_mb: int = 1024
+    quota_warning: str | None = None
+    last_error: str | None = None
+    last_active_at: str
+    created_at: str
+    settings: dict[str, Any] = Field(default_factory=dict)
+    secret_count: int = 0
+
+
+class DeleteProjectResponse(BaseModel):
+    project_id: str
+    deleted: bool = True
+    message: str
+
+
+class GitCredentialRequest(BaseModel):
+    protocol: str = Field(..., min_length=1, max_length=32)
+    host: str = Field(..., min_length=1, max_length=255)
+    path: str = Field(default="", max_length=512)
+
+
+class GitCredentialResponse(BaseModel):
+    username: str
+    password: str
+
+
+class GitStatusResponse(BaseModel):
+    project_id: str
+    branch: str
+    upstream: str | None = None
+    ahead: int = 0
+    behind: int = 0
+    dirty: bool = False
+    modified_count: int = 0
+    untracked_count: int = 0
+    staged_count: int = 0
+    clean: bool = True
+
+
+WorkspaceEntryType = Literal["file", "dir"]
+
+
+class WorkspaceFileEntry(BaseModel):
+    name: str
+    path: str
+    type: WorkspaceEntryType
+    size: int | None = None
+    mtime_ms: float | None = None
+    git_status: str | None = None
+    has_children: bool = False
+    children: list["WorkspaceFileEntry"] | None = None
+
+
+class WorkspaceTreeResponse(BaseModel):
+    project_id: str
+    root_path: str = ""
+    entries: list[WorkspaceFileEntry] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class WorkspaceFileContentResponse(BaseModel):
+    project_id: str
+    path: str
+    content: str | None = None
+    size: int
+    mtime_ms: float
+    is_binary: bool = False
+    language_hint: str = "plaintext"
+
+
+class WorkspaceFileWriteRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=1024)
+    content: str
+    expected_mtime_ms: float | None = None
+
+
+class WorkspaceFileWriteResponse(BaseModel):
+    project_id: str
+    path: str
+    size: int
+    mtime_ms: float
+    language_hint: str = "plaintext"
+
+
+class WorkspaceFileCreateRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=1024)
+    type: WorkspaceEntryType = "file"
+    content: str = ""
+    overwrite: bool = False
+
+
+class WorkspaceFileCreateResponse(BaseModel):
+    project_id: str
+    path: str
+    type: WorkspaceEntryType
+    size: int = 0
+    mtime_ms: float | None = None
+
+
+class WorkspaceFileRenameRequest(BaseModel):
+    old_path: str = Field(..., min_length=1, max_length=1024)
+    new_path: str = Field(..., min_length=1, max_length=1024)
+
+
+class WorkspaceFileRenameResponse(BaseModel):
+    project_id: str
+    old_path: str
+    new_path: str
+    type: WorkspaceEntryType
+
+
+class WorkspaceFileDeleteResponse(BaseModel):
+    project_id: str
+    path: str
+    deleted: bool = True
+
+
+class WorkspaceSearchMatch(BaseModel):
+    path: str
+    line_number: int | None = None
+    line_text: str = ""
+    match_type: Literal["filename", "content"] = "content"
+
+
+class WorkspaceSearchResponse(BaseModel):
+    project_id: str
+    query: str
+    matches: list[WorkspaceSearchMatch] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class WorkspaceDiffResponse(BaseModel):
+    project_id: str
+    path: str | None = None
+    is_git_repo: bool = True
+    diff: str = ""
+    original_content: str | None = None
+    modified_content: str | None = None
+    is_binary: bool = False
+
+
+WorkspaceFileEntry.model_rebuild()
+
+
 def sanitize_instance_for_client(inst: BranchInstance, *, include_internals: bool = False) -> BranchInstance:
     term_ready = inst.terminal_available or (inst.status == "running" and bool(inst.container_id))
     if include_internals:
@@ -899,6 +1137,7 @@ def sanitize_instance_for_client(inst: BranchInstance, *, include_internals: boo
             "container_id": None,
             "tap_container_id": None,
             "network_name": "isolated",
+            "workspace_volume_name": None,
             "terminal_available": term_ready,
         }
     )
@@ -914,6 +1153,7 @@ def sanitize_session_for_client(session: SandboxSession, *, include_internals: b
     return session.model_copy(
         update={
             "owner_id": "redacted",
+            "workspace_volume_name": None,
             "instances": sanitized_instances,
         }
     )

@@ -5,6 +5,11 @@ import { DiffEditor } from "@monaco-editor/react";
 import { Columns2, FileCode2, RefreshCw, Rows2, Search } from "lucide-react";
 import { apiFetch } from "../lib/auth-client";
 import {
+  BRANCHBOX_MONACO_THEME,
+  defineBranchBoxMonacoTheme,
+  ensureMonacoConfigured,
+} from "../lib/monaco-setup";
+import {
   DiffFileContent,
   DiffFileSummary,
   DiffResponse,
@@ -61,6 +66,7 @@ export function CodeDiffViewer({
   snapshotId,
   snapshotToken,
 }: CodeDiffViewerProps) {
+  ensureMonacoConfigured();
   const [filterText, setFilterText] = useState("");
   const [selectedFile, setSelectedFile] = useState<DiffFileSummary | null>(null);
   const [renderSideBySide, setRenderSideBySide] = useState(true);
@@ -377,7 +383,11 @@ export function CodeDiffViewer({
               language={fileContent.language}
               original={fileContent.original_content}
               modified={fileContent.modified_content}
-              theme="vs"
+              theme={BRANCHBOX_MONACO_THEME}
+              beforeMount={(monaco) => {
+                ensureMonacoConfigured();
+                defineBranchBoxMonacoTheme(monaco);
+              }}
               keepCurrentOriginalModel={true}
               keepCurrentModifiedModel={true}
               options={{

@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy } from "lucide-react";
 import { requestWsToken } from "../lib/auth-client";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { useVirtualLogWindow } from "../lib/log-window";
 import {
   BuildMode,
@@ -49,11 +51,20 @@ export function BuildLogViewer({
   const [selectedService, setSelectedService] = useState<string>("all");
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [wsState, setWsState] = useState<"idle" | "connecting" | "live" | "closed">("idle");
+  const [copiedCount, setCopiedCount] = useState<number | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const seenSeqRef = useRef<Set<number>>(new Set());
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const onStatusUpdateRef = useRef(onStatusUpdate);
   const onServicesUpdateRef = useRef(onServicesUpdate);
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
   useEffect(() => {
     onStatusUpdateRef.current = onStatusUpdate;
     onServicesUpdateRef.current = onServicesUpdate;
@@ -335,6 +346,40 @@ export function BuildLogViewer({
             }`}
           >
             {autoScroll ? "Auto" : "Paused"}
+          </button>
+
+          <button
+            type="button"
+            disabled={filteredLogs.length === 0}
+            aria-label="Copy all build logs"
+            title={
+              filteredLogs.length > 0
+                ? `Copy all ${filteredLogs.length} log lines`
+                : "No logs to copy"
+            }
+            onClick={() => {
+              if (filteredLogs.length === 0) return;
+              const text = filteredLogs
+                .map((entry) => `${formatTime(entry.timestamp)} ${entry.line}`)
+                .join("\n");
+              void copyTextToClipboard(text).then((ok) => {
+                if (!ok) return;
+                setCopiedCount(filteredLogs.length);
+                if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+                copiedTimerRef.current = setTimeout(() => {
+                  setCopiedCount(null);
+                  copiedTimerRef.current = null;
+                }, 1500);
+              });
+            }}
+            className="inline-flex items-center gap-1 rounded border border-[#E4E4E7] bg-[#FFFFFF] px-1.5 py-0.5 font-mono text-[10px] text-[#52525B] transition-colors hover:border-[#CBD5E1] hover:text-[#18181B] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {copiedCount !== null ? (
+              <Check className="h-3 w-3 text-[#22C55E]" />
+            ) : (
+              <Copy className="h-3 w-3" />
+            )}
+            <span>{copiedCount !== null ? `Copied ${copiedCount}` : "Copy"}</span>
           </button>
         </div>
       </div>

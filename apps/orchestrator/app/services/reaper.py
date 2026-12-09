@@ -31,11 +31,13 @@ class SandboxReaper:
         docker_client: docker.DockerClient,
         sandbox_manager: SandboxManager,
         session_orchestrator: "SessionOrchestrator",
+        project_service: Any | None = None,
     ) -> None:
         self.settings = settings
         self.docker = docker_client
         self.sandbox_manager = sandbox_manager
         self.orchestrator = session_orchestrator
+        self.project_service = project_service
         self._task: asyncio.Task[None] | None = None
         self.last_gc_at: str | None = None
         self.last_gc_summary: str | None = None
@@ -120,7 +122,7 @@ class SandboxReaper:
                 if labels.get("branchbox.prewarmed") == "true":
                     continue
                 if any(
-                    t == "branchbox-tap:latest" or t.startswith("branchbox-base-")
+                    t == "branchbox-tap:latest" or t.startswith("branchbox-base-") or t.startswith("branchbox-proj-")
                     for t in tags
                 ):
                     continue
@@ -291,6 +293,16 @@ class SandboxReaper:
                     expires_iso=datetime.fromtimestamp(effective_idle_deadline, tz=UTC).isoformat(),
                 )
 
+            # Persistent workspaces transition from running -> sleeping via ProjectService rather than deletion.
+            if session.persistent_project_id:
+                if latest_act_epoch > session_act_epoch + 5.0:
+                    await self.orchestrator.sync_session_activity(
+                        sid,
+                        last_activity_iso=datetime.fromtimestamp(latest_act_epoch, tz=UTC).isoformat(),
+                        expires_iso=datetime.fromtimestamp(effective_idle_deadline, tz=UTC).isoformat(),
+                    )
+                continue
+
             if now_epoch >= max_exp_epoch:
                 await self.orchestrator.delete_session(
                     sid,
@@ -319,6 +331,10 @@ class SandboxReaper:
             await redis_client.rename(tmp_key, "branchbox:active_instances")
         else:
             await redis_client.delete("branchbox:active_instances")
+
+        # 1c. Auto-sleep idle persistent workspaces (preserve /workspace volumes & DB records)
+        if self.project_service is not None:
+            reaped += await self.project_service.reap_idle_workspaces()
 
         # 2. Sweep orphaned managed containers (no active session or exceeded idle TTL)
         def _find_orphan_containers() -> tuple[set[str], list[tuple[str, str | None]]]:

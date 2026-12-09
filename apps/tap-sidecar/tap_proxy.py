@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 from multidict import CIMultiDict
@@ -122,7 +124,198 @@ EVENT_BATCH_WINDOW_SECONDS = float(os.environ.get("EVENT_BATCH_WINDOW_SECONDS", 
 WS_THROTTLE_SECONDS = float(os.environ.get("WS_THROTTLE_SECONDS", "0.1"))
 ACTIVITY_HEARTBEAT_SECONDS = float(os.environ.get("ACTIVITY_HEARTBEAT_SECONDS", "30"))
 AUTO_PROBE_PORTS = (3000, 8000, 5000, 5173, 8080, 4173, 8501, 7860, 80)
+WORKSPACE_EGRESS_UPSTREAM = os.environ.get("WORKSPACE_EGRESS_UPSTREAM", "").strip()
+WORKSPACE_EGRESS_FALLBACK_HOST = os.environ.get("WORKSPACE_EGRESS_FALLBACK_HOST", "").strip()
+TAP_EGRESS_LISTEN_PORT = _env_int("TAP_EGRESS_LISTEN_PORT", 8888)
+WORKSPACE_CRED_UPSTREAM = os.environ.get("WORKSPACE_CRED_UPSTREAM", "").strip()
+WORKSPACE_CRED_FALLBACK_URL = os.environ.get("WORKSPACE_CRED_FALLBACK_URL", "").strip()
+TAP_CRED_LISTEN_PORT = _env_int("TAP_CRED_LISTEN_PORT", 8889)
+TAP_ISO_CIDR = os.environ.get("TAP_ISO_CIDR", "").strip()
 logger = logging.getLogger("branchbox.tap_proxy")
+
+
+def parse_upstream_host_port(raw_url: str, *, default_port: int = 3128) -> tuple[str, int] | None:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return None
+    parsed = urlparse(clean if "://" in clean else f"http://{clean}")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return None
+    port = parsed.port or (443 if parsed.scheme == "https" else default_port)
+    return host, port
+
+
+def is_allowed_iso_peer(peer_host: str | None, allowed_cidr: str | None = None) -> bool:
+    """Permit only peers from the sandbox's isolated network (or loopback for local tests)."""
+    cidr = (TAP_ISO_CIDR if allowed_cidr is None else allowed_cidr).strip()
+    if not peer_host:
+        return False
+    clean = peer_host.strip().strip("[]").split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return True
+    if not cidr:
+        return ip.is_private
+    try:
+        net = ipaddress.ip_network(cidr, strict=False)
+    except ValueError:
+        return False
+    return ip in net
+
+
+async def _pipe_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            if writer.transport.get_write_buffer_size() >= 262144:
+                await writer.drain()
+        await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError, OSError):
+        pass
+    finally:
+        try:
+            if writer.can_write_eof():
+                writer.write_eof()
+        except Exception as exc:
+            logger.debug("Could not write EOF during egress TCP relay teardown: %s", exc)
+
+
+def make_egress_tcp_handler(
+    upstream_host: str,
+    upstream_port: int,
+    *,
+    fallback_host: str = "",
+    iso_cidr: str | None = None,
+):
+    """Relay sandbox HTTP/CONNECT proxy traffic to workspace-egress-proxy without exposing other networks to app."""
+
+    async def handle_egress_client(
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+    ) -> None:
+        upstream_writer: asyncio.StreamWriter | None = None
+        try:
+            peer = client_writer.get_extra_info("peername")
+            peer_ip = peer[0] if isinstance(peer, tuple) and peer else None
+            if not is_allowed_iso_peer(peer_ip, iso_cidr):
+                return
+
+            targets: list[tuple[str, int]] = [(upstream_host, upstream_port)]
+            clean_fallback = fallback_host.strip()
+            if clean_fallback and clean_fallback != upstream_host:
+                targets.append((clean_fallback, upstream_port))
+
+            upstream_reader: asyncio.StreamReader | None = None
+            last_exc: Exception | None = None
+            for host, port in targets:
+                try:
+                    upstream_reader, upstream_writer = await asyncio.wait_for(
+                        asyncio.open_connection(host, port),
+                        timeout=10.0,
+                    )
+                    break
+                except Exception as exc:
+                    last_exc = exc
+
+            if upstream_reader is None or upstream_writer is None:
+                detail = f"Workspace egress proxy unreachable: {last_exc}\n".encode("utf-8", errors="replace")
+                client_writer.write(
+                    f"HTTP/1.1 502 Bad Gateway\r\n"
+                    f"Content-Type: text/plain\r\n"
+                    f"Content-Length: {len(detail)}\r\n"
+                    f"Connection: close\r\n\r\n".encode("ascii")
+                    + detail
+                )
+                await client_writer.drain()
+                return
+
+            await asyncio.gather(
+                _pipe_tcp(client_reader, upstream_writer),
+                _pipe_tcp(upstream_reader, client_writer),
+                return_exceptions=True,
+            )
+        finally:
+            if upstream_writer is not None:
+                upstream_writer.close()
+            client_writer.close()
+
+    return handle_egress_client
+
+
+def make_cred_bridge_handler(
+    cred_upstream_url: str,
+    *,
+    fallback_url: str = "",
+    iso_cidr: str | None = None,
+    client_session: ClientSession | None = None,
+):
+    """Forward strictly POST /internal/git-credentials to orchestrator with zero proxy forwarding headers."""
+    owns_session = client_session is None
+    session = client_session or ClientSession(
+        timeout=ClientTimeout(total=15.0, connect=5.0),
+        trust_env=False,
+    )
+    urls = [cred_upstream_url.strip()]
+    clean_fallback = fallback_url.strip()
+    if clean_fallback and clean_fallback != urls[0]:
+        urls.append(clean_fallback)
+
+    async def handle_cred_request(request: web.Request) -> web.Response:
+        if not is_allowed_iso_peer(request.remote, iso_cidr):
+            return web.Response(status=403, text="Forbidden")
+        if request.method.upper() != "POST" or request.path != "/internal/git-credentials":
+            return web.Response(status=403, text="Forbidden")
+        for hdr in ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded"):
+            if request.headers.get(hdr):
+                return web.Response(status=403, text="Forbidden")
+
+        body = await request.read()
+        fwd_headers = {
+            "Content-Type": request.headers.get("Content-Type", "application/json"),
+            "Accept": request.headers.get("Accept", "application/json"),
+        }
+        auth = request.headers.get("Authorization")
+        if auth:
+            fwd_headers["Authorization"] = auth
+
+        last_exc: Exception | None = None
+        for target_url in urls:
+            try:
+                async with session.post(
+                    target_url,
+                    data=body,
+                    headers=fwd_headers,
+                    allow_redirects=False,
+                ) as resp:
+                    resp_body = await resp.read()
+                    return web.Response(
+                        status=resp.status,
+                        body=resp_body,
+                        headers={
+                            "Content-Type": resp.headers.get("Content-Type", "application/json"),
+                            "Cache-Control": "no-store",
+                            "Pragma": "no-cache",
+                        },
+                    )
+            except Exception as exc:
+                last_exc = exc
+
+        return web.Response(
+            status=502,
+            text=f"Git credential service unreachable: {last_exc}",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    return handle_cred_request, (session if owns_session else None)
 
 
 def _parse_url_replacements() -> list[tuple[bytes, bytes]]:
@@ -860,6 +1053,8 @@ async def main() -> None:
     state.start_event_batcher()
     mappings = parse_port_mappings()
     runners: list[web.AppRunner] = []
+    extra_servers: list[asyncio.Server] = []
+    extra_sessions: list[ClientSession] = []
 
     for listen_port, upstream_port in mappings:
         app = web.Application(client_max_size=16 * 1024 * 1024)
@@ -879,6 +1074,45 @@ async def main() -> None:
             flush=True,
         )
 
+    egress_target = parse_upstream_host_port(WORKSPACE_EGRESS_UPSTREAM)
+    if egress_target is not None:
+        up_host, up_port = egress_target
+        egress_srv = await asyncio.start_server(
+            make_egress_tcp_handler(
+                up_host,
+                up_port,
+                fallback_host=WORKSPACE_EGRESS_FALLBACK_HOST,
+            ),
+            host="0.0.0.0",
+            port=TAP_EGRESS_LISTEN_PORT,
+        )
+        extra_servers.append(egress_srv)
+        print(
+            f"[tap-sidecar] workspace egress relay 0.0.0.0:{TAP_EGRESS_LISTEN_PORT} -> "
+            f"{up_host}:{up_port} (fallback={WORKSPACE_EGRESS_FALLBACK_HOST or 'none'})",
+            flush=True,
+        )
+
+    if WORKSPACE_CRED_UPSTREAM:
+        cred_handler, owned_sess = make_cred_bridge_handler(
+            WORKSPACE_CRED_UPSTREAM,
+            fallback_url=WORKSPACE_CRED_FALLBACK_URL,
+        )
+        if owned_sess is not None:
+            extra_sessions.append(owned_sess)
+        cred_app = web.Application(client_max_size=65536)
+        cred_app.router.add_route("*", "/{tail:.*}", cred_handler)
+        cred_runner = web.AppRunner(cred_app, access_log=None)
+        await cred_runner.setup()
+        cred_site = web.TCPSite(cred_runner, host="0.0.0.0", port=TAP_CRED_LISTEN_PORT)
+        await cred_site.start()
+        runners.append(cred_runner)
+        print(
+            f"[tap-sidecar] git credential bridge 0.0.0.0:{TAP_CRED_LISTEN_PORT} -> "
+            f"{WORKSPACE_CRED_UPSTREAM}",
+            flush=True,
+        )
+
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -890,8 +1124,13 @@ async def main() -> None:
     try:
         await stop_event.wait()
     finally:
+        for srv in extra_servers:
+            srv.close()
+            await srv.wait_closed()
         for runner in runners:
             await runner.cleanup()
+        for sess in extra_sessions:
+            await sess.close()
         await state.close()
 
 

@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev --port 3001",
+    "postinstall": "node -e \"const fs=require('fs');if(fs.existsSync('scripts/copy-monaco.mjs'))require('child_process').execFileSync(process.execPath,['scripts/copy-monaco.mjs'],{stdio:'inherit'})\"",
+    "prebuild": "node scripts/copy-monaco.mjs",
     "build": "next build",
     "start": "next start --port 3001",
     "lint": "eslint .",

@@ -2,7 +2,8 @@
 
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, FileText, Maximize2, Minimize2, Terminal, Trash2 } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Copy, FileText, Maximize2, Minimize2, Terminal, Trash2 } from "lucide-react";
+import { copyTextToClipboard, formatLogEntriesForCopy } from "../lib/clipboard";
 import { useVirtualLogWindow } from "../lib/log-window";
 import { WsConnectionState } from "../lib/ws-client";
 import { BranchInstance } from "./types";
@@ -101,6 +102,9 @@ export function MultiBranchLogDrawer({
   const [selectedBranch, setSelectedBranch] = useState<string>("all");
   const [selectedService, setSelectedService] = useState<string>("all");
   const [isMaximized, setIsMaximized] = useState(false);
+  const [copiedLogsLabel, setCopiedLogsLabel] = useState<string | null>(null);
+  const [allLogsSelected, setAllLogsSelected] = useState(false);
+  const copiedLogsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [internalTab, setInternalTab] = useState<"logs" | "terminal">("logs");
   const activeTab = activeTabProp ?? internalTab;
@@ -118,6 +122,14 @@ export function MultiBranchLogDrawer({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isCollapsedRef = useRef(isCollapsed);
   const lastRestoreHeightRef = useRef(DRAWER_DEFAULT_HEIGHT_PX);
+
+  useEffect(() => {
+    return () => {
+      if (copiedLogsTimerRef.current) {
+        clearTimeout(copiedLogsTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     isCollapsedRef.current = isCollapsed;
@@ -282,12 +294,30 @@ export function MultiBranchLogDrawer({
   const effectiveHeight = isMaximized ? Math.min(680, window.innerHeight - 150) : heightPx;
 
   const handleTabClick = (tab: "logs" | "terminal") => {
+    setAllLogsSelected(false);
     if (!isCollapsed && activeTab === tab) {
       setIsCollapsed(true);
       return;
     }
     setIsCollapsed(false);
     setActiveTab(tab);
+  };
+
+  const handleCopyAllLogs = async () => {
+    if (filteredLogs.length === 0) return;
+    const formatted = formatLogEntriesForCopy(filteredLogs);
+    if (!formatted) return;
+    const ok = await copyTextToClipboard(formatted);
+    if (ok) {
+      if (copiedLogsTimerRef.current) {
+        clearTimeout(copiedLogsTimerRef.current);
+      }
+      setCopiedLogsLabel(`Copied ${filteredLogs.length}`);
+      copiedLogsTimerRef.current = setTimeout(() => {
+        setCopiedLogsLabel(null);
+        copiedLogsTimerRef.current = null;
+      }, 1500);
+    }
   };
 
   return (
@@ -412,6 +442,26 @@ export function MultiBranchLogDrawer({
                 }`}
               >
                 {autoScroll ? "Auto-scroll" : "Paused"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyAllLogs()}
+                disabled={filteredLogs.length === 0}
+                title={
+                  filteredLogs.length > 0
+                    ? `Copy all ${filteredLogs.length} filtered log lines`
+                    : "No logs to copy"
+                }
+                aria-label="Copy all logs"
+                className="inline-flex items-center gap-1 rounded border border-[#E5E7EB] bg-[#FFFFFF] px-2 py-0.5 text-[10px] font-medium text-[#64748B] hover:border-[#CBD5E1] hover:text-[#111827] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {copiedLogsLabel ? (
+                  <Check className="h-3 w-3 text-[#22C55E]" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                <span>{copiedLogsLabel ?? "Copy Logs"}</span>
               </button>
 
               <button
@@ -566,8 +616,57 @@ export function MultiBranchLogDrawer({
 
               <div
                 ref={scrollRef}
+                tabIndex={0}
+                aria-label="Build and runtime logs output"
                 onScroll={handleScroll}
-                className="flex-1 overflow-y-auto bg-[#FFFFFF] px-3 py-2 font-mono text-[11.5px] leading-relaxed text-[#18181B]"
+                onMouseDown={() => {
+                  if (allLogsSelected) setAllLogsSelected(false);
+                }}
+                onKeyDown={(e) => {
+                  const key = e.key.toLowerCase();
+                  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === "a") {
+                    if (filteredLogs.length > 0) {
+                      e.preventDefault();
+                      setAllLogsSelected(true);
+                    }
+                    return;
+                  }
+                  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && key === "c") {
+                    e.preventDefault();
+                    void handleCopyAllLogs();
+                    return;
+                  }
+                  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === "c") {
+                    const domSel = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+                    if (allLogsSelected || !domSel) {
+                      e.preventDefault();
+                      void handleCopyAllLogs();
+                      setAllLogsSelected(false);
+                    }
+                  }
+                }}
+                onCopy={(e) => {
+                  const domSel = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+                  if (allLogsSelected || !domSel) {
+                    const formatted = formatLogEntriesForCopy(filteredLogs);
+                    if (formatted && e.clipboardData) {
+                      e.preventDefault();
+                      e.clipboardData.setData("text/plain", formatted);
+                      setCopiedLogsLabel(`Copied ${filteredLogs.length}`);
+                      if (copiedLogsTimerRef.current) {
+                        clearTimeout(copiedLogsTimerRef.current);
+                      }
+                      copiedLogsTimerRef.current = setTimeout(() => {
+                        setCopiedLogsLabel(null);
+                        copiedLogsTimerRef.current = null;
+                      }, 1500);
+                    }
+                    setAllLogsSelected(false);
+                  }
+                }}
+                className={`flex-1 overflow-y-auto bg-[#FFFFFF] px-3 py-2 font-mono text-[11.5px] leading-relaxed text-[#18181B] focus:outline-none ${
+                  allLogsSelected ? "bg-[#ECFEFF]/50" : ""
+                }`}
               >
                 {filteredLogs.length === 0 ? (
                   <div className="flex h-full items-center justify-center text-xs text-[#52525B]">

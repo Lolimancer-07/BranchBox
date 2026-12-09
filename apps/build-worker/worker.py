@@ -74,6 +74,15 @@ REQUIRED_IGNORE_ENTRIES = (
     "*.key",
 )
 
+SECRET_ONLY_IGNORE_ENTRIES = (
+    ".env",
+    ".env.*",
+    "**/.env",
+    "**/.env.*",
+    "*.pem",
+    "*.key",
+)
+
 
 def _resolve_egress_proxy_url(raw_url: str) -> str:
     """Resolve the proxy hostname to its cluster IP because BuildKit RUN steps strip 127.0.0.11."""
@@ -89,19 +98,36 @@ def _resolve_egress_proxy_url(raw_url: str) -> str:
         return raw_url
 
 
-def enforce_context_dockerignore(context_dir: Path) -> None:
+_SYNTHETIC_DOCKERIGNORE_MARKER = "# branchbox-synthetic-dockerignore"
+_AUGMENTED_DOCKERIGNORE_MARKER = "# branchbox-augmented-dockerignore"
+
+
+def enforce_context_dockerignore(context_dir: Path, *, include_vcs: bool = False) -> None:
     """Guarantee .env and local secret files are excluded from BuildKit context."""
     dockerignore = context_dir / ".dockerignore"
-    lines = dockerignore.read_text(encoding="utf-8", errors="replace").splitlines() if dockerignore.is_file() else []
+    had_file = dockerignore.is_file()
+    lines = dockerignore.read_text(encoding="utf-8", errors="replace").splitlines() if had_file else []
     existing = {ln.strip() for ln in lines}
-    additions = [entry for entry in REQUIRED_IGNORE_ENTRIES if entry not in existing]
+    has_marker = (
+        _SYNTHETIC_DOCKERIGNORE_MARKER in existing
+        or _AUGMENTED_DOCKERIGNORE_MARKER in existing
+    )
+    required = SECRET_ONLY_IGNORE_ENTRIES if include_vcs else REQUIRED_IGNORE_ENTRIES
+    additions = [entry for entry in required if entry not in existing]
     if "!.branchbox" not in existing:
         additions.append("!.branchbox")
     if "!.branchbox/**" not in existing:
         additions.append("!.branchbox/**")
-    if additions:
+    if not had_file:
+        synthetic_entries = [".dockerignore", *additions]
+        dockerignore.write_text(
+            "\n".join([_SYNTHETIC_DOCKERIGNORE_MARKER, *synthetic_entries]) + "\n",
+            encoding="utf-8",
+        )
+    elif additions:
         body = "\n".join(lines).rstrip("\n")
-        dockerignore.write_text((body + "\n" if body else "") + "\n".join(additions) + "\n", encoding="utf-8")
+        extra = additions if has_marker else [_AUGMENTED_DOCKERIGNORE_MARKER, *additions]
+        dockerignore.write_text((body + "\n" if body else "") + "\n".join(extra) + "\n", encoding="utf-8")
 
 
 def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
@@ -391,7 +417,11 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             return web.json_response({"detail": "Missing context tarball"}, status=400)
 
         await asyncio.to_thread(_safe_extract_tar, context_tar, context_dir)
-        await asyncio.to_thread(enforce_context_dockerignore, context_dir)
+        await asyncio.to_thread(
+            enforce_context_dockerignore,
+            context_dir,
+            include_vcs=bool(meta.get("include_vcs", False)),
+        )
 
         # Scrub any stray .env files in extracted context before invoking BuildKit
         for env_file in context_dir.rglob(".env*"):

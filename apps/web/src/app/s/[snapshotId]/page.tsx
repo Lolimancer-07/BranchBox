@@ -18,6 +18,7 @@ import {
   Play,
   Trash2,
 } from "lucide-react";
+import { BrandLogo } from "../../../components/BrandLogo";
 import { CodeDiffViewer } from "../../../components/CodeDiffViewer";
 import { ErrorBoundary } from "../../../components/ErrorBoundary";
 import { ResizableSplit } from "../../../components/ResizableSplit";
@@ -184,15 +185,12 @@ function SnapshotArchiveContent({
     <div className="flex h-screen flex-col overflow-hidden bg-[#FFFFFF] text-[#18181B]">
       <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#E4E4E7] bg-[#FFFFFF] px-4 py-1.5">
         <div className="flex min-w-0 items-center gap-2.5">
-          <Link href="/" className="flex items-center gap-1.5 text-sm font-semibold tracking-tight text-[#18181B] hover:text-[#0891B2]">
-            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <line x1="6" y1="5.5" x2="6" y2="14.5" stroke="#18181B" strokeWidth="1.6" strokeLinecap="round" />
-              <path d="M6 12C6 9.5 14 10 14 7.5" stroke="#0891B2" strokeWidth="1.6" strokeLinecap="round" />
-              <circle cx="6" cy="4.5" r="2.2" fill="#FFFFFF" stroke="#18181B" strokeWidth="1.6" />
-              <circle cx="6" cy="15.5" r="2.2" fill="#FFFFFF" stroke="#18181B" strokeWidth="1.6" />
-              <circle cx="14" cy="6.5" r="2.4" fill="#0891B2" />
-            </svg>
-            <span className="hidden md:inline">branchbox</span>
+          <Link
+            href="/"
+            title="Return to BranchBox Home"
+            className="inline-flex items-center rounded px-1 py-1 transition-colors hover:bg-[#F1F5F9]"
+          >
+            <BrandLogo wordmarkClassName="hidden md:inline" />
           </Link>
 
           <Link

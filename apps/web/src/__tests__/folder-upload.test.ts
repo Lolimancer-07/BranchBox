@@ -10,6 +10,8 @@ import {
   MAX_UPLOAD_COMPRESSED_BYTES,
   MAX_UPLOAD_FILES,
   MAX_UPLOAD_UNCOMPRESSED_BYTES,
+  PER_FILE_READ_TIMEOUT_MS,
+  STORE_ONLY_SOURCE_THRESHOLD_BYTES,
   collectDroppedEntries,
   collectFileListEntries,
   packFolderToZip,
@@ -156,10 +158,25 @@ describe("Phase 3 client-side folder traversal, filtering, and fflate packer", (
     expect(folder.skippedEnvFiles.sort()).toEqual([".env", ".env.local", ".env.production.local"]);
     expect(folder.skippedDirs).toEqual(expect.arrayContaining(["node_modules", ".git", ".next", "__pycache__"]));
 
-    const packed = await packFolderToZip(folder);
+    // Never creates Web Workers or blob: worker URLs
+    const workerSpy = vi.fn(() => {
+      throw new Error("Web Workers must never be spawned during ZIP packing");
+    });
+    vi.stubGlobal("Worker", workerSpy);
+    const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL");
+
+    const progressUpdates: Array<[number, number]> = [];
+    const packed = await packFolderToZip(folder, {
+      onPackProgress: (done, total) => progressUpdates.push([done, total]),
+    });
+    expect(workerSpy).not.toHaveBeenCalled();
+    expect(createObjectUrlSpy).not.toHaveBeenCalled();
+    expect(packed.usedStoreOnly).toBe(true);
     expect(packed.includedCount).toBe(5);
     expect(packed.projectName).toBe("my-next-app");
     expect(packed.compressedBytes).toBeGreaterThan(0);
+    expect(progressUpdates.length).toBeGreaterThanOrEqual(1);
+    expect(progressUpdates[progressUpdates.length - 1]).toEqual([5, 5]);
 
     // Check ZIP magic bytes PK\x03\x04 and unzip normalized contents
     const zipBytes = new Uint8Array(await packed.zipBlob.arrayBuffer());
@@ -262,6 +279,7 @@ describe("Phase 3 client-side folder traversal, filtering, and fflate packer", (
         file: new File(["a"], `f-${i}.txt`),
       })),
       skippedCount: 0,
+      skippedUnreadableCount: 0,
       skippedDirs: [],
       skippedEnvFiles: [],
       totalScannedBytes: MAX_UPLOAD_FILES + 1,
@@ -272,21 +290,197 @@ describe("Phase 3 client-side folder traversal, filtering, and fflate packer", (
 
     // > 200 MB uncompressed rejected fast before reading further files
     const hugeVirtualFile = new File(["x"], "dataset.bin");
-    Object.defineProperty(hugeVirtualFile, "arrayBuffer", {
-      value: () => Promise.resolve({ byteLength: MAX_UPLOAD_UNCOMPRESSED_BYTES + 1 } as ArrayBuffer),
+    Object.defineProperty(hugeVirtualFile, "size", {
+      value: MAX_UPLOAD_UNCOMPRESSED_BYTES + 1,
     });
     const tooLargeUncompressed: CollectedFolderSelection = {
       kind: "folder",
       projectName: "big-assets",
-      entries: [{ relativePath: "dataset.bin", file: hugeVirtualFile }],
+      entries: [{ relativePath: "assets/dataset.bin", file: hugeVirtualFile }],
       skippedCount: 0,
+      skippedUnreadableCount: 0,
       skippedDirs: [],
       skippedEnvFiles: [],
       totalScannedBytes: MAX_UPLOAD_UNCOMPRESSED_BYTES + 1,
     };
-    await expect(packFolderToZip(tooLargeUncompressed)).rejects.toMatchObject({
-      code: "too_large_uncompressed",
+    await expect(packFolderToZip(tooLargeUncompressed)).rejects.toThrow(/largest folder 'assets'/i);
+  });
+
+  it("collects multi-batch >100 entry drops (365 files) and loose multi-file drops and packs without Web Workers", async () => {
+    const workerSpy = vi.fn(() => {
+      throw new Error("Web Worker must not be used");
     });
+    vi.stubGlobal("Worker", workerSpy);
+    const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL");
+
+    const fileNodes: MockTreeNode[] = Array.from({ length: 365 }, (_, idx) => ({
+      kind: "file" as const,
+      name: `file-${String(idx).padStart(3, "0")}.txt`,
+      content: `hello ${idx}`,
+    }));
+    const tree: MockTreeNode = {
+      kind: "dir",
+      name: "many-files-app",
+      batchSize: 95,
+      children: fileNodes,
+    };
+
+    const selection = (await collectDroppedEntries(makeDropPayload([buildMockEntry(tree)]))) as CollectedFolderSelection;
+    expect(selection.entries).toHaveLength(365);
+
+    const progressMarks: Array<[number, number]> = [];
+    const packed = await packFolderToZip(selection, {
+      onPackProgress: (done, total) => progressMarks.push([done, total]),
+    });
+    expect(workerSpy).not.toHaveBeenCalled();
+    expect(createObjectUrlSpy).not.toHaveBeenCalled();
+    expect(packed.usedStoreOnly).toBe(true);
+    expect(packed.includedCount).toBe(365);
+    expect(progressMarks.length).toBeGreaterThan(10);
+    expect(progressMarks[progressMarks.length - 1]).toEqual([365, 365]);
+
+    const unzipped = unzipSync(new Uint8Array(await packed.zipBlob.arrayBuffer()));
+    expect(Object.keys(unzipped)).toHaveLength(365);
+
+    // Loose multi-file drop works cleanly
+    const looseNodes: FileSystemEntryLike[] = [
+      buildMockEntry({ kind: "file", name: "package.json", content: '{"name":"loose"}' }),
+      buildMockEntry({ kind: "file", name: "index.js", content: "console.log(1);" }),
+      buildMockEntry({ kind: "dir", name: "lib", children: [{ kind: "file", name: "util.js", content: "export {};" }] }),
+    ];
+    const loose = (await collectDroppedEntries(makeDropPayload(looseNodes))) as CollectedFolderSelection;
+    expect(loose.entries.map((e) => e.relativePath).sort()).toEqual([
+      "index.js",
+      "lib/util.js",
+      "package.json",
+    ]);
+  });
+
+  it("uses fast deflate (> 25 MB source) for text while passing precompressed assets through", async () => {
+    const chunk1MB = "a".repeat(1024 * 1024);
+    const largeEntries: CollectedFolderSelection["entries"] = [];
+    for (let i = 0; i < 26; i += 1) {
+      largeEntries.push({
+        relativePath: `src/data-${String(i).padStart(2, "0")}.txt`,
+        file: new File([chunk1MB], `data-${i}.txt`),
+      });
+    }
+    const fakePng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 99, 100]);
+    largeEntries.push({
+      relativePath: "public/logo.png",
+      file: new File([fakePng], "logo.png"),
+    });
+
+    const packed = await packFolderToZip({
+      kind: "folder",
+      projectName: "large-text-proj",
+      entries: largeEntries,
+      skippedCount: 0,
+      skippedUnreadableCount: 0,
+      skippedDirs: [],
+      skippedEnvFiles: [],
+      totalScannedBytes: STORE_ONLY_SOURCE_THRESHOLD_BYTES + 1024 * 1024,
+    });
+
+    expect(packed.usedStoreOnly).toBe(false);
+    expect(packed.uncompressedBytes).toBe(26 * 1024 * 1024 + fakePng.byteLength);
+    expect(packed.compressedBytes).toBeLessThan(500 * 1024);
+
+    const extracted = unzipSync(new Uint8Array(await packed.zipBlob.arrayBuffer()));
+    expect(Object.keys(extracted)).toHaveLength(27);
+    expect(Array.from(extracted["public/logo.png"])).toEqual(Array.from(fakePng));
+  });
+
+  it("skips broken/hanging file reads without deadlocking and supports mid-pack AbortSignal cancel", async () => {
+    // 1. Failing & hanging entry during scan and during pack
+    const brokenEntry: FileSystemFileEntryLike = {
+      isFile: true,
+      isDirectory: false,
+      name: "broken-symlink.txt",
+      file: (_res, rej) => rej?.(new Error("EIO: broken symlink")),
+    };
+    const validEntry = buildMockEntry({
+      kind: "file",
+      name: "app.py",
+      content: "print('ok')\n",
+    });
+    const rootEntry: FileSystemDirectoryEntryLike = {
+      isFile: false,
+      isDirectory: true,
+      name: "py-proj",
+      createReader() {
+        let called = false;
+        return {
+          readEntries(resolve) {
+            if (called) {
+              resolve([]);
+              return;
+            }
+            called = true;
+            resolve([brokenEntry, validEntry]);
+          },
+        };
+      },
+    };
+
+    const collected = (await collectDroppedEntries(makeDropPayload([rootEntry]))) as CollectedFolderSelection;
+    expect(collected.skippedUnreadableCount).toBe(1);
+    expect(collected.entries.map((e) => e.relativePath)).toEqual(["app.py"]);
+
+    // Hanging arrayBuffer read skips after PER_FILE_READ_TIMEOUT_MS without hanging
+    vi.useFakeTimers();
+    const hangingFile = new File(["never"], "hang.txt");
+    Object.defineProperty(hangingFile, "arrayBuffer", {
+      value: () => new Promise<ArrayBuffer>(() => {}),
+    });
+    const packPromise = packFolderToZip({
+      kind: "folder",
+      projectName: "mixed-proj",
+      entries: [
+        { relativePath: "hang.txt", file: hangingFile },
+        { relativePath: "good.txt", file: new File(["ok"], "good.txt") },
+      ],
+      skippedCount: 0,
+      skippedUnreadableCount: 0,
+      skippedDirs: [],
+      skippedEnvFiles: [],
+      totalScannedBytes: 7,
+    });
+    await vi.advanceTimersByTimeAsync(PER_FILE_READ_TIMEOUT_MS + 100);
+    const packed = await packPromise;
+    vi.useRealTimers();
+
+    expect(packed.includedCount).toBe(1);
+    expect(packed.skippedUnreadableCount).toBe(1);
+    const extracted = unzipSync(new Uint8Array(await packed.zipBlob.arrayBuffer()));
+    expect(Object.keys(extracted)).toEqual(["good.txt"]);
+
+    // 2. Mid-pack AbortSignal cancels cleanly
+    const abortCtrl = new AbortController();
+    const many = Array.from({ length: 24 }, (_, idx) => ({
+      relativePath: `f-${idx}.txt`,
+      file: new File([`content-${idx}`], `f-${idx}.txt`),
+    }));
+    await expect(
+      packFolderToZip(
+        {
+          kind: "folder",
+          projectName: "cancel-proj",
+          entries: many,
+          skippedCount: 0,
+          skippedUnreadableCount: 0,
+          skippedDirs: [],
+          skippedEnvFiles: [],
+          totalScannedBytes: 240,
+        },
+        {
+          signal: abortCtrl.signal,
+          onPackProgress: (done) => {
+            if (done >= 8) abortCtrl.abort();
+          },
+        }
+      )
+    ).rejects.toMatchObject({ code: "aborted" });
   });
 
   it("uploads archive with FormData, CSRF header, real progress events, and cancel support", async () => {

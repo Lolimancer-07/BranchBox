@@ -1,4 +1,4 @@
-import { ResourceProfile, SecurityPosture } from "../components/types";
+import { DetectedStack, ResourceProfile, SecurityPosture } from "../components/types";
 
 export type ViewportMode = "full" | "tablet" | "mobile" | "custom";
 
@@ -75,4 +75,16 @@ export function formatResourceLabel(
     default:
       return "512 MB · 1.0 vCPU";
   }
+}
+
+export function extractDetectedStackTags(stack?: DetectedStack | null): string[] {
+  if (!stack) return [];
+  const tags = [...(stack.languages ?? [])];
+  if (stack.has_c && !tags.some((t) => /\bc\b|\bc\+\+/i.test(t))) {
+    tags.push("C");
+  }
+  if (stack.has_mosquitto && !tags.some((t) => /mqtt|mosquitto/i.test(t))) {
+    tags.push("MQTT");
+  }
+  return Array.from(new Set(tags));
 }

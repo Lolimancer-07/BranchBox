@@ -288,6 +288,35 @@ async def fast_clone_with_mirror_cache(
         )
         return (await proc.wait()) == 0
 
+    async def _git_output(*cmd: str, timeout: float = 3.0) -> str:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+        try:
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return ""
+        return out_b.decode("utf-8", errors="replace").strip() if proc.returncode == 0 else ""
+
+    async def _remote_branch_sha() -> str:
+        """Return the remote branch tip with one lightweight round trip."""
+        out = await _git_output(
+            *auth_args,
+            "ls-remote",
+            "--heads",
+            clone_url,
+            f"refs/heads/{branch}",
+        )
+        if not out:
+            return ""
+        return out.split("\t", 1)[0].split()[0]
+
     try:
         async with _get_fast_mirror_lock(mirror_key):
             await asyncio.to_thread(cache_dir.mkdir, parents=True, exist_ok=True)
@@ -308,6 +337,27 @@ async def fast_clone_with_mirror_cache(
                         skip_fetch = True
                 except OSError:
                     pass
+
+            if branch_present and not skip_fetch:
+                remote_sha = await _remote_branch_sha()
+                local_sha = await _git_output(
+                    "-C",
+                    str(mirror_dir),
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    f"refs/heads/{branch}",
+                )
+                if remote_sha and local_sha and remote_sha == local_sha:
+                    skip_fetch = True
+                    try:
+                        await asyncio.to_thread(branch_stamp.write_text, str(time.time()), encoding="utf-8")
+                    except OSError:
+                        pass
+                    await log_cb(
+                        f"[git-cache] Mirror {mirror_key[:12]} ({branch}) is current at "
+                        f"{remote_sha[:12]}; skipping fetch"
+                    )
 
             if not mirror_ready:
                 await log_cb(f"[git-cache] Initializing shallow mirror {mirror_key[:12]} ({branch})")

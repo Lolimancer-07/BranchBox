@@ -90,12 +90,17 @@ async def handle_terminal_connection(
         f"\x1b[90mBranch: {target_instance.branch_name} | Session: {session_id}\x1b[0m\r\n\r\n"
     )
 
+    is_persistent = bool(session.persistent_project_id or target_instance.persistent_project_id)
+    project_service = getattr(websocket.app.state, "project_service", None)
+
     async def _touch_pty_activity() -> None:
         await orchestrator.redis.set(
             orchestrator.activity_key(session_id),
             datetime.now(UTC).isoformat(),
             ex=orchestrator.settings.session_redis_ttl_seconds,
         )
+        if is_persistent and session.persistent_project_id and project_service is not None:
+            await project_service.touch_project_activity(session.persistent_project_id)
 
     await _touch_pty_activity()
     await sandbox_manager.stream_container_pty(
@@ -104,4 +109,5 @@ async def handle_terminal_connection(
         initial_cols=cols,
         initial_rows=rows,
         on_activity=_touch_pty_activity,
+        persistent_workspace=is_persistent,
     )

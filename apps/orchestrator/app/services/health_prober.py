@@ -763,7 +763,7 @@ async def wait_for_polyglot_ready(
                         )
                 break
 
-            await asyncio.sleep(0.35 if attempt <= 12 else 0.7)
+            await asyncio.sleep(0.2 if attempt <= 12 else 0.7)
 
     final_health = _apply_degraded(latest_health)
     if final_health != latest_health:

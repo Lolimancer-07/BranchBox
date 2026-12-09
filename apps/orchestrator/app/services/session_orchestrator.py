@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 import docker
@@ -45,7 +45,7 @@ from app.schemas import (
     StageTimings,
     TapEvent,
 )
-from app.services.backing_services import detect_backing_requirements
+from app.services.backing_services import BackingRequirements, detect_backing_requirements
 from app.services.build_scheduler import (
     PRIORITY_BACKGROUND,
     PRIORITY_COMPARE,
@@ -90,6 +90,7 @@ from app.services.diff_comparator import (
 )
 from app.services.diff_service import get_branch_diff_summary, get_file_diff_contents
 from app.services.env_hydrator import hydrate_env_file, mask_secrets
+from app.services.git_credentials import WorkspaceCredentialService
 from app.services.git_provider import fetch_optional_submodules_and_lfs
 from app.services.github_service import (
     check_repo_preflight,
@@ -160,11 +161,16 @@ class SessionOrchestrator:
         redis_client: Redis,
         docker_client: docker.DockerClient,
         sandbox_manager: SandboxManager,
+        *,
+        cred_service: WorkspaceCredentialService | None = None,
     ) -> None:
         self.settings = settings
         self.redis = redis_client
         self.docker = docker_client
         self.sandbox_manager = sandbox_manager
+        self.cred_service = cred_service
+        if cred_service is not None:
+            self.sandbox_manager.set_credential_service(cred_service)
         self.stream_service = StreamService(settings=settings, redis_client=redis_client)
         self.build_scheduler = PriorityBuildScheduler(
             max_concurrent=settings.max_concurrent_builds,
@@ -191,8 +197,35 @@ class SessionOrchestrator:
         self._upload_fingerprints: dict[str, tuple[str, str]] = {}
         self._session_started: dict[str, float] = {}
         self._session_preflight_ms: dict[str, float] = {}
+        self._project_state_hook: Callable[[SandboxSession, BranchInstance | None], Awaitable[None]] | None = None
         self.metrics_registry = MetricsRegistry()
         self._metrics: dict[str, int] = self.metrics_registry.counters_snapshot()
+
+    def set_credential_service(self, cred_service: WorkspaceCredentialService | None) -> None:
+        self.cred_service = cred_service
+        self.sandbox_manager.set_credential_service(cred_service)
+
+    def set_project_state_hook(
+        self,
+        hook: Callable[[SandboxSession, BranchInstance | None], Awaitable[None]] | None,
+    ) -> None:
+        self._project_state_hook = hook
+
+    @staticmethod
+    def persistent_project_image_name(project_id: str) -> str:
+        return f"branchbox-proj-{project_id}:latest"
+
+    async def _notify_project_hook(
+        self,
+        session: SandboxSession,
+        target: BranchInstance | None = None,
+    ) -> None:
+        if not session.persistent_project_id or self._project_state_hook is None:
+            return
+        try:
+            await self._project_state_hook(session, target)
+        except Exception as exc:
+            logger.debug("Project state sync hook skipped for %s: %s", session.persistent_project_id, exc)
 
     def _inc_metric(self, name: str, delta: int = 1) -> int:
         val = self.metrics_registry.inc(name, delta)
@@ -272,7 +305,7 @@ class SessionOrchestrator:
         async for key in self.redis.scan_iter(match="branchbox:session:*"):
             sid = key.removeprefix("branchbox:session:")
             sess = await self.get_session(sid)
-            if sess is None or sess.status == "stopped":
+            if sess is None or sess.status == "stopped" or sess.persistent_project_id:
                 continue
             act = sess.last_activity_at or sess.created_at
             candidates.append((sid, self.is_session_building(sid), act))
@@ -565,6 +598,9 @@ class SessionOrchestrator:
 
             await self._save_session(session)
 
+        if status is not None or error is not None or detected_stack is not None:
+            await self._notify_project_hook(session, target)
+
         if status is not None or security_posture is not None:
             await self.publish_stream_event(
                 session_id,
@@ -657,6 +693,19 @@ class SessionOrchestrator:
                 v for v in merged_env.values() if len(v) >= 4
             ]
 
+    def _merge_session_env(self, session_id: str, extra_env_vars: dict[str, str] | None) -> None:
+        if not extra_env_vars:
+            return
+        merged_env = dict(self._session_env_overrides.get(session_id, {}))
+        merged_env.update(extra_env_vars)
+        self._session_env_overrides[session_id] = merged_env
+        existing_secrets = list(self._instance_secrets.get(f"__session_{session_id}", ()))
+        for val in merged_env.values():
+            if len(val) >= 4 and val not in existing_secrets:
+                existing_secrets.append(val)
+        if existing_secrets:
+            self._instance_secrets[f"__session_{session_id}"] = existing_secrets
+
     async def create_session(
         self,
         repo_url: str,
@@ -665,6 +714,9 @@ class SessionOrchestrator:
         *,
         owner_id: str = "local",
         overrides: SessionOverrides | None = None,
+        persistent_project_id: str | None = None,
+        workspace_volume_name: str | None = None,
+        extra_env_vars: dict[str, str] | None = None,
     ) -> SandboxSession:
         request_started = time.monotonic()
         preflight_started = time.monotonic()
@@ -690,6 +742,7 @@ class SessionOrchestrator:
         self._session_preflight_ms[session_id] = preflight_ms
         self._session_tokens[session_id] = token or ""
         self._store_session_overrides(session_id, overrides)
+        self._merge_session_env(session_id, extra_env_vars)
         now_dt = datetime.now(UTC)
         expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_idle_ttl_minutes)
         max_expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_max_lifetime_minutes)
@@ -717,12 +770,16 @@ class SessionOrchestrator:
                     status="queued",
                     network_name=net_name,
                     preview_url=preview_url,
+                    persistent_project_id=persistent_project_id,
+                    workspace_volume_name=workspace_volume_name,
                 )
             )
 
         session = SandboxSession(
             session_id=session_id,
             owner_id=owner_id,
+            persistent_project_id=persistent_project_id,
+            workspace_volume_name=workspace_volume_name,
             repo_url=parsed.canonical_url,
             owner=parsed.owner,
             repo_name=parsed.repo,
@@ -789,6 +846,9 @@ class SessionOrchestrator:
         compressed_size_bytes: int,
         owner_id: str = "local",
         overrides: SessionOverrides | None = None,
+        persistent_project_id: str | None = None,
+        workspace_volume_name: str | None = None,
+        extra_env_vars: dict[str, str] | None = None,
     ) -> SandboxSession:
         request_started = time.monotonic()
         preflight_started = time.monotonic()
@@ -826,6 +886,7 @@ class SessionOrchestrator:
                 extract_res.lockfile_fingerprint,
             )
             self._store_session_overrides(session_id, overrides)
+            self._merge_session_env(session_id, extra_env_vars)
 
             now_dt = datetime.now(UTC)
             expires_dt = now_dt + timedelta(minutes=self.settings.sandbox_idle_ttl_minutes)
@@ -846,6 +907,8 @@ class SessionOrchestrator:
                 project_name=display_name,
                 upload_file_count=extract_res.file_count,
                 upload_size_bytes=compressed_size_bytes,
+                persistent_project_id=persistent_project_id,
+                workspace_volume_name=workspace_volume_name,
             )
 
             session = SandboxSession(
@@ -855,6 +918,8 @@ class SessionOrchestrator:
                 project_name=display_name,
                 upload_file_count=extract_res.file_count,
                 upload_size_bytes=compressed_size_bytes,
+                persistent_project_id=persistent_project_id,
+                workspace_volume_name=workspace_volume_name,
                 repo_url=f"upload://local/{project_slug}",
                 owner="local",
                 repo_name=project_slug,
@@ -1141,6 +1206,7 @@ class SessionOrchestrator:
         cache_key: str = "",
         telemetry_out: dict[str, Any] | None = None,
         heal_opts: BuildHealOptions | None = None,
+        exclude_vcs_context: bool = True,
     ) -> None:
         nix_start_cmd: str | None = None
         nix_build_cmd: str | None = None
@@ -1184,7 +1250,7 @@ class SessionOrchestrator:
                             stack=stack,
                             start_cmd=fast_cmd,
                             docker_buildkit=self.settings.docker_buildkit,
-                            log_cb=effective_build_log,
+                            log_cb=build_log,
                             timeout_seconds=self.settings.build_timeout_seconds,
                             docker_client=self.docker,
                             force_cold=force_cold,
@@ -1196,6 +1262,7 @@ class SessionOrchestrator:
                             telemetry_out=telemetry_out,
                             relaxed_node_install=effective_heal.relaxed_node_install,
                             node_max_old_space_mb=effective_heal.node_max_old_space_mb,
+                            exclude_vcs_context=exclude_vcs_context,
                         ),
                     )
                     built_fast = True
@@ -1243,6 +1310,7 @@ class SessionOrchestrator:
                 telemetry_out=telemetry_out,
                 relaxed_node_install=effective_heal.relaxed_node_install,
                 node_max_old_space_mb=effective_heal.node_max_old_space_mb,
+                exclude_vcs_context=exclude_vcs_context,
             )
 
     @staticmethod
@@ -1481,6 +1549,7 @@ class SessionOrchestrator:
         cache_key: str = "",
         telemetry_out: dict[str, Any] | None = None,
         heal_opts: BuildHealOptions | None = None,
+        exclude_vcs_context: bool = True,
     ) -> None:
         await sys_log(f"[branchbox] Stage: building {stack.mode} image {img_name}")
         effective_heal = heal_opts or BuildHealOptions()
@@ -1509,6 +1578,7 @@ class SessionOrchestrator:
                     telemetry_out=telemetry_out,
                     relaxed_node_install=effective_heal.relaxed_node_install,
                     node_max_old_space_mb=effective_heal.node_max_old_space_mb,
+                    exclude_vcs_context=exclude_vcs_context,
                 ),
             )
         elif stack.mode == "standard":
@@ -1538,6 +1608,7 @@ class SessionOrchestrator:
                     telemetry_out=telemetry_out,
                     relaxed_node_install=effective_heal.relaxed_node_install,
                     node_max_old_space_mb=effective_heal.node_max_old_space_mb,
+                    exclude_vcs_context=exclude_vcs_context,
                 ),
             )
         elif stack.mode == "static_html":
@@ -1554,6 +1625,7 @@ class SessionOrchestrator:
                 cache_registry=cache_registry,
                 cache_key=cache_key,
                 telemetry_out=telemetry_out,
+                exclude_vcs_context=exclude_vcs_context,
             )
         elif stack.mode == "native_dockerfile":
             native_build_args = dict(public_env)
@@ -1599,6 +1671,7 @@ class SessionOrchestrator:
                     cache_registry=cache_registry,
                     cache_key=cache_key,
                     telemetry_out=telemetry_out,
+                    exclude_vcs_context=exclude_vcs_context,
                 ),
             )
         else:
@@ -1612,6 +1685,7 @@ class SessionOrchestrator:
                 cache_key=cache_key,
                 telemetry_out=telemetry_out,
                 heal_opts=effective_heal,
+                exclude_vcs_context=exclude_vcs_context,
             )
 
     async def _build_with_fallbacks(
@@ -1637,6 +1711,7 @@ class SessionOrchestrator:
         heal_state: _BuildAutoHealState | None = None,
         attempt_logs: list[str] | None = None,
         secret_values: Sequence[str] = (),
+        exclude_vcs_context: bool = True,
     ) -> tuple[DetectedStack, dict[str, str], dict[str, str], str | None]:
         active_heal_state = heal_state or _BuildAutoHealState(
             enabled=self.settings.auto_heal_builds,
@@ -1666,6 +1741,35 @@ class SessionOrchestrator:
             for act in guard_actions:
                 await sys_log(f"[fast-preview] {act}")
 
+        async def _run_primary_attempt(cur_stack: DetectedStack, h_opts: BuildHealOptions) -> None:
+            if exclude_vcs_context:
+                await self._build_single_stack(
+                    clone_dir=clone_dir,
+                    img_name=img_name,
+                    stack=cur_stack,
+                    public_env=build_public_env if build_public_env is not None else public_env,
+                    build_log=effective_build_log,
+                    sys_log=sys_log,
+                    cache_registry=cache_registry,
+                    cache_key=cache_key,
+                    telemetry_out=telemetry_out,
+                    heal_opts=h_opts,
+                )
+            else:
+                await self._build_single_stack(
+                    clone_dir=clone_dir,
+                    img_name=img_name,
+                    stack=cur_stack,
+                    public_env=build_public_env if build_public_env is not None else public_env,
+                    build_log=effective_build_log,
+                    sys_log=sys_log,
+                    cache_registry=cache_registry,
+                    cache_key=cache_key,
+                    telemetry_out=telemetry_out,
+                    heal_opts=h_opts,
+                    exclude_vcs_context=False,
+                )
+
         try:
             stack = await self._execute_with_auto_heal(
                 clone_dir=clone_dir,
@@ -1681,18 +1785,7 @@ class SessionOrchestrator:
                 secret_values=secret_values,
                 session_id=session_id,
                 instance_id=instance_id,
-                run_attempt=lambda cur_stack, h_opts: self._build_single_stack(
-                    clone_dir=clone_dir,
-                    img_name=img_name,
-                    stack=cur_stack,
-                    public_env=build_public_env if build_public_env is not None else public_env,
-                    build_log=effective_build_log,
-                    sys_log=sys_log,
-                    cache_registry=cache_registry,
-                    cache_key=cache_key,
-                    telemetry_out=telemetry_out,
-                    heal_opts=h_opts,
-                ),
+                run_attempt=_run_primary_attempt,
             )
             return stack, secondary_urls, public_env, ws_url
         except BuildError as primary_exc:
@@ -1740,6 +1833,7 @@ class SessionOrchestrator:
                     heal_state=active_heal_state,
                     attempt_logs=active_attempt_logs,
                     secret_values=secret_values,
+                    exclude_vcs_context=exclude_vcs_context,
                 )
 
             # 2. If recipe or polyglot failed, try fast Node standard build before falling back to Nixpacks
@@ -1809,6 +1903,7 @@ class SessionOrchestrator:
                                         telemetry_out=telemetry_out,
                                         relaxed_node_install=h_opts.relaxed_node_install,
                                         node_max_old_space_mb=h_opts.node_max_old_space_mb,
+                                        exclude_vcs_context=exclude_vcs_context,
                                     ),
                                 ),
                             )
@@ -1820,6 +1915,7 @@ class SessionOrchestrator:
                 await sys_log(
                     f"[{stack.mode}] Build failed ({primary_exc}); falling back to Nixpacks..."
                 )
+                await asyncio.to_thread(shutil.rmtree, clone_dir / ".branchbox", True)
                 nix_target = clone_dir
                 if stack.mode == "polyglot_supervisor" and stack.has_node and stack.node_workdir not in {"", "."}:
                     cand_dir = clone_dir / stack.node_workdir
@@ -1887,6 +1983,7 @@ class SessionOrchestrator:
                             telemetry_out=telemetry_out,
                             relaxed_node_install=h_opts.relaxed_node_install,
                             node_max_old_space_mb=h_opts.node_max_old_space_mb,
+                            exclude_vcs_context=exclude_vcs_context,
                         ),
                     )
                     return nix_stack, secondary_urls, public_env, ws_url
@@ -1942,6 +2039,7 @@ class SessionOrchestrator:
                         cache_registry=cache_registry,
                         cache_key=cache_key,
                         telemetry_out=telemetry_out,
+                        exclude_vcs_context=exclude_vcs_context,
                     )
                     return static_stack, secondary_urls, public_env, ws_url
 
@@ -2134,6 +2232,8 @@ class SessionOrchestrator:
                     overrides=overrides,
                     default_preview_mode=self.settings.js_preview_mode,
                 )
+                if session.persistent_project_id and stack.mode != "native_dockerfile" and not stack.use_workspace_copy:
+                    stack = stack.model_copy(update={"use_workspace_copy": True})
                 backing_reqs = await asyncio.to_thread(
                     detect_backing_requirements,
                     clone_dir,
@@ -2228,6 +2328,7 @@ class SessionOrchestrator:
 
                 async def _build_once() -> None:
                     nonlocal stack, secondary_urls, public_env, ws_url
+                    is_persistent_git = bool(session.persistent_project_id and session.source_type == "git")
                     stack, secondary_urls, public_env, ws_url = await self._build_with_fallbacks(
                         session_id=session_id,
                         instance_id=instance_id,
@@ -2249,6 +2350,7 @@ class SessionOrchestrator:
                         heal_state=heal_state,
                         attempt_logs=attempt_logs,
                         secret_values=self._instance_secrets.get(instance_id, ()),
+                        exclude_vcs_context=not is_persistent_git,
                     )
 
                 initial_build_mode = stack.mode
@@ -2297,6 +2399,13 @@ class SessionOrchestrator:
                 )
 
             # Build semaphore released; start container, probe health, and stream logs in parallel!
+            if session.persistent_project_id:
+                await asyncio.to_thread(
+                    self._tag_persistent_image_safe,
+                    img_name,
+                    self.persistent_project_image_name(session.persistent_project_id),
+                )
+
             current_stage = "start"
             await self._mutate_instance(
                 session_id,
@@ -2326,6 +2435,11 @@ class SessionOrchestrator:
                         backing_reqs=backing_reqs,
                         backing_notes_out=backing_notes,
                         backing_statuses_out=backing_statuses,
+                        persistent_project_id=session.persistent_project_id,
+                        workspace_volume_name=session.workspace_volume_name,
+                        workspace_owner_id=session.owner_id,
+                        source_type=session.source_type,
+                        repo_url=session.repo_url,
                     )
                 )
             started_container_id = container_id
@@ -2649,6 +2763,7 @@ class SessionOrchestrator:
             + "."
         )
         lock = self._get_session_lock(session_id)
+        revoked_cid: str | None = None
         async with lock:
             session = await self.get_session(session_id)
             if session is None or session.status == "stopped":
@@ -2663,6 +2778,7 @@ class SessionOrchestrator:
                         "terminal_available": False,
                     }
                     if role == "app":
+                        revoked_cid = inst.container_id
                         updates["container_id"] = None
                     else:
                         updates["tap_container_id"] = None
@@ -2671,8 +2787,13 @@ class SessionOrchestrator:
                     break
             if changed:
                 await self._save_session(session)
+                await self._notify_project_hook(session)
 
         if changed:
+            if self.cred_service is not None:
+                if revoked_cid:
+                    await self.cred_service.revoke_for_container(revoked_cid)
+                await self.cred_service.revoke_for_session(session_id)
             await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
             await self.publish_log(session_id, branch_name, f"[branchbox] ERROR: {detail}", default_service="runtime")
             await self.publish_stream_event(
@@ -3175,15 +3296,265 @@ class SessionOrchestrator:
             if comparator is not None:
                 comparator.discard_correlation_waiter(correlation_id)
 
-    async def delete_session(
+    def _tag_persistent_image_safe(self, source_image: str, persist_tag: str) -> None:
+        repo, tag = persist_tag.rsplit(":", 1) if ":" in persist_tag else (persist_tag, "latest")
+        try:
+            self.docker.api.tag(source_image, repository=repo, tag=tag)
+        except Exception as exc:
+            logger.debug("Could not tag persistent project image %s -> %s: %s", source_image, persist_tag, exc)
+
+    async def create_prebaked_project_session(
+        self,
+        *,
+        project_id: str,
+        project_name: str,
+        project_slug: str,
+        source_type: Literal["git", "upload"],
+        repo_url: str | None,
+        branch_name: str,
+        owner_id: str,
+        workspace_volume_name: str,
+        runtime_image: str,
+        stack: DetectedStack,
+        overrides: SessionOverrides | None = None,
+        extra_env_vars: dict[str, str] | None = None,
+        backing_services: list[str] | None = None,
+    ) -> SandboxSession:
+        """Boot a persistent project directly from its prebuilt image + /workspace volume."""
+        await asyncio.to_thread(self.docker.images.get, runtime_image)
+        session_id = await self._generate_unique_session_id()
+        instance_id = f"{session_id}-0"
+        slug = build_sandbox_slug(branch_name, project_slug, session_id)
+        net_name = self.sandbox_manager.network_name(instance_id)
+        preview_url = f"{self.settings.public_scheme}://{slug}.{self.settings.preview_domain}"
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        expires_iso = (now_dt + timedelta(minutes=self.settings.workspace_idle_sleep_minutes)).isoformat()
+        max_expires_iso = (now_dt + timedelta(hours=24)).isoformat()
+
+        self._session_started[session_id] = time.monotonic()
+        self._store_session_overrides(session_id, overrides)
+        self._merge_session_env(session_id, extra_env_vars)
+
+        eff_stack = (
+            stack.model_copy(update={"use_workspace_copy": True})
+            if stack.mode != "native_dockerfile" and not stack.use_workspace_copy
+            else stack
+        )
+        secondary_urls, _ = self.sandbox_manager.compute_secondary_routes(slug, eff_stack)
+        ws_url = secondary_urls.get("ws") or secondary_urls.get("mqtt_ws")
+        initial_services = [
+            ServiceHealth(
+                name=svc.name,
+                state="STARTING",
+                port=svc.port,
+                is_primary_web=svc.is_primary_web,
+            )
+            for svc in eff_stack.services
+        ]
+
+        instance = BranchInstance(
+            instance_id=instance_id,
+            branch_name=branch_name,
+            branch_slug=slug,
+            status="starting",
+            network_name=net_name,
+            preview_url=preview_url,
+            ws_url=ws_url,
+            secondary_urls=secondary_urls,
+            detected_stack=eff_stack,
+            resource_profile=eff_stack.resource_profile,
+            mode=eff_stack.mode,
+            services=initial_services,
+            backing_services=list(backing_services or []),
+            source_type=source_type,
+            project_name=project_name,
+            persistent_project_id=project_id,
+            workspace_volume_name=workspace_volume_name,
+        )
+        session = SandboxSession(
+            session_id=session_id,
+            owner_id=owner_id,
+            source_type=source_type,
+            project_name=project_name,
+            persistent_project_id=project_id,
+            workspace_volume_name=workspace_volume_name,
+            repo_url=repo_url or f"upload://local/{project_slug}",
+            owner="local" if source_type == "upload" else "project",
+            repo_name=project_slug,
+            base_branch=branch_name,
+            compare_branch=None,
+            preview_url=preview_url,
+            instances=[instance],
+            status="initializing",
+            created_at=now_iso,
+            expires_at=expires_iso,
+            max_expires_at=max_expires_iso,
+            last_activity_at=now_iso,
+            extended_count=0,
+            updated_at=now_iso,
+            overrides_configured=overrides is not None,
+            override_root_subdir=overrides.root_subdir if overrides else None,
+        )
+        await self._save_session(session)
+        await cast(Awaitable[int], self.redis.sadd(ACTIVE_INSTANCES_SET_KEY, instance_id))
+        await self.redis.set(
+            self.activity_key(session_id),
+            now_iso,
+            ex=self.settings.session_redis_ttl_seconds,
+        )
+        await self.publish_log(
+            session_id,
+            branch_name,
+            f"[branchbox] Waking persistent workspace '{project_name}' using saved /workspace volume...",
+            default_service="branchbox",
+        )
+        task = asyncio.create_task(
+            self._run_prebaked_project_branch(
+                session=session,
+                instance=instance,
+                runtime_image=runtime_image,
+                stack=eff_stack,
+                backing_services=backing_services,
+            ),
+            name=f"branchbox-wake-{session_id}",
+        )
+        self._session_tasks[session_id] = task
+        self._branch_tasks[instance_id] = task
+        return session
+
+    async def _run_prebaked_project_branch(
+        self,
+        *,
+        session: SandboxSession,
+        instance: BranchInstance,
+        runtime_image: str,
+        stack: DetectedStack,
+        backing_services: list[str] | None = None,
+    ) -> None:
+        session_id = session.session_id
+        instance_id = instance.instance_id
+        branch_name = instance.branch_name
+        branch_slug = instance.branch_slug
+        timer = StageTimer()
+        started_container_id: str | None = None
+        runtime_env = dict(self._session_env_overrides.get(session_id, {}))
+        self._instance_secrets[instance_id] = [v for v in runtime_env.values() if len(v) >= 4]
+        secondary_urls, public_env = self.sandbox_manager.compute_secondary_routes(branch_slug, stack)
+        backing_reqs: BackingRequirements | None = None
+        if backing_services:
+            backing_reqs = BackingRequirements()
+            backing_reqs.apply_declared(list(backing_services))
+
+        async def sys_log(line: str) -> None:
+            safe_line = mask_secrets(line, self._instance_secrets.get(instance_id, ()))
+            await self.publish_log(session_id, branch_name, safe_line, default_service="branchbox")
+
+        try:
+            with timer.measure("container_start"):
+                container_id, net_name, tap_container_id, tap_port_map, posture = (
+                    await self.sandbox_manager.start_branch_container(
+                        session_id=session_id,
+                        instance_id=instance_id,
+                        owner=session.owner,
+                        repo=session.repo_name,
+                        branch_name=branch_name,
+                        branch_slug=branch_slug,
+                        stack=stack,
+                        secondary_urls=secondary_urls,
+                        public_env=public_env,
+                        hydrated_env=runtime_env,
+                        backing_reqs=backing_reqs,
+                        persistent_project_id=session.persistent_project_id,
+                        workspace_volume_name=session.workspace_volume_name,
+                        workspace_owner_id=session.owner_id,
+                        image_override=runtime_image,
+                        source_type=session.source_type,
+                        repo_url=session.repo_url,
+                    )
+                )
+            started_container_id = container_id
+            await self._mutate_instance(
+                session_id,
+                instance_id,
+                container_id=container_id,
+                tap_container_id=tap_container_id,
+                tap_port_map=tap_port_map,
+                network_name=net_name,
+                security_posture=posture,
+                timings=timer.to_schema(),
+            )
+            self._start_runtime_log_stream(session_id, instance_id, branch_name, container_id)
+
+            async def _on_svc_update(svc_list: list[ServiceHealth]) -> None:
+                await self._mutate_instance(session_id, instance_id, services=svc_list)
+
+            with timer.measure("health_probe"):
+                final_services = await self.sandbox_manager.wait_until_ready(
+                    container_id=container_id,
+                    instance_id=instance_id,
+                    branch_slug=branch_slug,
+                    stack=stack,
+                    on_services_update=_on_svc_update,
+                    log_cb=sys_log,
+                    redis_client=self.redis,
+                )
+            detected_port = next(
+                (s.port for s in final_services if s.is_primary_web and s.port is not None),
+                stack.primary_web_port,
+            )
+            final_timings = timer.finish(status="running")
+            await self._mutate_instance(
+                session_id,
+                instance_id,
+                status="running",
+                container_id=container_id,
+                services=final_services,
+                detected_upstream_port=detected_port,
+                timings=final_timings,
+            )
+            if stack.mode == "polyglot_supervisor":
+                self._start_health_watcher(session_id, instance_id, branch_name, branch_slug, container_id, stack)
+            await sys_log(f"[branchbox] Workspace '{session.project_name}' is awake and running at {instance.preview_url}")
+        except asyncio.CancelledError:
+            await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
+            raise
+        except Exception as exc:
+            await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))
+            err_msg = scrub_diagnostic_text(
+                str(exc) or exc.__class__.__name__,
+                secret_values=self._instance_secrets.get(instance_id, ()),
+            )
+            if started_container_id:
+                await self.sandbox_manager.remove_container_if_exists(
+                    self.sandbox_manager.tap_container_name(instance_id)
+                )
+                await self.sandbox_manager.remove_container_if_exists(
+                    self.sandbox_manager.container_name(instance_id)
+                )
+                await self.sandbox_manager.teardown_isolated_network(instance.network_name)
+            await self._mutate_instance(
+                session_id,
+                instance_id,
+                status="failed",
+                error=err_msg,
+                error_code="wake_failed",
+                container_id="",
+                tap_container_id="",
+            )
+            await sys_log(f"[branchbox] ERROR: Wake failed: {err_msg}")
+        finally:
+            self._branch_tasks.pop(instance_id, None)
+            self._session_tasks.pop(session_id, None)
+
+    async def _teardown_session_runtime(
         self,
         session_id: str,
+        session: SandboxSession | None,
         *,
-        reason: str | None = None,
-    ) -> DeleteSessionResponse | None:
-        session = await self.get_session(session_id)
+        remove_ephemeral_images: bool,
+    ) -> list[str]:
         session_dir = self.settings.sandbox_base_dir / session_id
-
         comp = self._comparators.pop(session_id, None)
         if comp is not None:
             await comp.stop()
@@ -3207,15 +3578,26 @@ class SessionOrchestrator:
                 *(self.build_coordinator.release_instance_refs(iid) for iid in instance_ids),
                 return_exceptions=True,
             )
-            await asyncio.gather(
-                *(self.sandbox_manager.cleanup_instance_resources(iid) for iid in instance_ids),
-                return_exceptions=True,
-            )
+            if remove_ephemeral_images:
+                await asyncio.gather(
+                    *(self.sandbox_manager.cleanup_instance_resources(iid) for iid in instance_ids),
+                    return_exceptions=True,
+                )
+            else:
+                for iid in instance_ids:
+                    await self.sandbox_manager.remove_container_if_exists(
+                        self.sandbox_manager.tap_container_name(iid)
+                    )
+                    await self.sandbox_manager.remove_container_if_exists(
+                        self.sandbox_manager.container_name(iid)
+                    )
+                    await self.sandbox_manager.teardown_isolated_network(
+                        self.sandbox_manager.network_name(iid)
+                    )
 
         if session_dir.exists():
             await asyncio.to_thread(shutil.rmtree, session_dir, True)
 
-        # Remove tap streams, deltas history, activity heartbeat, and ignore_keys state from Redis
         tap_keys: list[str] = [
             deltas_list_key(session_id),
             ignore_keys_redis_key(session_id),
@@ -3231,6 +3613,72 @@ class SessionOrchestrator:
             tap_keys.append(key)
         if tap_keys:
             await self.redis.delete(*set(tap_keys))
+        return instance_ids
+
+    async def suspend_persistent_session(
+        self,
+        session_id: str,
+        *,
+        reason: str | None = None,
+    ) -> None:
+        session = await self.get_session(session_id)
+        if self.cred_service is not None:
+            await self.cred_service.revoke_for_session(session_id)
+            if session is not None and session.persistent_project_id:
+                await self.cred_service.revoke_for_project(session.persistent_project_id)
+        await self._teardown_session_runtime(
+            session_id,
+            session,
+            remove_ephemeral_images=False,
+        )
+        if session is not None:
+            lock = self._get_session_lock(session_id)
+            async with lock:
+                fresh = await self.get_session(session_id) or session
+                fresh.instances = [
+                    inst.model_copy(
+                        update={
+                            "status": "stopped",
+                            "container_id": None,
+                            "tap_container_id": None,
+                            "terminal_available": False,
+                        }
+                    )
+                    for inst in fresh.instances
+                ]
+                await self._save_session(fresh)
+        self._session_locks.pop(session_id, None)
+        self._session_overrides.pop(session_id, None)
+        self._session_env_overrides.pop(session_id, None)
+        self._session_tokens.pop(session_id, None)
+        self._upload_fingerprints.pop(session_id, None)
+        self._instance_secrets.pop(f"__session_{session_id}", None)
+        if session is not None:
+            note = reason or "Workspace suspended to free host RAM (/workspace files and terminal history preserved)."
+            for inst in session.instances:
+                await self.publish_log(
+                    session_id,
+                    inst.branch_name,
+                    f"[branchbox] {note}",
+                    default_service="branchbox",
+                )
+
+    async def delete_session(
+        self,
+        session_id: str,
+        *,
+        reason: str | None = None,
+    ) -> DeleteSessionResponse | None:
+        session = await self.get_session(session_id)
+        if self.cred_service is not None:
+            await self.cred_service.revoke_for_session(session_id)
+            if session is not None and session.persistent_project_id:
+                await self.cred_service.revoke_for_project(session.persistent_project_id)
+        await self._teardown_session_runtime(
+            session_id,
+            session,
+            remove_ephemeral_images=True,
+        )
 
         if session is None:
             return None
@@ -3324,6 +3772,7 @@ class SessionOrchestrator:
                     break
             if changed:
                 await self._save_session(session)
+                await self._notify_project_hook(session)
 
         if crashed_now:
             await cast(Awaitable[int], self.redis.srem(ACTIVE_INSTANCES_SET_KEY, instance_id))

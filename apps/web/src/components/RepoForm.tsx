@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch } from "../lib/auth-client";
+import { createGitProject, getGitHubLoginUrl } from "../lib/projects-client";
 import { FolderDropzone } from "./FolderDropzone";
 import {
   OverridesDraft,
@@ -28,6 +29,7 @@ import {
   BranchInfo,
   BranchesResponse,
   CompatibilityReport,
+  ProjectResponse,
   SandboxSession,
   readApiJson,
 } from "./types";
@@ -36,9 +38,28 @@ interface RepoFormProps {
   onSessionCreated: (session: SandboxSession) => void;
   beforeLaunch?: () => Promise<void>;
   compact?: boolean;
+  isGitHubSignedIn?: boolean;
+  githubOAuthEnabled?: boolean;
+  defaultWorkspaceMode?: "ephemeral" | "persistent";
+  lockWorkspaceMode?: boolean;
+  onProjectCreated?: (project: ProjectResponse) => void;
 }
 
-export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: RepoFormProps) {
+export function RepoForm({
+  onSessionCreated,
+  beforeLaunch,
+  compact = false,
+  isGitHubSignedIn = false,
+  githubOAuthEnabled = false,
+  defaultWorkspaceMode = "ephemeral",
+  lockWorkspaceMode = false,
+  onProjectCreated,
+}: RepoFormProps) {
+  const [workspaceMode, setWorkspaceMode] = useState<"ephemeral" | "persistent">(
+    defaultWorkspaceMode === "persistent" && (isGitHubSignedIn || lockWorkspaceMode)
+      ? "persistent"
+      : "ephemeral"
+  );
   const [repoUrl, setRepoUrl] = useState("");
   const [loadedRepoUrl, setLoadedRepoUrl] = useState<string | null>(null);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
@@ -237,6 +258,17 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
       if (beforeLaunch) {
         await beforeLaunch();
       }
+      if (workspaceMode === "persistent" && onProjectCreated) {
+        const project = await createGitProject({
+          repoUrl: loadedRepoUrl ?? repoUrl.trim(),
+          branch: baseBranch || "main",
+          overrides: serialized.overrides,
+          autoStart: true,
+        });
+        onProjectCreated(project);
+        return;
+      }
+
       const res = await apiFetch("/api/sessions", {
         method: "POST",
         headers: buildAuthHeaders(true),
@@ -286,6 +318,60 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
 
   return (
     <div className="flex flex-col gap-3">
+      {!lockWorkspaceMode && (isGitHubSignedIn || githubOAuthEnabled) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2">
+          <div className="inline-flex rounded-md border border-[#E5E7EB] bg-white p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode("ephemeral")}
+              className={`rounded px-2.5 py-1 font-medium transition-colors ${
+                workspaceMode === "ephemeral"
+                  ? "bg-[#111827] text-white"
+                  : "text-[#64748B] hover:text-[#111827]"
+              }`}
+            >
+              Quick Preview (ephemeral)
+            </button>
+            <button
+              type="button"
+              disabled={!isGitHubSignedIn}
+              onClick={() => {
+                setWorkspaceMode("persistent");
+                setCompareEnabled(false);
+                setShowThirdBranch(false);
+                setThirdBranch("");
+              }}
+              title={
+                isGitHubSignedIn
+                  ? "Save workspace files, tmux terminal state, and in-terminal Git config"
+                  : "Sign in with GitHub to save persistent workspaces"
+              }
+              className={`rounded px-2.5 py-1 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                workspaceMode === "persistent"
+                  ? "bg-[#0891B2] text-white"
+                  : "text-[#64748B] hover:text-[#111827]"
+              }`}
+            >
+              Persistent Workspace
+            </button>
+          </div>
+          {!isGitHubSignedIn && githubOAuthEnabled ? (
+            <a
+              href={getGitHubLoginUrl("/")}
+              className="text-[11px] font-medium text-[#0891B2] hover:underline"
+            >
+              Sign in with GitHub to enable persistent workspaces
+            </a>
+          ) : (
+            <span className="text-[11px] text-[#64748B]">
+              {workspaceMode === "persistent"
+                ? "Saves /workspace files, tmux history & Git push"
+                : "Fast isolated sandbox with idle TTL"}
+            </span>
+          )}
+        </div>
+      )}
+
       <form onSubmit={handleLaunch} className="flex flex-col gap-3">
       {/* Unified Command-Bar Input Card */}
       <div className="w-full overflow-hidden rounded-xl border border-[#E5E7EB] bg-[#FFFFFF] transition-colors duration-100 focus-within:border-[#0891B2] focus-within:ring-1 focus-within:ring-[#0891B2]">
@@ -513,7 +599,7 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
                 <span>{isInspecting ? "Inspecting..." : "Inspect Compatibility"}</span>
               </button>
 
-              {!compareEnabled && branches.length >= 2 && (
+              {workspaceMode !== "persistent" && !compareEnabled && branches.length >= 2 && (
                 <button
                   type="button"
                   onClick={handleEnableCompare}
@@ -560,7 +646,9 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
               ) : (
                 <>
                   <Play className="h-3.5 w-3.5" />
-                  Launch Sandbox
+                  {workspaceMode === "persistent"
+                    ? "Launch Persistent Workspace"
+                    : "Launch Sandbox"}
                 </>
               )}
             </button>
@@ -718,6 +806,8 @@ export function RepoForm({ onSessionCreated, beforeLaunch, compact = false }: Re
         onSessionCreated={onSessionCreated}
         beforeLaunch={beforeLaunch}
         compact={compact}
+        workspaceMode={workspaceMode}
+        onProjectCreated={onProjectCreated}
       />
     </div>
   );

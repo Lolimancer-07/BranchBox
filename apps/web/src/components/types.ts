@@ -208,6 +208,7 @@ export interface DetectedStack {
     | "go_mod"
     | "heuristic";
   languages: string[];
+  frameworks?: string[];
   has_mosquitto: boolean;
   has_c: boolean;
   has_go?: boolean;
@@ -305,6 +306,8 @@ export interface BranchInstance {
   project_name?: string | null;
   upload_file_count?: number | null;
   upload_size_bytes?: number | null;
+  persistent_project_id?: string | null;
+  workspace_volume_name?: string | null;
 }
 
 export interface SandboxSession {
@@ -314,6 +317,8 @@ export interface SandboxSession {
   project_name?: string | null;
   upload_file_count?: number | null;
   upload_size_bytes?: number | null;
+  persistent_project_id?: string | null;
+  workspace_volume_name?: string | null;
   repo_url: string;
   owner: string;
   repo_name: string;
@@ -543,6 +548,7 @@ export interface AuthConfigResponse {
   allow_insecure_local: boolean;
   passcode_enabled: boolean;
   preview_domain: string;
+  github_oauth_enabled?: boolean;
 }
 
 export interface AuthUserResponse {
@@ -552,6 +558,155 @@ export interface AuthUserResponse {
   scopes: string[];
   csrf_token: string;
   token?: string | null;
+  username?: string | null;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  email?: string | null;
+  auth_provider?: string | null;
+}
+
+export type WorkspaceStatus =
+  | "stopped"
+  | "starting"
+  | "running"
+  | "sleeping"
+  | "error";
+
+export interface ProjectResponse {
+  id: string;
+  name: string;
+  slug: string;
+  source_type: "git" | "upload";
+  repo_url?: string | null;
+  default_branch: string;
+  workspace_volume_name: string;
+  workspace_status: WorkspaceStatus | string;
+  active_session_id?: string | null;
+  preview_url?: string | null;
+  workspace_disk_mb?: number | null;
+  workspace_quota_mb?: number | null;
+  quota_warning?: boolean;
+  last_error?: string | null;
+  last_active_at?: string | null;
+  created_at: string;
+  settings?: Record<string, unknown> | null;
+  secret_count?: number;
+}
+
+export interface ProjectSecretItem {
+  id: string;
+  key: string;
+  masked_value: string;
+  updated_at: string;
+}
+
+export interface ProjectSecretsResponse {
+  project_id: string;
+  items: ProjectSecretItem[];
+}
+
+export interface DeleteProjectResponse {
+  project_id: string;
+  deleted?: boolean;
+  status?: string;
+}
+
+export interface GitStatusResponse {
+  project_id: string;
+  branch?: string | null;
+  upstream?: string | null;
+  ahead: number;
+  behind: number;
+  dirty: boolean;
+  modified_count: number;
+  untracked_count: number;
+  staged_count: number;
+  clean: boolean;
+}
+
+export type IdeLayoutMode = "preview" | "split" | "code";
+
+export type WorkspaceEntryType = "file" | "dir";
+
+export interface WorkspaceFileEntry {
+  name: string;
+  path: string;
+  type: WorkspaceEntryType;
+  size?: number | null;
+  mtime_ms?: number | null;
+  git_status?: string | null;
+  has_children?: boolean;
+  children?: WorkspaceFileEntry[] | null;
+}
+
+export interface WorkspaceTreeResponse {
+  project_id: string;
+  root_path: string;
+  entries: WorkspaceFileEntry[];
+  truncated: boolean;
+}
+
+export interface WorkspaceFileContentResponse {
+  project_id: string;
+  path: string;
+  content: string | null;
+  size: number;
+  mtime_ms: number;
+  is_binary: boolean;
+  language_hint: string;
+}
+
+export interface WorkspaceFileWriteResponse {
+  project_id: string;
+  path: string;
+  size: number;
+  mtime_ms: number;
+  language_hint: string;
+}
+
+export interface WorkspaceFileCreateResponse {
+  project_id: string;
+  path: string;
+  type: WorkspaceEntryType;
+  size: number;
+  mtime_ms?: number | null;
+}
+
+export interface WorkspaceFileRenameResponse {
+  project_id: string;
+  old_path: string;
+  new_path: string;
+  type: WorkspaceEntryType;
+}
+
+export interface WorkspaceFileDeleteResponse {
+  project_id: string;
+  path: string;
+  deleted: boolean;
+}
+
+export interface WorkspaceSearchMatch {
+  path: string;
+  line_number?: number | null;
+  line_text: string;
+  match_type: "filename" | "content";
+}
+
+export interface WorkspaceSearchResponse {
+  project_id: string;
+  query: string;
+  matches: WorkspaceSearchMatch[];
+  truncated: boolean;
+}
+
+export interface WorkspaceDiffResponse {
+  project_id: string;
+  path?: string | null;
+  is_git_repo: boolean;
+  diff: string;
+  original_content: string | null;
+  modified_content: string | null;
+  is_binary: boolean;
 }
 
 export interface WsTokenResponse {

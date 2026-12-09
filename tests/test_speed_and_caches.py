@@ -540,6 +540,65 @@ async def test_fast_clone_with_mirror_cache_and_cooldown(tmp_path: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_fast_clone_skips_fetch_when_remote_tip_is_unchanged(tmp_path: Any) -> None:
+    import subprocess
+
+    upstream = tmp_path / "upstream.git"
+    work = tmp_path / "upstream-work"
+    subprocess.run(["git", "init", "-b", "main", str(work)], check=True, stdout=subprocess.DEVNULL)
+    (work / "index.js").write_text("console.log('hi');\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "config", "user.email", "test@branchbox.dev"], check=True)
+    subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "clone", "--bare", str(work), str(upstream)], check=True, stderr=subprocess.DEVNULL)
+
+    cache_dir = tmp_path / "mirrors"
+    logs: list[str] = []
+
+    async def log_cb(line: str) -> None:
+        logs.append(line)
+
+    kwargs = {
+        "clone_url": f"file://{upstream}",
+        "branch": "main",
+        "cache_dir": cache_dir,
+        "owner_scope": "alice",
+        "log_cb": log_cb,
+        "fetch_cooldown_seconds": 0.0,
+    }
+    sha1, hit1 = await repo_cache.fast_clone_with_mirror_cache(
+        dest_dir=tmp_path / "dest1", **kwargs
+    )
+    assert hit1 is False
+
+    logs.clear()
+    sha2, hit2 = await repo_cache.fast_clone_with_mirror_cache(
+        dest_dir=tmp_path / "dest2", **kwargs
+    )
+    assert hit2 is True
+    assert sha2 == sha1
+    assert any("is current" in line for line in logs)
+    assert not any("Updating cached mirror" in line for line in logs)
+
+    (work / "index.js").write_text("console.log('updated');\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(work), "commit", "-m", "update"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    subprocess.run(["git", "-C", str(work), "push", str(upstream), "main"], check=True, stderr=subprocess.DEVNULL)
+
+    logs.clear()
+    sha3, _ = await repo_cache.fast_clone_with_mirror_cache(
+        dest_dir=tmp_path / "dest3", **kwargs
+    )
+    assert sha3 != sha1
+    assert any("Updating cached mirror" in line for line in logs)
+
+
+@pytest.mark.asyncio
 async def test_reaper_keeps_fresh_build_cache_images_until_ttl(fake_redis: Any, tmp_path: Any) -> None:
     from datetime import UTC, datetime
     from types import SimpleNamespace
@@ -1374,7 +1433,7 @@ def test_rendered_dockerfiles_have_syntax_header_and_persistent_cache_mounts(tmp
     assert py_df.splitlines()[0] == "# syntax=docker/dockerfile:1"
     assert "UV_LINK_MODE=copy" in py_df
     assert "UV_CACHE_DIR=/root/.cache/uv" in py_df
-    assert "PIP_NO_CACHE_DIR=0" in py_df
+    assert "PIP_NO_CACHE_DIR" not in py_df
     assert "--mount=type=cache,id=bb-uv,target=/root/.cache/uv" in py_df
     assert "--mount=type=cache,id=bb-pip,target=/root/.cache/pip" in py_df
     assert "rm -rf /var/lib/apt/lists/*" not in py_df
@@ -1383,12 +1442,15 @@ def test_rendered_dockerfiles_have_syntax_header_and_persistent_cache_mounts(tmp
     poly_dir = tmp_path / "poly"
     poly_dir.mkdir()
     (poly_dir / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (poly_dir / "plugin").mkdir()
+    (poly_dir / "plugin" / "pyproject.toml").write_text('[project]\nname = "plugin"\n', encoding="utf-8")
     poly_stack = DetectedStack(
         mode="polyglot_supervisor",
         has_python=True,
         has_node=True,
         node_package_manager="pnpm",
         python_requirements_files=["requirements.txt"],
+        python_editable_packages=["plugin"],
         apt_pkgs=["jq"],
         services=[
             ServiceSpec(name="api", cmd="uvicorn app:app --port 8000", port=8000, kind="python_web"),
@@ -1400,10 +1462,15 @@ def test_rendered_dockerfiles_have_syntax_header_and_persistent_cache_mounts(tmp
     prepare_polyglot_artifacts(poly_dir, poly_stack)
     poly_df = (poly_dir / ".branchbox" / "Dockerfile").read_text(encoding="utf-8")
     assert poly_df.splitlines()[0] == "# syntax=docker/dockerfile:1"
+    before_source, after_source = poly_df.split("COPY . /app", 1)
+    assert "for ppdir in /app /app/plugin;" in before_source
+    assert "for ppdir in /app;" in after_source
+    assert "for ppdir in /app /app/plugin;" not in after_source
+    assert after_source.count('--editable "/app/plugin"') == 1
     assert ")COPY " not in poly_df
     assert "COPY .branchbox/bb_pip_install.py /tmp/bb_pip_install.py" in poly_df.splitlines()
     assert "UV_LINK_MODE=copy" in poly_df
-    assert "PIP_NO_CACHE_DIR=0" in poly_df
+    assert "PIP_NO_CACHE_DIR" not in poly_df
     assert "--mount=type=cache,id=bb-uv,target=/root/.cache/uv" in poly_df
     assert "--mount=type=cache,id=bb-pnpm,target=/root/.local/share/pnpm/store" in poly_df
     assert "--mount=type=cache,id=bb-cargo-registry,target=/usr/local/cargo/registry" in poly_df
@@ -1441,7 +1508,7 @@ def test_rendered_dockerfiles_have_syntax_header_and_persistent_cache_mounts(tmp
                 "has_pyproject": True,
                 "pyproject_dirs": ["/app"],
             },
-            ["UV_LINK_MODE=copy", "PIP_NO_CACHE_DIR=0", "--mount=type=cache,id=bb-uv,target=/root/.cache/uv", "--mount=type=cache,id=bb-pip,target=/root/.cache/pip"],
+            ["UV_LINK_MODE=copy", "--mount=type=cache,id=bb-uv,target=/root/.cache/uv", "--mount=type=cache,id=bb-pip,target=/root/.cache/pip"],
         ),
     ):
         rendered = recipe_tmpl.render(**recipe_kwargs)
@@ -1492,7 +1559,7 @@ def test_bb_pip_install_sets_uv_copy_mode_and_falls_back_to_cached_pip(
     pip_cmd, pip_env = sub_calls[-1]
     assert pip_cmd[-1] == "legacy-pkg"
     assert "--no-cache-dir" not in pip_cmd
-    assert pip_env["PIP_NO_CACHE_DIR"] == "0"
+    assert "PIP_NO_CACHE_DIR" not in pip_env
     assert pip_env["PIP_CACHE_DIR"] == "/root/.cache/pip"
     out = capsys.readouterr().out
     assert "falling back to pip" in out
@@ -1872,6 +1939,44 @@ def test_fast_preview_mode_defaults_and_override_precedence(tmp_path: Any) -> No
     assert prod_stack.preview_mode == "production"
     prod_df = prepare_fast_standard_artifacts(next_repo, prod_stack, prod_stack.services[0].cmd).read_text(encoding="utf-8")
     assert "bb_node_build.mjs" in prod_df
+    assert "--strict" in prod_df
+
+    # 4b. Production --strict enforces strict failure without silent TS bypass
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        strict_dir = tmp_path / "strict-next-fail"
+        strict_dir.mkdir()
+        (strict_dir / "package.json").write_text(
+            json.dumps({"name": "strict-next", "dependencies": {"next": "15.1.0"}}),
+            encoding="utf-8",
+        )
+        (strict_dir / "next.config.mjs").write_text("export default {};\n", encoding="utf-8")
+        (strict_dir / "fail-build.mjs").write_text(
+            'console.error("error TS2322: strict error"); process.exit(1);\n',
+            encoding="utf-8",
+        )
+        helper_path = (
+            Path(__file__).resolve().parents[1]
+            / "apps"
+            / "orchestrator"
+            / "app"
+            / "templates"
+            / "bb_node_build.mjs"
+        )
+        strict_res = subprocess.run(
+            [node_bin, str(helper_path), "--dir", str(strict_dir), "--cmd", "node fail-build.mjs", "--strict"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert strict_res.returncode != 0
+        assert "strict production frontend build failed" in strict_res.stderr
+        assert "Next.js production fallback build succeeded" not in strict_res.stdout
 
     assert detect_stack(next_repo, overrides=SessionOverrides(build_cmd="pnpm build")).preview_mode == "production"
     assert detect_stack(next_repo, overrides=SessionOverrides(start_cmd="node server.js")).preview_mode == "production"
@@ -1996,7 +2101,8 @@ async def test_fast_preview_container_mounts_writable_dev_tmpfs_with_gvisor_ro(t
         secondary_urls={},
         public_env={},
     )
-    app_call, tap_call = created_calls[0], created_calls[1]
+    app_call = next(c for c in created_calls if c["labels"].get("branchbox.role") == "app")
+    tap_call = next(c for c in created_calls if c["labels"].get("branchbox.role") == "tap")
     assert app_call["runtime"] == "runsc"
     assert app_call["read_only"] is True
     assert app_call["cap_drop"] == ["ALL"]
@@ -2025,8 +2131,9 @@ async def test_fast_preview_container_mounts_writable_dev_tmpfs_with_gvisor_ro(t
         secondary_urls={},
         public_env={},
     )
-    prod_tmpfs = created_calls[0]["tmpfs"]
-    assert created_calls[0]["environment"]["BRANCHBOX_PREVIEW_MODE"] == "production"
+    prod_app = next(c for c in created_calls if c["labels"].get("branchbox.role") == "app")
+    prod_tmpfs = prod_app["tmpfs"]
+    assert prod_app["environment"]["BRANCHBOX_PREVIEW_MODE"] == "production"
     assert "/app/frontend/.next" not in prod_tmpfs
     assert "/app/frontend/.next/cache" in prod_tmpfs
 

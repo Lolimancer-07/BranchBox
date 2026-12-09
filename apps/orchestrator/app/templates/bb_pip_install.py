@@ -16,7 +16,8 @@ def _subprocess_env() -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("UV_CACHE_DIR", "/root/.cache/uv")
     env["UV_LINK_MODE"] = "copy"
-    env["PIP_NO_CACHE_DIR"] = "0"
+    # Even "0" disables pip caching. The prewarmed base sets this variable.
+    env.pop("PIP_NO_CACHE_DIR", None)
     env.setdefault("PIP_CACHE_DIR", "/root/.cache/pip")
     return env
 
@@ -206,6 +207,7 @@ def main() -> int:
     parser.add_argument("--files", nargs="*", default=[])
     parser.add_argument("--pkgs", nargs="*", default=[])
     parser.add_argument("--pyproject", default="")
+    parser.add_argument("--editable", default="")
     args = parser.parse_args()
 
     os.environ.setdefault("PIP_NO_INPUT", "1")
@@ -215,6 +217,10 @@ def main() -> int:
         install_packages(args.pkgs)
     if args.pyproject:
         install_from_pyproject(Path(args.pyproject))
+    if args.editable:
+        spec = ["--no-deps", "-e", args.editable]
+        if _run_uv_pip(spec) != 0 and _run_pip(["--no-build-isolation", *spec]) != 0:
+            return _run_pip(spec)
     return 0
 
 

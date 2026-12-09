@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 function parseArgs(argv) {
-  const out = { dir: "/app", cmd: "", altDir: "", altCmd: "" };
+  const out = { dir: "/app", cmd: "", altDir: "", altCmd: "", strict: false };
   for (let i = 0; i < argv.length; i += 1) {
     const k = argv[i];
     const v = argv[i + 1] ?? "";
@@ -19,6 +19,8 @@ function parseArgs(argv) {
     } else if (k === "--alt-cmd") {
       out.altCmd = v;
       i += 1;
+    } else if (k === "--strict") {
+      out.strict = true;
     }
   }
   return out;
@@ -193,7 +195,7 @@ if (args.altDir && args.altCmd) {
   ok = runCmd(args.dir, args.cmd, env) === 0;
 }
 
-if (!ok && isNextProject(args.dir) && args.cmd) {
+if (!ok && !args.strict && isNextProject(args.dir) && args.cmd) {
   ok = retryNextWithoutTypecheck(args.dir, args.cmd, env);
   if (ok) {
     console.log("[branchbox] Next.js production fallback build succeeded (.next/BUILD_ID ready)");
@@ -202,6 +204,10 @@ if (!ok && isNextProject(args.dir) && args.cmd) {
 
 if (!ok) {
   cleanPartialBuild(args.dir);
+  if (args.strict) {
+    console.error("[branchbox] ERROR: strict production frontend build failed");
+    process.exit(1);
+  }
   console.log("[branchbox] WARN: frontend build failed; falling back to dev/runtime server");
 }
 

@@ -1,6 +1,9 @@
+import fs from "node:fs";
+import path from "node:path";
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { BrandLogo, BrandMark } from "../components/BrandLogo";
 import { PreviewToolbar } from "../components/PreviewToolbar";
 import { BranchPreviewPane } from "../components/BranchPreviewPane";
 import {
@@ -95,6 +98,9 @@ describe("Workspace redesigned 2-bar chrome", () => {
     const onStop = vi.fn(async () => {});
     const onExit = vi.fn(async () => {});
     const onNewRepo = vi.fn();
+    const onRelaunchRepo = vi.fn(async () => {});
+    const onOpenRetryOverrides = vi.fn();
+    const onManualRefresh = vi.fn(async () => {});
     const onExtend = vi.fn(async () => {});
     const onReload = vi.fn();
     const onRestart = vi.fn(async () => {});
@@ -119,7 +125,9 @@ describe("Workspace redesigned 2-bar chrome", () => {
           onStopSession={onStop}
           onExitRepo={onExit}
           onOpenNewRepo={onNewRepo}
-          onManualRefresh={vi.fn(async () => {})}
+          onManualRefresh={onManualRefresh}
+          onOpenRetryOverrides={onOpenRetryOverrides}
+          onRelaunchRepo={onRelaunchRepo}
           isStopping={false}
           isExiting={false}
           isRefreshing={false}
@@ -139,9 +147,11 @@ describe("Workspace redesigned 2-bar chrome", () => {
       </>
     );
 
-    // Logo acts as Home (no separate Home button); no Terminal button in top chrome
+    // Logo acts as Home (no separate Home button); no standalone New Repo / Exit Repo / Terminal buttons in top bars
     expect(screen.getByTitle("Return to BranchBox Home")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Home$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^New Repo/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Exit Repo$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Terminal/i })).not.toBeInTheDocument();
 
     expect(screen.getByText("acme/uav-twin")).toBeInTheDocument();
@@ -160,30 +170,44 @@ describe("Workspace redesigned 2-bar chrome", () => {
     fireEvent.click(screen.getByLabelText("Restart branch container"));
     await waitFor(() => expect(onRestart).toHaveBeenCalledWith("main--app-sess1"));
 
-    // Overflow menu reveals New Repo and Exit Repo, and closes on Escape
+    // Overflow menu exposes Refresh Session, New Repo / Upload, Retry with Overrides, Relaunch Repo, and Exit Repo
     const menuTrigger = screen.getByLabelText("Session overflow menu");
     fireEvent.click(menuTrigger);
     expect(menuTrigger).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByRole("menuitem", { name: "New Repo" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Refresh Session" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "New Repo / Upload" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Retry with Overrides" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Relaunch Repo" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Exit Repo" })).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("menu", { name: "Session actions" })).not.toBeInTheDocument();
 
     fireEvent.click(menuTrigger);
-    fireEvent.click(screen.getByRole("menuitem", { name: "New Repo" }));
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("menu", { name: "Session actions" })).not.toBeInTheDocument();
+
+    fireEvent.click(menuTrigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "New Repo / Upload" }));
     expect(onNewRepo).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(menuTrigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Relaunch Repo" }));
+    await waitFor(() => expect(onRelaunchRepo).toHaveBeenCalledTimes(1));
 
     fireEvent.click(menuTrigger);
     fireEvent.click(screen.getByRole("menuitem", { name: "Exit Repo" }));
     await waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
   });
 
-  it("opens and dismisses RuntimeInspectorPopover cleanly with full telemetry sections", () => {
-    const inst = buildInstance();
+  it("opens and dismisses StackRuntimePopover cleanly with full telemetry sections, auto-heals, and TTL extend", async () => {
+    const onExtend = vi.fn(async () => {});
+    const inst = buildInstance({
+      auto_heals: ["Bypassed Next.js TypeScript check in fast-preview"],
+    });
     const sess = buildSession([inst]);
 
-    render(
+    const { rerender } = render(
       <PreviewToolbar
         session={sess}
         instances={[inst]}
@@ -192,23 +216,34 @@ describe("Workspace redesigned 2-bar chrome", () => {
         onReloadBranch={vi.fn()}
         onRestartBranch={vi.fn(async () => {})}
         restartingByBranch={{}}
-        onExtendSession={vi.fn(async () => {})}
+        onExtendSession={onExtend}
       />
     );
+
+    // No redundant Auto-healed badge outside popover in Row 2
+    expect(screen.queryByRole("button", { name: /^Auto-healed$/i })).not.toBeInTheDocument();
 
     const trigger = screen.getByTitle("Inspect Stack, Isolation & Timings");
     expect(trigger).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(trigger);
     expect(trigger).toHaveAttribute("aria-expanded", "true");
 
-    expect(screen.getByText("gVisor (runsc)")).toBeInTheDocument();
+    expect(await screen.findByText("gVisor (runsc)")).toBeInTheDocument();
     expect(screen.getByText(/Network isolated · Read-only root/)).toBeInTheDocument();
     expect(screen.getByText("3 GB · 2.0 vCPU")).toBeInTheDocument();
     expect(screen.getByText("fast-preview")).toBeInTheDocument();
     expect(screen.getByText("cfg:heuristic")).toBeInTheDocument();
     expect(screen.getByText("postgres")).toBeInTheDocument();
     expect(screen.getByText("redis")).toBeInTheDocument();
+    expect(screen.getByText("Auto-heal applied")).toBeInTheDocument();
+    expect(
+      screen.getByText("Bypassed Next.js TypeScript check in fast-preview")
+    ).toBeInTheDocument();
     expect(screen.getByText(/clone 3\.1s · build 4\.2s · total 8\.5s/)).toBeInTheDocument();
+
+    const popoverExtend = screen.getByRole("button", { name: "+15m" });
+    fireEvent.click(popoverExtend);
+    await waitFor(() => expect(onExtend).toHaveBeenCalledTimes(1));
 
     // Escape closes popover
     fireEvent.keyDown(window, { key: "Escape" });
@@ -220,6 +255,25 @@ describe("Workspace redesigned 2-bar chrome", () => {
     expect(screen.getByText("gVisor (runsc)")).toBeInTheDocument();
     fireEvent.mouseDown(document.body);
     expect(screen.queryByText("gVisor (runsc)")).not.toBeInTheDocument();
+
+    // Fallback Inspect runtime summary when stack languages/services are empty
+    const bareInst = buildInstance({
+      detected_stack: null,
+      services: [],
+    });
+    rerender(
+      <PreviewToolbar
+        session={buildSession([bareInst])}
+        instances={[bareInst]}
+        viewport="full"
+        onViewportChange={vi.fn()}
+        onReloadBranch={vi.fn()}
+        onRestartBranch={vi.fn(async () => {})}
+        restartingByBranch={{}}
+        onExtendSession={onExtend}
+      />
+    );
+    expect(screen.getByText("Inspect runtime")).toBeInTheDocument();
   });
 
   it("renders dual pane sub-headers and Row 1 synced viewport switcher in Compare Mode", () => {
@@ -417,5 +471,42 @@ describe("Workspace redesigned 2-bar chrome", () => {
 
     expect(screen.getByText("waiting on Traefik router")).toBeInTheDocument();
     expect(screen.queryByText("GET / 200 in 21ms")).not.toBeInTheDocument();
+  });
+
+  it("renders the Stitch Bracketed Branch logo mark and updated SVG favicon", () => {
+    const { container, rerender } = render(<BrandLogo />);
+    expect(screen.getByText("branchbox")).toHaveClass("tracking-[-0.03em]", "font-medium");
+
+    const svg = container.querySelector("svg");
+    expect(svg).toHaveAttribute("viewBox", "0 0 32 32");
+    expect(svg).toHaveAttribute("width", "20");
+    expect(svg).toHaveAttribute("height", "20");
+    expect(container.querySelector('path[d="M9.5 5H4.5V27H9.5"]')).toHaveAttribute(
+      "stroke",
+      "#111827"
+    );
+    expect(container.querySelector('circle[cx="20.5"][cy="10.5"]')).toHaveAttribute(
+      "fill",
+      "#0891B2"
+    );
+
+    rerender(<BrandMark size={16} variant="dark" />);
+    const compactSvg = container.querySelector("svg");
+    expect(compactSvg).toHaveAttribute("width", "16");
+    expect(container.querySelector('path[d="M9.5 5H4.5V27H9.5"]')).toHaveAttribute(
+      "stroke",
+      "#FFFFFF"
+    );
+    expect(container.querySelector('path[d="M9.5 5H4.5V27H9.5"]')).toHaveAttribute(
+      "stroke-width",
+      "3"
+    );
+
+    const iconSvg = fs.readFileSync(
+      path.resolve(__dirname, "../app/icon.svg"),
+      "utf-8"
+    );
+    expect(iconSvg).toContain('d="M9.5 5H4.5V27H9.5"');
+    expect(iconSvg).toContain('fill="#0891B2"');
   });
 });

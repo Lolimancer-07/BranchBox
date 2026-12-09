@@ -6,7 +6,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     PIP_DEFAULT_TIMEOUT=120 \
-    PIP_NO_CACHE_DIR=0 \
     PIP_CACHE_DIR=/root/.cache/pip \
     UV_CACHE_DIR=/root/.cache/uv \
     UV_LINK_MODE=copy \
@@ -194,17 +193,28 @@ RUN if [ -f /tmp/.bb_node_ignored_scripts ]; then \
 {% if stack.setup_cmd %}
 RUN cd {{ "/app" if stack.root_subdir == "." else "/app/" + stack.root_subdir }} && ({{ stack.setup_cmd }})
 {% endif %}
+COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
+RUN chmod 0755 /usr/local/bin/git-credential-branchbox
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
 RUN chmod +x /usr/local/bin/branchbox-entry.sh \
+    && rm -rf /app/.branchbox \
+    && if [ -f /app/.dockerignore ]; then \
+         if head -n 1 /app/.dockerignore | grep -qx '# branchbox-synthetic-dockerignore'; then \
+           rm -f /app/.dockerignore; \
+         elif grep -qx '# branchbox-augmented-dockerignore' /app/.dockerignore; then \
+           awk '/^# branchbox-augmented-dockerignore$/{exit} {print}' /app/.dockerignore > /tmp/.bb_orig_dockerignore && mv /tmp/.bb_orig_dockerignore /app/.dockerignore; \
+         fi; \
+       fi \
     && mkdir -p /app/data /opt/branchbox-seed \
     && for d in data instance uploads storage media; do \
          if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
        done
 
-{% if polyglot_pyproject_dirs %}
+{% set root_install_dirs = noneditable_pyproject_dirs | default(polyglot_pyproject_dirs) %}
+{% if root_install_dirs %}
 RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
     --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
-    for ppdir in {{ polyglot_pyproject_dirs | join(" ") }}; do \
+    for ppdir in {{ root_install_dirs | join(" ") }}; do \
       if [ -f "$ppdir/pyproject.toml" ]; then \
         {% if python_manifest_copy_lines is defined %}
         {% if stack.python_tool == "poetry" %}
@@ -222,7 +232,8 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
 
 {% for pkg in stack.python_editable_packages %}
 RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
-    pip install --no-build-isolation --no-deps -e /app/{{ pkg }} || pip install --no-deps -e /app/{{ pkg }}
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
+    python3 /tmp/bb_pip_install.py --editable "/app/{{ pkg }}"
 {% endfor %}
 
 {% for svc in stack.services %}
@@ -260,9 +271,9 @@ ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
     NEXT_PUBLIC_MQTT_WS_URL=${NEXT_PUBLIC_MQTT_WS_URL} \
     VITE_API_URL=${VITE_API_URL} \
     VITE_WS_URL=${VITE_WS_URL}
-COPY .branchbox/bb_node_build.mjs /tmp/bb_node_build.mjs
+COPY .branchbox/bb_node_build.mjs /opt/branchbox/bb_node_build.mjs
 RUN --mount=type=cache,id=bb-next-cache,target={{ node_dir }}/.next/cache \
-    node /tmp/bb_node_build.mjs --dir "{{ node_dir }}" --cmd "{{ node_build_cmd }}"{% if stack.node_is_monorepo and stack.node_root_has_build_script %} --alt-dir "{{ install_dir }}" --alt-cmd "{{ node_build_cmd }}"{% endif %}
+    node /opt/branchbox/bb_node_build.mjs --dir "{{ node_dir }}" --cmd "{{ node_build_cmd }}"{% if stack.node_is_monorepo and stack.node_root_has_build_script %} --alt-dir "{{ install_dir }}" --alt-cmd "{{ node_build_cmd }}"{% endif %}{% if stack.preview_mode == "production" %} --strict{% endif %}
 
 {% endif %}
 

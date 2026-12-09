@@ -29,7 +29,7 @@ function makeSession(instance: BranchInstance): SandboxSession {
 }
 
 describe("Plan 2 UI diagnostics, timings, overrides, and preflight", () => {
-  it("renders C8 diagnostics card, S0 timing chips, C2 backing pills, and triggers Retry with Overrides", () => {
+  it("renders C8 diagnostics card, S0 timing chips, C2 backing pills, and triggers Retry with Overrides", async () => {
     const onRetry = vi.fn();
     const instance: BranchInstance = {
       instance_id: "sess1-0",
@@ -90,7 +90,7 @@ describe("Plan 2 UI diagnostics, timings, overrides, and preflight", () => {
 
     fireEvent.click(screen.getByTitle("Inspect Stack, Isolation & Timings"));
 
-    expect(screen.getByText("cfg:branchbox_yml")).toBeInTheDocument();
+    expect(await screen.findByText("cfg:branchbox_yml")).toBeInTheDocument();
     expect(screen.getByText("postgres")).toBeInTheDocument();
     expect(screen.getByText("redis")).toBeInTheDocument();
     expect(screen.getByText("cache-hit")).toBeInTheDocument();
@@ -140,7 +140,7 @@ describe("Plan 2 UI diagnostics, timings, overrides, and preflight", () => {
     expect(screen.getByLabelText("JS/TS Preview Mode")).toBeInTheDocument();
   });
 
-  it("serializes JS/TS preview_mode override and displays fast-preview chip in RuntimeInspectorPopover", () => {
+  it("serializes JS/TS preview_mode override and displays fast-preview chip in RuntimeInspectorPopover", async () => {
     const fastDraft = createEmptyOverridesDraft({ preview_mode: "production" });
     expect(fastDraft.preview_mode).toBe("production");
     expect(serializeOverridesDraft(fastDraft).overrides).toEqual({ preview_mode: "production" });
@@ -192,7 +192,7 @@ describe("Plan 2 UI diagnostics, timings, overrides, and preflight", () => {
       </>
     );
     fireEvent.click(screen.getByTitle("Inspect Stack, Isolation & Timings"));
-    expect(screen.getByText("fast-preview")).toBeInTheDocument();
+    expect(await screen.findByText("fast-preview")).toBeInTheDocument();
   });
 });
 

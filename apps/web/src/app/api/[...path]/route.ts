@@ -10,7 +10,17 @@ type RouteContext = {
 async function handle(req: NextRequest, context: RouteContext) {
   const { path } = await context.params;
   const joined = path.map((seg) => encodeURIComponent(seg)).join("/");
-  return proxyToOrchestrator(req, `/api/${joined}`, { timeoutMs: 45_000 });
+  const isMultipartProjectUpload =
+    joined === "projects" &&
+    req.method === "POST" &&
+    (req.headers.get("content-type") ?? "").toLowerCase().includes("multipart/form-data");
+  return proxyToOrchestrator(
+    req,
+    `/api/${joined}`,
+    isMultipartProjectUpload
+      ? { timeoutMs: 300_000, streamBody: true }
+      : { timeoutMs: 45_000 }
+  );
 }
 
 export async function GET(req: NextRequest, context: RouteContext) {

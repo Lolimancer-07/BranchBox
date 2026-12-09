@@ -27,6 +27,14 @@ networks:
   branchbox-egress-net:
     name: branchbox-egress-net
     driver: bridge
+  branchbox-ws-egress:
+    name: ${WORKSPACE_EGRESS_NETWORK:-branchbox-ws-egress}
+    driver: bridge
+    internal: true
+  branchbox-db:
+    name: branchbox-db
+    driver: bridge
+    internal: true
 
 volumes:
   letsencrypt:
@@ -41,6 +49,8 @@ volumes:
     name: branchbox-buildkit-data
   registry-data:
     name: branchbox-registry-data
+  branchbox-pg-data:
+    name: branchbox-pg-data
 
 services:
   traefik:
@@ -119,6 +129,30 @@ services:
       retries: 10
       start_period: 5s
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: branchbox-postgres
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 512m
+    env_file:
+      - path: .env.prod
+        required: false
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-branchbox}
+      POSTGRES_USER: ${POSTGRES_USER:-branchbox}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in .env.prod}
+    volumes:
+      - branchbox-pg-data:/var/lib/postgresql/data
+    networks:
+      - branchbox-db
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-branchbox} -d $${POSTGRES_DB:-branchbox}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
   docker-proxy:
     build:
       context: ./apps/docker-proxy
@@ -153,6 +187,32 @@ services:
       EGRESS_PROXY_PORT: 3128
     networks:
       - branchbox-build-sandbox
+      - branchbox-egress-net
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',3128), timeout=3); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  workspace-egress-proxy:
+    build:
+      context: ./apps/build-egress-proxy
+      dockerfile: Dockerfile
+    container_name: branchbox-workspace-egress-proxy
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 128m
+    environment:
+      EGRESS_PROXY_HOST: 0.0.0.0
+      EGRESS_PROXY_PORT: 3128
+      EGRESS_PROXY_MODE: workspace
+      WORKSPACE_EGRESS_ALLOWLIST: ${WORKSPACE_EGRESS_ALLOWLIST:-github.com,api.github.com,objects.githubusercontent.com,gitlab.com,bitbucket.org,registry.npmjs.org,pypi.org,files.pythonhosted.org}
+    networks:
+      - branchbox-ws-egress
       - branchbox-egress-net
     dns:
       - 1.1.1.1
@@ -262,11 +322,15 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
       traefik:
         condition: service_healthy
       docker-proxy:
         condition: service_healthy
       build-worker:
+        condition: service_healthy
+      workspace-egress-proxy:
         condition: service_healthy
     env_file:
       - path: .env.prod
@@ -297,6 +361,17 @@ services:
       INTERNAL_PROBE_USE_HTTP: "true"
       REDIS_URL: redis://orchestrator:${REDIS_ORCHESTRATOR_PASSWORD:?REDIS_ORCHESTRATOR_PASSWORD is required in .env.prod}@redis:6379/0
       TAP_REDIS_URL: redis://tap:${REDIS_TAP_PASSWORD:?REDIS_TAP_PASSWORD is required in .env.prod}@redis:6379/0
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-branchbox}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in .env.prod}@postgres:5432/${POSTGRES_DB:-branchbox}}
+      BRANCHBOX_ENCRYPTION_KEY: ${BRANCHBOX_ENCRYPTION_KEY:-}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_APP_PRIVATE_KEY_B64: ${GITHUB_APP_PRIVATE_KEY_B64:-}
+      GITHUB_OAUTH_REDIRECT_URI: ${GITHUB_OAUTH_REDIRECT_URI:-}
+      MAX_PROJECTS_PER_USER: ${MAX_PROJECTS_PER_USER:-5}
+      MAX_RUNNING_WORKSPACES_PER_USER: ${MAX_RUNNING_WORKSPACES_PER_USER:-2}
+      WORKSPACE_IDLE_SLEEP_MINUTES: ${WORKSPACE_IDLE_SLEEP_MINUTES:-20}
+      WORKSPACE_QUOTA_MB: ${WORKSPACE_QUOTA_MB:-1024}
       LARGE_MEM_LIMIT: ${LARGE_MEM_LIMIT:-2g}
       POLYGLOT_ML_MEM_LIMIT: ${POLYGLOT_ML_MEM_LIMIT:-3g}
       SANDBOX_NANO_CPUS: ${SANDBOX_NANO_CPUS:-1000000000}
@@ -319,7 +394,7 @@ services:
       GIT_MIRROR_CACHE_ENABLED: ${GIT_MIRROR_CACHE_ENABLED:-true}
       GIT_MIRROR_CACHE_DIR: ${GIT_MIRROR_CACHE_DIR:-/tmp/branchbox-git-cache}
       GIT_MIRROR_TTL_SECONDS: ${GIT_MIRROR_TTL_SECONDS:-3600}
-      GIT_MIRROR_FETCH_COOLDOWN_SECONDS: ${GIT_MIRROR_FETCH_COOLDOWN_SECONDS:-0}
+      GIT_MIRROR_FETCH_COOLDOWN_SECONDS: ${GIT_MIRROR_FETCH_COOLDOWN_SECONDS:-10}
       CACHE_IMAGE_TTL_SECONDS: ${CACHE_IMAGE_TTL_SECONDS:-1800}
       PREFLIGHT_CACHE_TTL_SECONDS: ${PREFLIGHT_CACHE_TTL_SECONDS:-600}
       BUILD_LOCK_TTL_SECONDS: ${BUILD_LOCK_TTL_SECONDS:-900}
@@ -334,12 +409,16 @@ services:
       HEALTH_CACHE_TTL_SECONDS: ${HEALTH_CACHE_TTL_SECONDS:-2}
       BRANCHBOX_TAP_EDGE_NETWORK: ${BRANCHBOX_TAP_EDGE_NETWORK:-branchbox-tap-edge}
       BRANCHBOX_TAP_REDIS_NETWORK: ${BRANCHBOX_TAP_REDIS_NETWORK:-branchbox-tap-redis}
+      WORKSPACE_EGRESS_NETWORK: ${WORKSPACE_EGRESS_NETWORK:-branchbox-ws-egress}
+      WORKSPACE_EGRESS_PROXY_URL: ${WORKSPACE_EGRESS_PROXY_URL:-http://workspace-egress-proxy:3128}
     volumes:
       - sandbox-work:/tmp/branchbox-sandboxes
       - snapshot-data:/data
     networks:
       - branchbox-net
       - branchbox-build-ctrl
+      - branchbox-ws-egress
+      - branchbox-db
     dns:
       - 1.1.1.1
       - 8.8.8.8

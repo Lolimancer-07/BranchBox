@@ -126,7 +126,7 @@ class Settings(BaseSettings):
     )
     git_mirror_ttl_seconds: int = Field(default=3600, ge=60, alias="GIT_MIRROR_TTL_SECONDS")
     git_mirror_fetch_cooldown_seconds: float = Field(
-        default=0.0,
+        default=10.0,
         ge=0.0,
         alias="GIT_MIRROR_FETCH_COOLDOWN_SECONDS",
     )
@@ -274,6 +274,34 @@ class Settings(BaseSettings):
     snapshot_max_per_user: int = Field(default=50, ge=1, alias="SNAPSHOT_MAX_PER_USER")
     demo_presets_json: str = Field(default="", alias="DEMO_PRESETS_JSON")
 
+    # PostgreSQL persistence, encrypted secrets & GitHub App OAuth (Track 2)
+    database_url: str = Field(default="", alias="DATABASE_URL")
+    branchbox_encryption_key: str = Field(default="", alias="BRANCHBOX_ENCRYPTION_KEY")
+    github_app_id: str = Field(default="", alias="GITHUB_APP_ID")
+    github_client_id: str = Field(default="", alias="GITHUB_CLIENT_ID")
+    github_client_secret: str = Field(default="", alias="GITHUB_CLIENT_SECRET")
+    github_app_private_key_b64: str = Field(default="", alias="GITHUB_APP_PRIVATE_KEY_B64")
+    github_oauth_redirect_uri: str = Field(default="", alias="GITHUB_OAUTH_REDIRECT_URI")
+    github_oauth_post_login_redirect: str = Field(default="/", alias="GITHUB_OAUTH_POST_LOGIN_REDIRECT")
+    github_oauth_base_url: str = Field(default="https://github.com/login/oauth", alias="GITHUB_OAUTH_BASE_URL")
+    github_api_base_url: str = Field(default="https://api.github.com", alias="GITHUB_API_BASE_URL")
+    max_projects_per_user: int = Field(default=5, ge=1, le=100, alias="MAX_PROJECTS_PER_USER")
+    max_running_workspaces_per_user: int = Field(
+        default=2, ge=1, le=20, alias="MAX_RUNNING_WORKSPACES_PER_USER"
+    )
+    workspace_idle_sleep_minutes: int = Field(default=20, ge=1, le=1440, alias="WORKSPACE_IDLE_SLEEP_MINUTES")
+    workspace_quota_mb: int = Field(default=1024, ge=64, le=51200, alias="WORKSPACE_QUOTA_MB")
+    workspace_egress_network: str = Field(default="branchbox-ws-egress", alias="WORKSPACE_EGRESS_NETWORK")
+    workspace_egress_proxy_url: str = Field(
+        default="http://workspace-egress-proxy:3128",
+        alias="WORKSPACE_EGRESS_PROXY_URL",
+    )
+    workspace_cred_url: str = Field(
+        default="http://orchestrator:8000/internal/git-credentials",
+        alias="WORKSPACE_CRED_URL",
+    )
+    workspace_cred_ttl_seconds: int = Field(default=86400, ge=300, alias="WORKSPACE_CRED_TTL_SECONDS")
+
     # Redis (control-plane + restricted tap credentials)
     redis_url: str = Field(default="redis://redis:6379/0", alias="REDIS_URL")
     tap_redis_url: str = Field(default="", alias="TAP_REDIS_URL")
@@ -370,6 +398,14 @@ class Settings(BaseSettings):
         if self.public_scheme == "https" and self.traefik_proxy_url.strip() == "http://traefik:80":
             self.traefik_proxy_url = "https://traefik:443"
 
+        if self.branchbox_encryption_key.strip():
+            from app.services.crypto_service import normalize_fernet_key
+
+            normalize_fernet_key(self.branchbox_encryption_key)
+
+        if self.public_scheme == "https" and self.github_oauth_enabled and not self.branchbox_encryption_key.strip():
+            raise ValueError("BRANCHBOX_ENCRYPTION_KEY is required when GitHub OAuth is enabled in HTTPS mode.")
+
         if self.sandbox_base_dir.exists() and not os.access(self.sandbox_base_dir, os.W_OK):
             self.sandbox_base_dir = Path("/tmp/branchbox-work")
         return self
@@ -377,6 +413,28 @@ class Settings(BaseSettings):
     @property
     def effective_auth_secret(self) -> str:
         return self.auth_secret.strip() or self._generated_ephemeral_secret
+
+    @property
+    def github_oauth_enabled(self) -> bool:
+        return bool(self.github_client_id.strip() and self.github_client_secret.strip())
+
+    @property
+    def effective_database_url(self) -> str:
+        raw = self.database_url.strip()
+        if raw:
+            return raw
+        db_dir = self.snapshot_db_path.parent
+        return f"sqlite+aiosqlite:///{db_dir / 'branchbox_accounts.db'}"
+
+    @property
+    def effective_github_oauth_redirect_uri(self) -> str:
+        explicit = self.github_oauth_redirect_uri.strip()
+        if explicit:
+            return explicit
+        origin = self.public_origin
+        if self.public_scheme == "http" and origin == "http://localtest.me":
+            origin = "http://branchbox.localtest.me"
+        return f"{origin}/api/auth/github/callback"
 
     @property
     def ws_scheme(self) -> str:

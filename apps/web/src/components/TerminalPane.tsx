@@ -10,6 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { requestWsToken } from "../lib/auth-client";
+import { copyTextToClipboard, extractXtermBufferText } from "../lib/clipboard";
 import { getApiWsBase } from "./types";
 
 export interface TerminalPaneProps {
@@ -43,14 +44,40 @@ export function TerminalPane({
   const wsRef = useRef<WebSocket | null>(null);
 
   const [connStatus, setConnStatus] = useState<ConnStatus>("connecting");
+  const termMountKey = `${sessionId}:${instanceId ?? ""}:${branchName ?? ""}`;
+  const [termReadyKey, setTermReadyKey] = useState<string | null>(null);
+  const termReady = termReadyKey === termMountKey;
   const [reconnectKey, setReconnectKey] = useState(0);
-  const [copiedHint, setCopiedHint] = useState(false);
+  const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
+  const [hasSelection, setHasSelection] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptsRef = useRef(0);
+
+  const flashCopied = (label: string) => {
+    if (copiedTimerRef.current) {
+      clearTimeout(copiedTimerRef.current);
+    }
+    setCopiedLabel(label);
+    copiedTimerRef.current = setTimeout(() => {
+      setCopiedLabel(null);
+      copiedTimerRef.current = null;
+    }, 1500);
+  };
 
   useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  // 1. Mount xterm.js once per branch/session so scrollback survives transient reconnects (e.g. tmux re-attach).
+  useEffect(() => {
     let isDisposed = false;
-    let ws: WebSocket | null = null;
     let resizeObserver: ResizeObserver | null = null;
     let dataDisposable: { dispose: () => void } | null = null;
+    let selectionDisposable: { dispose: () => void } | null = null;
 
     const setupTerminal = async () => {
       if (!containerRef.current) return;
@@ -72,7 +99,7 @@ export function TerminalPane({
           "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Menlo, Monaco, 'Courier New', monospace",
         letterSpacing: 0,
         lineHeight: 1.25,
-        scrollback: 5000,
+        scrollback: 10000,
         convertEol: true,
         theme: {
           background: "#FFFFFF",
@@ -111,18 +138,154 @@ export function TerminalPane({
 
       termRef.current = term;
       fitAddonRef.current = fitAddon;
+      setTermReadyKey(termMountKey);
+      setHasSelection(Boolean(term.hasSelection?.()));
 
+      if (typeof term.onSelectionChange === "function") {
+        selectionDisposable = term.onSelectionChange(() => {
+          if (!isDisposed) {
+            setHasSelection(Boolean(term.hasSelection?.()));
+          }
+        });
+      }
+
+      if (typeof term.attachCustomKeyEventHandler === "function") {
+        term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+          if (ev.type !== "keydown") return true;
+          const key = ev.key.toLowerCase();
+          const hasSel = Boolean(term.hasSelection?.());
+
+          // Ctrl+Shift+C / Cmd+Shift+C copies selection, or the full buffer when nothing is selected.
+          if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && !ev.altKey && key === "c") {
+            const text = hasSel
+              ? term.getSelection?.() ?? ""
+              : extractXtermBufferText(term);
+            if (text) {
+              void copyTextToClipboard(text).then((ok) => {
+                if (ok) flashCopied(hasSel ? "Copied" : "Copied All");
+              });
+            }
+            return false;
+          }
+
+          // Ctrl+C copies when text is selected; otherwise passes ^C interrupt through to PTY.
+          if (ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey && key === "c" && hasSel) {
+            const text = term.getSelection?.() ?? "";
+            if (text) {
+              void copyTextToClipboard(text).then((ok) => {
+                if (ok) flashCopied("Copied");
+              });
+            }
+            return false;
+          }
+
+          // Cmd+C on macOS copies selection or full terminal buffer.
+          if (ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey && key === "c") {
+            const text = hasSel
+              ? term.getSelection?.() ?? ""
+              : extractXtermBufferText(term);
+            if (text) {
+              void copyTextToClipboard(text).then((ok) => {
+                if (ok) flashCopied(hasSel ? "Copied" : "Copied All");
+              });
+            }
+            return false;
+          }
+
+          // Ctrl+Shift+A or Cmd+A selects all terminal scrollback + viewport text.
+          if (
+            ((ev.ctrlKey && ev.shiftKey && !ev.metaKey) ||
+              (ev.metaKey && !ev.ctrlKey && !ev.shiftKey)) &&
+            !ev.altKey &&
+            key === "a"
+          ) {
+            term.selectAll?.();
+            return false;
+          }
+
+          return true;
+        });
+      }
+
+      // Pipe terminal keyboard input into current WebSocket
+      dataDisposable = term.onData((data) => {
+        const activeWs = wsRef.current;
+        if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+          activeWs.send(data);
+        }
+      });
+
+      // Observe size changes of container
+      if (typeof ResizeObserver !== "undefined" && containerRef.current) {
+        resizeObserver = new ResizeObserver(() => {
+          if (isDisposed) return;
+          try {
+            fitAddon.fit();
+            const activeWs = wsRef.current;
+            if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+              activeWs.send(
+                JSON.stringify({
+                  type: "resize",
+                  cols: term.cols,
+                  rows: term.rows,
+                })
+              );
+            }
+          } catch {}
+        });
+        resizeObserver.observe(containerRef.current);
+      }
+    };
+
+    void setupTerminal();
+
+    return () => {
+      isDisposed = true;
+      if (dataDisposable) {
+        try {
+          dataDisposable.dispose();
+        } catch {}
+        dataDisposable = null;
+      }
+      if (selectionDisposable) {
+        try {
+          selectionDisposable.dispose();
+        } catch {}
+        selectionDisposable = null;
+      }
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+      }
+      if (termRef.current) {
+        try {
+          termRef.current.dispose();
+        } catch {}
+        termRef.current = null;
+      }
+      fitAddonRef.current = null;
+    };
+  }, [sessionId, instanceId, branchName, termMountKey]);
+
+  // 2. Manage WebSocket transport & auto-reconnect independently of xterm instance lifecycle.
+  useEffect(() => {
+    if (!termReady || !termRef.current) return;
+
+    let wsDisposed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    const term = termRef.current;
+    const fitAddon = fitAddonRef.current;
+
+    const connectWs = async () => {
       const isTermReady = terminalAvailable ?? (Boolean(containerId) || status === "running");
       if (!isTermReady) {
         setConnStatus("disconnected");
-        term.writeln("\r\n\x1b[33m[terminal] Sandbox container is not running.\x1b[0m");
         return;
       }
 
       const wsToken = await requestWsToken(sessionId, ["terminal"]);
-      if (isDisposed) return;
+      if (wsDisposed) return;
 
-      // Construct WebSocket URL
       const wsBase = getApiWsBase();
       const params = new URLSearchParams();
       if (instanceId) params.set("instance_id", instanceId);
@@ -138,11 +301,11 @@ export function TerminalPane({
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (isDisposed) return;
+        if (wsDisposed) return;
+        reconnectAttemptsRef.current = 0;
         setConnStatus("connected");
-        // Send initial dimensions
         try {
-          fitAddon.fit();
+          fitAddon?.fit();
           ws?.send(
             JSON.stringify({
               type: "resize",
@@ -154,77 +317,53 @@ export function TerminalPane({
       };
 
       ws.onmessage = (event) => {
-        if (isDisposed) return;
-        term.write(event.data);
+        if (wsDisposed) return;
+        if (typeof event.data === "string") {
+          term.write(event.data);
+        }
       };
 
       ws.onerror = () => {
-        if (isDisposed) return;
+        if (wsDisposed) return;
         setConnStatus("error");
       };
 
       ws.onclose = () => {
-        if (isDisposed) return;
+        if (wsDisposed) return;
         setConnStatus("disconnected");
-      };
-
-      // Pipe terminal keyboard input into WebSocket
-      dataDisposable = term.onData((data) => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(data);
+        const containerActive = status === "running" || status === "starting";
+        if (containerActive && isTermReady && reconnectAttemptsRef.current < 4) {
+          const delayMs = Math.min(8_000, 1_000 * Math.pow(2, reconnectAttemptsRef.current));
+          reconnectAttemptsRef.current += 1;
+          reconnectTimer = setTimeout(() => {
+            if (!wsDisposed) {
+              setReconnectKey((k) => k + 1);
+            }
+          }, delayMs);
         }
-      });
-
-      // Observe size changes of container
-      resizeObserver = new ResizeObserver(() => {
-        if (isDisposed) return;
-        try {
-          fitAddon.fit();
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: "resize",
-                cols: term.cols,
-                rows: term.rows,
-              })
-            );
-          }
-        } catch {}
-      });
-
-      if (containerRef.current) {
-        resizeObserver.observe(containerRef.current);
-      }
+      };
     };
 
-    void setupTerminal();
+    void connectWs();
 
     return () => {
-      isDisposed = true;
-      if (dataDisposable) {
-        try {
-          dataDisposable.dispose();
-        } catch {}
-        dataDisposable = null;
-      }
-      if (resizeObserver) {
-        resizeObserver.disconnect();
+      wsDisposed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
       }
       if (ws) {
         ws.close();
       }
-      if (termRef.current) {
-        try {
-          termRef.current.dispose();
-        } catch {}
-        termRef.current = null;
+      if (wsRef.current === ws) {
+        wsRef.current = null;
       }
     };
-  }, [sessionId, instanceId, branchName, containerId, terminalAvailable, status, reconnectKey]);
+  }, [termReady, sessionId, instanceId, branchName, containerId, terminalAvailable, status, reconnectKey]);
 
   const handleClear = () => {
     if (termRef.current) {
       termRef.current.clear();
+      setHasSelection(false);
     }
   };
 
@@ -232,13 +371,27 @@ export function TerminalPane({
     setReconnectKey((k) => k + 1);
   };
 
-  const handleCopySelection = () => {
-    if (termRef.current && termRef.current.hasSelection()) {
-      const text = termRef.current.getSelection();
-      navigator.clipboard.writeText(text);
-      setCopiedHint(true);
-      setTimeout(() => setCopiedHint(false), 1500);
+  const handleCopySelection = async () => {
+    const term = termRef.current;
+    if (!term || !term.hasSelection?.()) return;
+    const text = term.getSelection?.() ?? "";
+    if (!text) return;
+    if (await copyTextToClipboard(text)) {
+      flashCopied("Copied");
     }
+    term.focus?.();
+  };
+
+  const handleCopyAll = async () => {
+    const term = termRef.current;
+    if (!term) return;
+    const text = extractXtermBufferText(term);
+    if (!text) return;
+    const lineCount = text.split("\n").length;
+    if (await copyTextToClipboard(text)) {
+      flashCopied(`Copied ${lineCount}`);
+    }
+    term.focus?.();
   };
 
   return (
@@ -284,14 +437,40 @@ export function TerminalPane({
         </div>
 
         <div className="flex items-center gap-1">
+          {hasSelection && (
+            <button
+              type="button"
+              onClick={() => void handleCopySelection()}
+              title="Copy selected terminal output (Ctrl+Shift+C)"
+              aria-label="Copy selected terminal output"
+              className="inline-flex items-center gap-1 rounded border border-[#A5F3FC] bg-[#ECFEFF] px-1.5 py-0.5 text-[10.5px] font-medium text-[#0E7490] transition-colors hover:bg-[#CFFAFE]"
+            >
+              {copiedLabel === "Copied" ? (
+                <Check className="h-3 w-3 text-[#10B981]" />
+              ) : (
+                <Copy className="h-3 w-3" />
+              )}
+              <span className="hidden sm:inline">
+                {copiedLabel === "Copied" ? "Copied" : "Copy Sel"}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={handleCopySelection}
-            title="Copy selection"
+            onClick={() => void handleCopyAll()}
+            title="Copy all terminal scrollback & output (Ctrl+Shift+C when unselected)"
+            aria-label="Copy all terminal output"
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-[#52525B] transition-colors hover:bg-[#E4E4E7] hover:text-[#18181B]"
           >
-            {copiedHint ? <Check className="h-3 w-3 text-[#10B981]" /> : <Copy className="h-3 w-3" />}
-            <span className="hidden sm:inline">{copiedHint ? "Copied" : "Copy"}</span>
+            {copiedLabel && copiedLabel !== "Copied" ? (
+              <Check className="h-3 w-3 text-[#10B981]" />
+            ) : (
+              <Copy className="h-3 w-3" />
+            )}
+            <span className="hidden sm:inline">
+              {copiedLabel && copiedLabel !== "Copied" ? copiedLabel : "Copy All"}
+            </span>
           </button>
 
           <button

@@ -17,21 +17,34 @@ import {
   LogOut,
   MoreHorizontal,
   Play,
+  Bookmark,
+  FolderGit2,
+  KeyRound,
+  Moon,
   RefreshCw,
+  RotateCcw,
   Rows2,
-  Settings,
+  SlidersHorizontal,
 } from "lucide-react";
 import { useDismissible } from "../hooks/useDismissible";
 import { ViewMode } from "../hooks/useSessionWorkspace";
+import { isGitHubAccountUser } from "../lib/projects-client";
 import {
   ViewportMode,
   formatRemaining,
   isAtMaxTtlCap,
 } from "../lib/workspace-format";
+import AccountMenu from "./AccountMenu";
 import { BrandLogo } from "./BrandLogo";
 import { ShareSnapshotButton } from "./ShareSnapshotButton";
 import { ViewportSwitcher } from "./ViewportSwitcher";
-import { SandboxSession, SessionAggregateStatus } from "./types";
+import {
+  AuthConfigResponse,
+  AuthUserResponse,
+  ProjectResponse,
+  SandboxSession,
+  SessionAggregateStatus,
+} from "./types";
 
 interface WorkspaceTopBarProps {
   sessionId: string;
@@ -52,6 +65,8 @@ interface WorkspaceTopBarProps {
   onOpenNewRepo: () => void;
   onManualRefresh: () => Promise<void>;
   onOpenRetryOverrides?: () => void;
+  onRelaunchRepo?: () => Promise<void>;
+  isRelaunching?: boolean;
   isStopping: boolean;
   isExiting: boolean;
   isRefreshing: boolean;
@@ -60,6 +75,15 @@ interface WorkspaceTopBarProps {
   onViewportChange: (mode: ViewportMode) => void;
   splitOrientation?: "horizontal" | "vertical";
   onToggleSplitOrientation?: () => void;
+  user?: AuthUserResponse | null;
+  authConfig?: AuthConfigResponse | null;
+  onLogout?: () => Promise<void> | void;
+  project?: ProjectResponse | null;
+  onOpenSecrets?: () => void;
+  onSleepProject?: () => Promise<void> | void;
+  isPuttingToSleep?: boolean;
+  onSaveAsPersistentProject?: () => Promise<void> | void;
+  isSavingPersistentProject?: boolean;
 }
 
 function getSessionStatusPillMeta(status: SessionAggregateStatus): {
@@ -127,6 +151,8 @@ export function WorkspaceTopBar({
   onOpenNewRepo,
   onManualRefresh,
   onOpenRetryOverrides,
+  onRelaunchRepo,
+  isRelaunching = false,
   isStopping,
   isExiting,
   isRefreshing,
@@ -135,6 +161,15 @@ export function WorkspaceTopBar({
   onViewportChange,
   splitOrientation = "horizontal",
   onToggleSplitOrientation,
+  user,
+  authConfig,
+  onLogout,
+  project,
+  onOpenSecrets,
+  onSleepProject,
+  isPuttingToSleep = false,
+  onSaveAsPersistentProject,
+  isSavingPersistentProject = false,
 }: WorkspaceTopBarProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [isExtending, setIsExtending] = useState(false);
@@ -262,7 +297,7 @@ export function WorkspaceTopBar({
             {isMultiBranch && compareDisplayBranch ? (
               <span
                 role="status"
-                className="inline-flex h-6 max-w-[240px] shrink-0 items-center gap-2 rounded-md border border-[#E5E7EB] bg-[#F8FAFC] px-2"
+                className={`inline-flex h-6 max-w-[290px] shrink-0 items-center gap-2 rounded-md border px-2 ${statusMeta.pillClass}`}
               >
                 <span className="truncate font-mono text-[12px] font-medium text-[#111827]">
                   {session.base_branch}
@@ -276,6 +311,10 @@ export function WorkspaceTopBar({
                     +{session.instances.length - 2}
                   </span>
                 )}
+                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`} aria-hidden="true" />
+                <span className={`hidden text-[11px] font-medium sm:inline ${statusMeta.textClass}`}>
+                  {statusMeta.label}
+                </span>
               </span>
             ) : (
               <span
@@ -462,11 +501,21 @@ export function WorkspaceTopBar({
             onClick={() => void onStopSession()}
             disabled={isStopping || isExiting}
             title="Stop sandbox containers"
-            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-3 text-[13px] font-medium text-[#111827] transition-colors duration-100 hover:border-[#CBD5E1] hover:bg-[#F8FAFC] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2] disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-3 text-[13px] font-medium text-[#111827] transition-colors duration-100 hover:border-[#FCA5A5] hover:bg-[#FEF2F2]/60 hover:text-[#DC2626] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2] disabled:cursor-not-allowed disabled:opacity-50"
           >
             <CircleStop className="h-4 w-4 text-[#DC2626]" aria-hidden="true" />
             <span>{isStopping ? "Stopping..." : "Stop"}</span>
           </button>
+        )}
+
+        {user !== undefined && (
+          <AccountMenu
+            user={user}
+            authConfig={authConfig}
+            onLogout={onLogout}
+            compact
+            showDashboardLink={false}
+          />
         )}
 
         {/* Overflow Menu */}
@@ -491,36 +540,8 @@ export function WorkspaceTopBar({
             <div
               role="menu"
               aria-label="Session actions"
-              className="absolute right-0 top-full z-50 mt-1 w-48 rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] py-1 shadow-sm"
+              className="absolute right-0 top-full z-50 mt-1 w-52 rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] py-1 shadow-sm"
             >
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onOpenNewRepo();
-                }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium text-[#111827] transition-colors hover:bg-[#F1F5F9]"
-              >
-                <FolderPlus className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
-                <span>New Repo</span>
-              </button>
-
-              {onOpenRetryOverrides && session && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onOpenRetryOverrides();
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium text-[#111827] transition-colors hover:bg-[#F1F5F9]"
-                >
-                  <Settings className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
-                  <span>Settings &amp; Overrides</span>
-                </button>
-              )}
-
               <button
                 type="button"
                 role="menuitem"
@@ -537,8 +558,57 @@ export function WorkspaceTopBar({
                   }`}
                   aria-hidden="true"
                 />
-                <span>Refresh Status</span>
+                <span>Refresh Session</span>
               </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenNewRepo();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium text-[#111827] transition-colors hover:bg-[#F1F5F9]"
+              >
+                <FolderPlus className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
+                <span>New Repo / Upload</span>
+              </button>
+
+              {onOpenRetryOverrides && session && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenRetryOverrides();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium text-[#111827] transition-colors hover:bg-[#F1F5F9]"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
+                  <span>Retry with Overrides</span>
+                </button>
+              )}
+
+              {onRelaunchRepo && session && !isUploadSession && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isRelaunching}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void onRelaunchRepo();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium text-[#111827] transition-colors hover:bg-[#F1F5F9] disabled:opacity-50"
+                >
+                  <RotateCcw
+                    className={`h-3.5 w-3.5 text-[#64748B] ${
+                      isRelaunching ? "animate-spin text-[#0891B2]" : ""
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>{isRelaunching ? "Relaunching..." : "Relaunch Repo"}</span>
+                </button>
+              )}
 
               {isMultiBranch && onToggleSplitOrientation && (
                 <button
@@ -606,6 +676,72 @@ export function WorkspaceTopBar({
               )}
 
               <div className="my-1 border-t border-[#E5E7EB]" aria-hidden="true" />
+
+              {user !== undefined && (
+                <Link
+                  href="/dashboard"
+                  role="menuitem"
+                  onClick={() => setMenuOpen(false)}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium text-[#111827] transition-colors hover:bg-[#F1F5F9]"
+                >
+                  <FolderGit2 className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
+                  <span>My Projects</span>
+                </Link>
+              )}
+
+              {project && onOpenSecrets && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenSecrets();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium text-[#111827] transition-colors hover:bg-[#F1F5F9]"
+                >
+                  <KeyRound className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
+                  <span>Env Secrets</span>
+                </button>
+              )}
+
+              {project && onSleepProject && project.workspace_status !== "sleeping" && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isPuttingToSleep}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void onSleepProject();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium text-[#111827] transition-colors hover:bg-[#F1F5F9] disabled:opacity-50"
+                >
+                  <Moon className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
+                  <span>{isPuttingToSleep ? "Sleeping..." : "Sleep Workspace"}</span>
+                </button>
+              )}
+
+              {!project &&
+                !isUploadSession &&
+                isGitHubAccountUser(user) &&
+                onSaveAsPersistentProject && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isSavingPersistentProject}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void onSaveAsPersistentProject();
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium text-[#0891B2] transition-colors hover:bg-[#ECFEFF] disabled:opacity-50"
+                  >
+                    <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {isSavingPersistentProject
+                        ? "Saving Project..."
+                        : "Save as Persistent Project"}
+                    </span>
+                  </button>
+                )}
 
               <button
                 type="button"

@@ -24,6 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         mosquitto \
         mosquitto-clients \
         supervisor \
+        tmux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel uv \
@@ -55,5 +56,8 @@ RUN printf '%s\n' \
     'shift' \
     'stdbuf -oL -eL /bin/bash -c "$*" 2>&1 | sed -u "s/^/[${TAG}] /"' \
     > /usr/local/bin/bb-wrap && chmod +x /usr/local/bin/bb-wrap
+
+COPY git-credential-branchbox /usr/local/bin/git-credential-branchbox
+RUN chmod 0755 /usr/local/bin/git-credential-branchbox
 
 WORKDIR /app

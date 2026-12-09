@@ -11,10 +11,21 @@ if [ -d "/opt/branchbox-seed" ]; then
 fi
 
 if [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] && [ -d "/workspace" ] && [ -w "/workspace" ]; then
+    mkdir -p /workspace/.bb-meta /tmp/tmux 2>/dev/null || true
     if [ ! -f "/workspace/.branchbox_ready" ]; then
+        GIT_EXCLUDE_FLAG=""
+        if [ "${BRANCHBOX_PERSISTENT_WORKSPACE:-0}" != "1" ]; then
+            GIT_EXCLUDE_FLAG="--exclude=./.git"
+        fi
+        DOCKERIGNORE_EXCLUDE_FLAG=""
+        if [ -f "/app/.dockerignore" ] && head -n 1 /app/.dockerignore 2>/dev/null | grep -qx '# branchbox-synthetic-dockerignore'; then
+            DOCKERIGNORE_EXCLUDE_FLAG="--exclude=./.dockerignore"
+        fi
         (
             cd /app && tar \
-                --exclude='./.git' \
+                $GIT_EXCLUDE_FLAG \
+                $DOCKERIGNORE_EXCLUDE_FLAG \
+                --exclude='./.branchbox' \
                 --exclude='./node_modules' \
                 --exclude='./*/node_modules' \
                 --exclude='./*/*/node_modules' \
@@ -35,16 +46,6 @@ if [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] && [ -d "/workspace" ] && [ -w "/w
                 -cf - .
         ) | (cd /workspace && tar -xf -)
 
-        for d in /app/node_modules /app/*/node_modules /app/*/*/node_modules /app/*/*/*/node_modules /app/.venv /app/*/venv; do
-            if [ -d "$d" ]; then
-                rel="${d#/app/}"
-                mkdir -p "/workspace/$(dirname "$rel")"
-                if [ ! -e "/workspace/$rel" ]; then
-                    ln -s "$d" "/workspace/$rel"
-                fi
-            fi
-        done
-
         if [ -d "/opt/branchbox-seed" ]; then
             for sub in data instance uploads storage media; do
                 if [ -d "/opt/branchbox-seed/$sub" ]; then
@@ -55,6 +56,27 @@ if [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] && [ -d "/workspace" ] && [ -w "/w
         fi
         touch /workspace/.branchbox_ready 2>/dev/null || true
     fi
+    if [ -f "/workspace/.dockerignore" ] && [ -w "/workspace" ]; then
+        if head -n 1 /workspace/.dockerignore 2>/dev/null | grep -qx '# branchbox-synthetic-dockerignore'; then
+            rm -f /workspace/.dockerignore 2>/dev/null || true
+        elif head -n 1 /workspace/.dockerignore 2>/dev/null | grep -qxF '**/__pycache__' && grep -qxF '!.branchbox/**' /workspace/.dockerignore 2>/dev/null; then
+            if ! command -v git >/dev/null 2>&1 || [ ! -d "/workspace/.git" ] || ! git -C /workspace ls-files --error-unmatch .dockerignore >/dev/null 2>&1; then
+                rm -f /workspace/.dockerignore 2>/dev/null || true
+            fi
+        elif grep -qx '# branchbox-augmented-dockerignore' /workspace/.dockerignore 2>/dev/null; then
+            awk '/^# branchbox-augmented-dockerignore$/{exit} {print}' /workspace/.dockerignore > /tmp/.bb_ws_dockerignore \
+                && mv /tmp/.bb_ws_dockerignore /workspace/.dockerignore 2>/dev/null || true
+        fi
+    fi
+    for d in /app/node_modules /app/*/node_modules /app/*/*/node_modules /app/*/*/*/node_modules /app/.venv /app/*/venv; do
+        if [ -d "$d" ]; then
+            rel="${d#/app/}"
+            mkdir -p "/workspace/$(dirname "$rel")"
+            if [ ! -e "/workspace/$rel" ]; then
+                ln -s "$d" "/workspace/$rel"
+            fi
+        fi
+    done
     if [ -n "${BRANCHBOX_SUBDIR:-}" ] && [ -d "/workspace/${BRANCHBOX_SUBDIR}" ]; then
         cd "/workspace/${BRANCHBOX_SUBDIR}"
     else
@@ -93,6 +115,104 @@ fi
 if [ -n "${BRANCHBOX_SEED_CMD:-}" ]; then
     run_branchbox_command "seed" "$BRANCHBOX_SEED_CMD" \
         "${BRANCHBOX_MIGRATE_TIMEOUT:-120}" "${BRANCHBOX_MIGRATE_RETRIES:-2}" || exit 1
+fi
+
+if [ "${BRANCHBOX_PERSISTENT_WORKSPACE:-0}" = "1" ]; then
+    export GIT_CONFIG_GLOBAL="${GIT_CONFIG_GLOBAL:-/tmp/bb-gitconfig}"
+    bb_gitignore="${BRANCHBOX_GIT_EXCLUDES_FILE:-$(dirname "${GIT_CONFIG_GLOBAL}")/bb-gitignore}"
+    mkdir -p /workspace/.bb-meta /tmp/tmux 2>/dev/null || true
+    touch /workspace/.bb-meta/bash_history 2>/dev/null || true
+    if [ -f "/workspace/.dockerignore" ] && [ -w "/workspace" ]; then
+        if head -n 1 /workspace/.dockerignore 2>/dev/null | grep -qx '# branchbox-synthetic-dockerignore'; then
+            rm -f /workspace/.dockerignore 2>/dev/null || true
+        elif head -n 1 /workspace/.dockerignore 2>/dev/null | grep -qxF '**/__pycache__' && grep -qxF '!.branchbox/**' /workspace/.dockerignore 2>/dev/null; then
+            if ! command -v git >/dev/null 2>&1 || [ ! -d "/workspace/.git" ] || ! git -C /workspace ls-files --error-unmatch .dockerignore >/dev/null 2>&1; then
+                rm -f /workspace/.dockerignore 2>/dev/null || true
+            fi
+        elif grep -qx '# branchbox-augmented-dockerignore' /workspace/.dockerignore 2>/dev/null; then
+            awk '/^# branchbox-augmented-dockerignore$/{exit} {print}' /workspace/.dockerignore > /tmp/.bb_ws_dockerignore \
+                && mv /tmp/.bb_ws_dockerignore /workspace/.dockerignore 2>/dev/null || true
+        fi
+    fi
+    cat > "${bb_gitignore}" <<'EOF'
+.bb-meta/
+.branchbox/
+.branchbox_ready
+EOF
+    chmod 0644 "${bb_gitignore}" 2>/dev/null || true
+    if [ -d "/workspace/.git" ] && [ -w "/workspace/.git" ]; then
+        mkdir -p /workspace/.git/info 2>/dev/null || true
+        bb_git_exclude="/workspace/.git/info/exclude"
+        touch "${bb_git_exclude}" 2>/dev/null || true
+        if [ -w "${bb_git_exclude}" ] && ! grep -qx '# branchbox-managed-ignores' "${bb_git_exclude}" 2>/dev/null; then
+            if [ -s "${bb_git_exclude}" ] && [ -n "$(tail -c 1 "${bb_git_exclude}" 2>/dev/null)" ]; then
+                printf '\n' >> "${bb_git_exclude}" 2>/dev/null || true
+            fi
+            cat >> "${bb_git_exclude}" <<'EOF'
+# branchbox-managed-ignores
+.bb-meta/
+.branchbox/
+.branchbox_ready
+EOF
+        fi
+    fi
+    git_name="${BRANCHBOX_GIT_USER_NAME:-BranchBox Developer}"
+    git_email="${BRANCHBOX_GIT_USER_EMAIL:-developer@users.noreply.github.com}"
+    cat > "${GIT_CONFIG_GLOBAL}" <<EOF
+[core]
+	excludesFile = ${bb_gitignore}
+[safe]
+	directory = /workspace
+[credential]
+	helper =
+	helper = /usr/local/bin/git-credential-branchbox
+	useHttpPath = true
+[url "https://github.com/"]
+	insteadOf = git@github.com:
+	insteadOf = ssh://git@github.com/
+EOF
+    if command -v git >/dev/null 2>&1; then
+        git config -f "${GIT_CONFIG_GLOBAL}" user.name "${git_name}" 2>/dev/null || true
+        git config -f "${GIT_CONFIG_GLOBAL}" user.email "${git_email}" 2>/dev/null || true
+    else
+        printf '[user]\n\tname = %s\n\temail = %s\n' "${git_name}" "${git_email}" >> "${GIT_CONFIG_GLOBAL}"
+    fi
+    chmod 0644 "${GIT_CONFIG_GLOBAL}" 2>/dev/null || true
+
+    if [ -f /workspace/.git/config ] && command -v git >/dev/null 2>&1; then
+        # Persist the account's author preference in the repository too: local
+        # settings from an older workspace override the global noreply address.
+        # Only replace identity when the orchestrator supplied an account value.
+        if [ -n "${BRANCHBOX_GIT_USER_NAME:-}" ]; then
+            git -C /workspace config --local --replace-all user.name "${git_name}" \
+                || echo "[branchbox] Could not apply Git author name" >&2
+        fi
+        if [ -n "${BRANCHBOX_GIT_USER_EMAIL:-}" ]; then
+            git -C /workspace config --local --replace-all user.email "${git_email}" \
+                || echo "[branchbox] Could not apply Git author email" >&2
+        fi
+        git -C /workspace config --get-regexp '^remote\..*\.url$' 2>/dev/null | while IFS=' ' read -r key val; do
+            new_val="${val}"
+            case "${val}" in
+                git@github.com:*)
+                    new_val="https://github.com/${val#git@github.com:}"
+                    ;;
+                ssh://git@github.com/*)
+                    new_val="https://github.com/${val#ssh://git@github.com/}"
+                    ;;
+                https://*:*@github.com/*|https://*@github.com/*)
+                    new_val="https://github.com/${val#*@github.com/}"
+                    ;;
+                http://*:*@github.com/*|http://*@github.com/*)
+                    new_val="https://github.com/${val#*@github.com/}"
+                    ;;
+            esac
+            if [ "${new_val}" != "${val}" ]; then
+                git -C /workspace config "${key}" "${new_val}" 2>/dev/null || true
+            fi
+        done
+        git -C /workspace config --unset-all http.extraheader 2>/dev/null || true
+    fi
 fi
 
 if [ "$#" -gt 0 ]; then

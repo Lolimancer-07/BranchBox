@@ -25,8 +25,18 @@ WORKDIR /app
 RUN apk add --no-cache ca-certificates tzdata tar
 COPY . /app
 COPY --from=builder /usr/local/bin/bb-go-app /usr/local/bin/bb-go-app
+COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
+RUN chmod 0755 /usr/local/bin/git-credential-branchbox
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
 RUN chmod +x /usr/local/bin/branchbox-entry.sh /usr/local/bin/bb-go-app \
+    && rm -rf /app/.branchbox \
+    && if [ -f /app/.dockerignore ]; then \
+         if head -n 1 /app/.dockerignore | grep -qx '# branchbox-synthetic-dockerignore'; then \
+           rm -f /app/.dockerignore; \
+         elif grep -qx '# branchbox-augmented-dockerignore' /app/.dockerignore; then \
+           awk '/^# branchbox-augmented-dockerignore$/{exit} {print}' /app/.dockerignore > /tmp/.bb_orig_dockerignore && mv /tmp/.bb_orig_dockerignore /app/.dockerignore; \
+         fi; \
+       fi \
     && mkdir -p /app/data /opt/branchbox-seed \
     && for d in data instance uploads storage media; do \
          if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
@@ -73,8 +83,18 @@ RUN --mount=type=cache,id=bb-apt-cache,target=/var/cache/apt,sharing=locked \
     && apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3
 COPY . /app
 COPY --from=builder /tmp/target_bin /usr/local/bin/bb-rust-app
+COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
+RUN chmod 0755 /usr/local/bin/git-credential-branchbox
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
 RUN chmod +x /usr/local/bin/branchbox-entry.sh /usr/local/bin/bb-rust-app \
+    && rm -rf /app/.branchbox \
+    && if [ -f /app/.dockerignore ]; then \
+         if head -n 1 /app/.dockerignore | grep -qx '# branchbox-synthetic-dockerignore'; then \
+           rm -f /app/.dockerignore; \
+         elif grep -qx '# branchbox-augmented-dockerignore' /app/.dockerignore; then \
+           awk '/^# branchbox-augmented-dockerignore$/{exit} {print}' /app/.dockerignore > /tmp/.bb_orig_dockerignore && mv /tmp/.bb_orig_dockerignore /app/.dockerignore; \
+         fi; \
+       fi \
     && mkdir -p /app/data /opt/branchbox-seed \
     && for d in data instance uploads storage media; do \
          if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
@@ -93,8 +113,18 @@ WORKDIR /app
 COPY pubspec.* ./
 RUN dart pub get
 COPY . .
+COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
+RUN chmod 0755 /usr/local/bin/git-credential-branchbox
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
 RUN chmod +x /usr/local/bin/branchbox-entry.sh \
+    && rm -rf /app/.branchbox \
+    && if [ -f /app/.dockerignore ]; then \
+         if head -n 1 /app/.dockerignore | grep -qx '# branchbox-synthetic-dockerignore'; then \
+           rm -f /app/.dockerignore; \
+         elif grep -qx '# branchbox-augmented-dockerignore' /app/.dockerignore; then \
+           awk '/^# branchbox-augmented-dockerignore$/{exit} {print}' /app/.dockerignore > /tmp/.bb_orig_dockerignore && mv /tmp/.bb_orig_dockerignore /app/.dockerignore; \
+         fi; \
+       fi \
     && mkdir -p /app/data /opt/branchbox-seed
 ENV PORT={{ primary_port }} \
     HOST=0.0.0.0
@@ -107,7 +137,6 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=0 \
     PIP_CACHE_DIR=/root/.cache/pip \
     UV_CACHE_DIR=/root/.cache/uv \
     UV_LINK_MODE=copy \
@@ -174,17 +203,28 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
 {% endif %}
 
 COPY . /app
+COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
+RUN chmod 0755 /usr/local/bin/git-credential-branchbox
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
-RUN chmod +x /usr/local/bin/branchbox-entry.sh
+RUN chmod +x /usr/local/bin/branchbox-entry.sh \
+    && rm -rf /app/.branchbox \
+    && if [ -f /app/.dockerignore ]; then \
+         if head -n 1 /app/.dockerignore | grep -qx '# branchbox-synthetic-dockerignore'; then \
+           rm -f /app/.dockerignore; \
+         elif grep -qx '# branchbox-augmented-dockerignore' /app/.dockerignore; then \
+           awk '/^# branchbox-augmented-dockerignore$/{exit} {print}' /app/.dockerignore > /tmp/.bb_orig_dockerignore && mv /tmp/.bb_orig_dockerignore /app/.dockerignore; \
+         fi; \
+       fi
 
-{% if has_pyproject %}
+{% set root_install_dirs = noneditable_pyproject_dirs | default(pyproject_dirs) %}
+{% if has_pyproject and (root_install_dirs or stack.python_tool == "poetry" or not python_manifest_copy_lines) %}
 RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
     --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
     {% if python_manifest_copy_lines is defined and python_manifest_copy_lines %}
     {% if stack.python_tool == "poetry" %}
     (poetry install --no-interaction --no-ansi --only-root || true)
     {% else %}
-    for ppdir in {{ pyproject_dirs | join(" ") }}; do \
+    for ppdir in {{ root_install_dirs | join(" ") }}; do \
       if [ -f "$ppdir/pyproject.toml" ]; then \
         (cd "$ppdir" && (uv pip install --system --break-system-packages --no-deps --no-build-isolation . || uv pip install --system --break-system-packages --no-deps .)) || true; \
       fi; \
@@ -206,8 +246,9 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
 
 {% for pkg_dir in stack.python_editable_packages %}
 RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
     if [ -f "/app/{{ pkg_dir }}/pyproject.toml" ] || [ -f "/app/{{ pkg_dir }}/setup.py" ]; then \
-      pip install --no-build-isolation --no-deps -e "/app/{{ pkg_dir }}" || pip install --no-deps -e "/app/{{ pkg_dir }}"; \
+      python3 /tmp/bb_pip_install.py --editable "/app/{{ pkg_dir }}"; \
     fi
 {% endfor %}
 

@@ -27,12 +27,17 @@ import {
   createEmptyOverridesDraft,
   serializeOverridesDraft,
 } from "./OverridesEditor";
-import { SandboxSession } from "./types";
+import {
+  ProjectResponse,
+  SandboxSession,
+} from "./types";
 
 interface FolderDropzoneProps {
   onSessionCreated: (session: SandboxSession) => void;
   beforeLaunch?: () => Promise<void>;
   compact?: boolean;
+  workspaceMode?: "ephemeral" | "persistent";
+  onProjectCreated?: (project: ProjectResponse) => void;
 }
 
 type UploadPhase = "idle" | "scanning" | "packing" | "uploading";
@@ -41,11 +46,14 @@ export function FolderDropzone({
   onSessionCreated,
   beforeLaunch,
   compact = false,
+  workspaceMode = "ephemeral",
+  onProjectCreated,
 }: FolderDropzoneProps) {
   const [dragOver, setDragOver] = useState(false);
   const [selection, setSelection] = useState<CollectedSelection | null>(null);
   const [projectName, setProjectName] = useState("");
   const [phase, setPhase] = useState<UploadPhase>("idle");
+  const [packProgress, setPackProgress] = useState<{ processed: number; total: number } | null>(null);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [showOverrides, setShowOverrides] = useState(false);
@@ -85,6 +93,7 @@ export function FolderDropzone({
     setSelection(null);
     setProjectName("");
     setPhase("idle");
+    setPackProgress(null);
     setUploadPercent(0);
     setError(null);
     setShowOverrides(false);
@@ -122,34 +131,56 @@ export function FolderDropzone({
     setDragOver(false);
     if (isBusy) return;
 
+    const controller = new AbortController();
+    abortRef.current = controller;
     setError(null);
+    setPackProgress(null);
+    setUploadPercent(0);
     setPhase("scanning");
     try {
-      const collected = await collectDroppedEntries(e.dataTransfer);
+      const collected = await collectDroppedEntries(e.dataTransfer, { signal: controller.signal });
       applySelection(collected);
     } catch (err) {
+      if (err instanceof FolderUploadError && err.code === "aborted") {
+        setSelection(null);
+        return;
+      }
       setSelection(null);
       setError(err instanceof Error ? err.message : "Could not read dropped folder or archive.");
     } finally {
+      abortRef.current = null;
       setPhase("idle");
     }
   };
 
   const handleInputChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0 || isBusy) return;
+    const inputEl = e.currentTarget;
+    const files = inputEl.files;
+    if (!files || files.length === 0 || isBusy) {
+      inputEl.value = "";
+      return;
+    }
 
+    const controller = new AbortController();
+    abortRef.current = controller;
     setError(null);
+    setPackProgress(null);
+    setUploadPercent(0);
     setPhase("scanning");
     try {
-      const collected = await collectFileListEntries(files);
+      const collected = await collectFileListEntries(files, { signal: controller.signal });
       applySelection(collected);
     } catch (err) {
+      if (err instanceof FolderUploadError && err.code === "aborted") {
+        setSelection(null);
+        return;
+      }
       setSelection(null);
       setError(err instanceof Error ? err.message : "Could not read selected files.");
     } finally {
+      abortRef.current = null;
       setPhase("idle");
-      e.target.value = "";
+      inputEl.value = "";
     }
   };
 
@@ -157,6 +188,7 @@ export function FolderDropzone({
     abortRef.current?.abort();
     abortRef.current = null;
     setPhase("idle");
+    setPackProgress(null);
     setUploadPercent(0);
   };
 
@@ -173,13 +205,18 @@ export function FolderDropzone({
     const controller = new AbortController();
     abortRef.current = controller;
     setError(null);
+    setPackProgress(null);
     setUploadPercent(0);
 
     try {
       let archiveBlob: Blob;
       if (selection.kind === "folder") {
         setPhase("packing");
-        const packed = await packFolderToZip(selection, { signal: controller.signal });
+        setPackProgress({ processed: 0, total: selection.entries.length });
+        const packed = await packFolderToZip(selection, {
+          signal: controller.signal,
+          onPackProgress: (processed, total) => setPackProgress({ processed, total }),
+        });
         archiveBlob = packed.zipBlob;
       } else {
         archiveBlob = selection.zipFile;
@@ -190,6 +227,19 @@ export function FolderDropzone({
       }
 
       setPhase("uploading");
+      if (workspaceMode === "persistent" && onProjectCreated) {
+        const project = await uploadProjectArchive<ProjectResponse>({
+          archive: archiveBlob,
+          projectName: effectiveName,
+          overrides: serialized.overrides,
+          onProgress: (pct) => setUploadPercent(pct),
+          signal: controller.signal,
+          endpoint: "/api/projects",
+        });
+        onProjectCreated(project);
+        return;
+      }
+
       const session = await uploadProjectArchive({
         archive: archiveBlob,
         projectName: effectiveName,
@@ -198,19 +248,17 @@ export function FolderDropzone({
         signal: controller.signal,
       });
 
-      setPhase("idle");
       onSessionCreated(session);
     } catch (err) {
       if (err instanceof FolderUploadError && err.code === "aborted") {
-        setPhase("idle");
-        setUploadPercent(0);
         return;
       }
-      setPhase("idle");
-      setUploadPercent(0);
       setError(err instanceof Error ? err.message : "Failed to launch local sandbox.");
     } finally {
       abortRef.current = null;
+      setPhase("idle");
+      setPackProgress(null);
+      setUploadPercent(0);
     }
   };
 
@@ -225,16 +273,36 @@ export function FolderDropzone({
     const extraDirs = selection.skippedDirs.length > 3 ? `, +${selection.skippedDirs.length - 3}` : "";
     const skippedSuffix =
       selection.skippedDirs.length > 0 ? ` (skipped ${skippedDirsPreview}${extraDirs})` : "";
-    return `${fileLabel} · ${sizeLabel} source${skippedSuffix}`;
+    const unreadableSuffix =
+      selection.skippedUnreadableCount > 0
+        ? ` · ${selection.skippedUnreadableCount} unreadable skipped`
+        : "";
+    return `${fileLabel} · ${sizeLabel} source${skippedSuffix}${unreadableSuffix}`;
   }, [selection]);
+
+  const progressBarPercent = useMemo(() => {
+    if (phase === "scanning") return 10;
+    if (phase === "packing") {
+      if (!packProgress || packProgress.total <= 0) return 15;
+      return Math.min(100, Math.max(5, Math.round((packProgress.processed / packProgress.total) * 100)));
+    }
+    if (phase === "uploading") return uploadPercent;
+    return 0;
+  }, [phase, packProgress, uploadPercent]);
 
   const phaseLabel =
     phase === "scanning"
       ? "Scanning..."
       : phase === "packing"
-      ? "Packing..."
+      ? packProgress && packProgress.total > 0
+        ? `Packing ${packProgress.processed}/${packProgress.total}...`
+        : "Packing..."
       : phase === "uploading"
-      ? `Uploading ${uploadPercent}%...`
+      ? uploadPercent >= 100
+        ? "Launching..."
+        : `Uploading ${uploadPercent}%...`
+      : workspaceMode === "persistent"
+      ? "Launch Persistent Workspace"
       : "Launch Local Sandbox";
 
   return (
@@ -295,24 +363,42 @@ export function FolderDropzone({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => folderInputRef.current?.click()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-3 text-[12px] font-medium text-[#111827] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
-            >
-              <FolderOpen className="h-3.5 w-3.5 text-[#0891B2]" aria-hidden="true" />
-              <span>Choose Folder</span>
-            </button>
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => zipInputRef.current?.click()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-3 text-[12px] font-medium text-[#64748B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
-            >
-              <FileArchive className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
-              <span>Choose .zip</span>
-            </button>
+            {phase === "scanning" ? (
+              <button
+                type="button"
+                onClick={handleCancelLaunch}
+                className="inline-flex h-8 items-center rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-3 text-[12px] font-medium text-[#64748B] hover:border-[#DC2626]/40 hover:text-[#DC2626]"
+              >
+                Cancel
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    if (folderInputRef.current) folderInputRef.current.value = "";
+                    folderInputRef.current?.click();
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-3 text-[12px] font-medium text-[#111827] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-[#0891B2]" aria-hidden="true" />
+                  <span>Choose Folder</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    if (zipInputRef.current) zipInputRef.current.value = "";
+                    zipInputRef.current?.click();
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-3 text-[12px] font-medium text-[#64748B] transition-colors hover:border-[#0891B2] hover:text-[#0891B2] disabled:opacity-50"
+                >
+                  <FileArchive className="h-3.5 w-3.5 text-[#64748B]" aria-hidden="true" />
+                  <span>Choose .zip</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
       ) : (
@@ -385,10 +471,10 @@ export function FolderDropzone({
           </div>
 
           {isBusy && (
-            <div className="h-1 w-full bg-[#E5E7EB]" role="progressbar" aria-valuenow={uploadPercent} aria-valuemin={0} aria-valuemax={100}>
+            <div className="h-1 w-full bg-[#E5E7EB]" role="progressbar" aria-valuenow={progressBarPercent} aria-valuemin={0} aria-valuemax={100}>
               <div
                 className="h-full bg-[#0891B2] transition-[width] duration-150"
-                style={{ width: `${phase === "uploading" ? uploadPercent : phase === "packing" ? 20 : 10}%` }}
+                style={{ width: `${progressBarPercent}%` }}
               />
             </div>
           )}

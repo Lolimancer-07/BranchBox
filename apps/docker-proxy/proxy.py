@@ -30,6 +30,8 @@ ALLOWED_GET_PATTERNS = (
     re.compile(r"^/images/[A-Za-z0-9_.:/@%-]+/json$"),
     re.compile(r"^/networks$"),
     re.compile(r"^/networks/[A-Za-z0-9_.-]+$"),
+    re.compile(r"^/volumes$"),
+    re.compile(r"^/volumes/branchbox-ws-[a-z0-9-]+$"),
     re.compile(r"^/exec/[A-Za-z0-9_.-]+/json$"),
 )
 
@@ -38,6 +40,8 @@ CONTAINER_MUTATION_RE = re.compile(
 )
 CONTAINER_DELETE_RE = re.compile(r"^/containers/([A-Za-z0-9_.-]+)$")
 NETWORK_MUTATION_RE = re.compile(r"^/networks/([A-Za-z0-9_.-]+)(?:/(connect|disconnect))?$")
+VOLUME_MUTATION_RE = re.compile(r"^/volumes/([A-Za-z0-9_.-]+)$")
+MANAGED_VOLUME_NAME_RE = re.compile(r"^branchbox-ws-[a-z0-9-]+$")
 EXEC_ACTION_RE = re.compile(r"^/exec/([A-Za-z0-9_.-]+)/(start|resize)$")
 IMAGE_MUTATION_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@%-]+)$")
 IMAGE_TAG_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@%-]+)/tag$")
@@ -76,17 +80,31 @@ def validate_container_create_payload(
         if val == "host" or val.startswith("container:"):
             return False, f"{ns_field} '{val}' is forbidden by Docker socket policy."
 
-    if host_cfg.get("Binds"):
-        return False, "Host path bind mounts (Binds) are forbidden by Docker socket policy."
-    if host_cfg.get("Mounts"):
-        return False, "Host Mounts are forbidden by Docker socket policy."
-
     labels = payload.get("Labels")
     if not isinstance(labels, dict):
         labels = {}
 
     if str(labels.get("branchbox.managed") or "").lower() != "true":
         return False, "All containers created via docker-proxy must carry label branchbox.managed=true."
+
+    role = str(labels.get("branchbox.role") or "")
+    if role in {"app", "backing"} and net_mode and not net_mode.startswith("branchbox-iso-"):
+        return (
+            False,
+            f"NetworkMode '{net_mode}' is forbidden for role='{role}'; must use an isolated 'branchbox-iso-*' network.",
+        )
+
+    binds = host_cfg.get("Binds") or []
+    mounts = host_cfg.get("Mounts") or []
+    if binds or mounts:
+        ok_vol, vol_reason = _validate_workspace_volume_mounts(
+            binds=binds,
+            mounts=mounts,
+            labels=labels,
+            role=role,
+        )
+        if not ok_vol:
+            return False, vol_reason
 
     cap_drop = {str(c).upper() for c in (host_cfg.get("CapDrop") or [])}
     if "ALL" not in cap_drop:
@@ -108,9 +126,77 @@ def validate_container_create_payload(
     return True, "ok"
 
 
+def _validate_workspace_volume_mounts(
+    *,
+    binds: Any,
+    mounts: Any,
+    labels: dict[str, Any],
+    role: str,
+) -> tuple[bool, str]:
+    if not isinstance(binds, list) or not isinstance(mounts, list):
+        return False, "Container volume configuration must be a list."
+    if role != "app":
+        return False, f"Volume mounts are only permitted for role='app', not role='{role or 'none'}'."
+    project_id = str(labels.get("branchbox.project_id") or "").strip()
+    if not project_id:
+        return False, "Workspace volume mounts require label branchbox.project_id."
+    expected_vol = f"branchbox-ws-{project_id}"
+    if not MANAGED_VOLUME_NAME_RE.match(expected_vol):
+        return False, f"Invalid workspace project volume name '{expected_vol}'."
+    if len(binds) + len(mounts) > 1:
+        return False, "At most one /workspace named volume may be mounted per container."
+
+    for raw_bind in binds:
+        if not isinstance(raw_bind, str):
+            return False, "Host path bind mounts (Binds) are forbidden by Docker socket policy."
+        parts = raw_bind.split(":")
+        if len(parts) not in (2, 3):
+            return False, f"Malformed volume bind specification '{raw_bind}'."
+        src, dst = parts[0].strip(), parts[1].strip()
+        mode = parts[2].strip() if len(parts) == 3 else "rw"
+        if "/" in src or ".." in src or not MANAGED_VOLUME_NAME_RE.match(src):
+            return False, f"Host path or arbitrary volume bind '{src}' is forbidden by Docker socket policy."
+        if src != expected_vol:
+            return False, f"Volume '{src}' does not match container project volume '{expected_vol}'."
+        if dst != "/workspace":
+            return False, f"Managed workspace volumes may only mount at '/workspace', not '{dst}'."
+        if mode not in {"rw", "ro"}:
+            return False, f"Unsupported volume mount mode '{mode}'."
+
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            return False, "Host Mounts are forbidden by Docker socket policy."
+        mtype = str(mount.get("Type") or "").strip().lower()
+        src = str(mount.get("Source") or "").strip()
+        dst = str(mount.get("Target") or "").strip()
+        if mtype != "volume":
+            return False, f"Mount type '{mtype}' is forbidden; only named Docker volumes are allowed."
+        if src != expected_vol or not MANAGED_VOLUME_NAME_RE.match(src):
+            return False, f"Volume mount source '{src}' does not match expected '{expected_vol}'."
+        if dst != "/workspace":
+            return False, f"Managed workspace volumes may only target '/workspace', not '{dst}'."
+
+    return True, "ok"
+
+
+def validate_volume_create_payload(payload: dict[str, Any]) -> tuple[bool, str]:
+    name = str(payload.get("Name") or "").strip()
+    if not MANAGED_VOLUME_NAME_RE.match(name):
+        return False, f"Volume name '{name}' must match ^branchbox-ws-[a-z0-9-]+$."
+    raw_labels: Any = payload.get("Labels")
+    labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
+    if str(labels.get("branchbox.managed") or "").lower() != "true":
+        return False, "Created volumes must carry branchbox.managed=true."
+    project_id = str(labels.get("branchbox.project_id") or "").strip()
+    if not project_id or name != f"branchbox-ws-{project_id}":
+        return False, "Created workspace volume name must match branchbox-ws-<branchbox.project_id>."
+    return True, "ok"
+
+
 def validate_network_create_payload(payload: dict[str, Any]) -> tuple[bool, str]:
     name = str(payload.get("Name") or "")
-    labels = payload.get("Labels") if isinstance(payload.get("Labels"), dict) else {}
+    raw_labels: Any = payload.get("Labels")
+    labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
     if str(labels.get("branchbox.managed") or "").lower() != "true":
         return False, "Created networks must carry branchbox.managed=true."
     if name.startswith("branchbox-iso-") and payload.get("Internal") is not True:
@@ -179,8 +265,16 @@ async def _is_managed_container(container_ref: str) -> bool:
     return str(labels.get("branchbox.managed") or "").lower() == "true"
 
 
+async def _get_network_info(net_ref: str) -> tuple[int, dict[str, Any] | None]:
+    return await _unix_json_get(f"/networks/{net_ref}")
+
+
+async def _get_container_info(container_ref: str) -> tuple[int, dict[str, Any] | None]:
+    return await _unix_json_get(f"/containers/{container_ref}/json")
+
+
 async def _is_managed_network(net_ref: str) -> bool:
-    code, info = await _unix_json_get(f"/networks/{net_ref}")
+    code, info = await _get_network_info(net_ref)
     if code != 200 or info is None:
         return code == 404
     name = str(info.get("Name") or "")
@@ -189,6 +283,16 @@ async def _is_managed_network(net_ref: str) -> bool:
         name.startswith("branchbox-")
         or str(labels.get("branchbox.managed") or "").lower() == "true"
     )
+
+
+async def _is_managed_volume(vol_name: str) -> bool:
+    if not MANAGED_VOLUME_NAME_RE.match(vol_name):
+        return False
+    code, info = await _unix_json_get(f"/volumes/{vol_name}")
+    if code != 200 or info is None:
+        return code == 404
+    labels = info.get("Labels") or {}
+    return str(labels.get("branchbox.managed") or "").lower() == "true"
 
 
 async def _is_branchbox_image(img_ref: str) -> bool:
@@ -249,9 +353,62 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
 
     nm = NETWORK_MUTATION_RE.match(norm)
     if nm and m in {"POST", "DELETE"}:
-        if await _is_managed_network(nm.group(1)):
+        net_ref = nm.group(1)
+        net_action = nm.group(2)
+        if m == "POST" and net_action not in {"connect", "disconnect"}:
+            return False, f"POST /networks/{net_ref} is not permitted by Docker socket policy."
+        if m == "DELETE" and net_action is not None:
+            return False, f"DELETE /networks/{net_ref}/{net_action} is not permitted by Docker socket policy."
+        net_code, net_info = await _get_network_info(net_ref)
+        if net_code != 200 or net_info is None:
+            if net_code == 404 and net_action is None and m == "DELETE":
+                return True, "ok"
+            return False, f"Refusing network operation on unknown or unmanaged network '{net_ref}'."
+        net_name = str(net_info.get("Name") or net_ref)
+        net_labels = net_info.get("Labels") or {}
+        if not (
+            net_name.startswith("branchbox-")
+            or str(net_labels.get("branchbox.managed") or "").lower() == "true"
+        ):
+            return False, f"Refusing network operation on unmanaged network '{net_ref}'."
+        if m == "POST" and net_action == "connect":
+            try:
+                conn_payload = json.loads(body.decode("utf-8")) if body else {}
+            except Exception:
+                return False, "Invalid JSON payload on /networks/connect."
+            if not isinstance(conn_payload, dict):
+                return False, "Network connect payload must be a JSON object."
+            container_ref = str(conn_payload.get("Container") or "").strip()
+            if not container_ref:
+                return False, "Network connect requires a Container reference."
+            c_code, c_info = await _get_container_info(container_ref)
+            if c_code != 200 or c_info is None:
+                return False, f"Refusing network connect for unknown container '{container_ref}'."
+            c_labels = (c_info.get("Config") or {}).get("Labels") or {}
+            if str(c_labels.get("branchbox.managed") or "").lower() != "true":
+                return False, f"Refusing to connect unmanaged container '{container_ref}'."
+            c_role = str(c_labels.get("branchbox.role") or "")
+            if c_role in {"app", "backing"} and not net_name.startswith("branchbox-iso-"):
+                return (
+                    False,
+                    f"Refusing to connect role='{c_role}' container to non-isolated network '{net_name}'.",
+                )
+        return True, "ok"
+
+    if m == "POST" and norm == "/volumes/create":
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            return False, "Invalid JSON payload on /volumes/create."
+        if not isinstance(payload, dict):
+            return False, "Volume create payload must be a JSON object."
+        return validate_volume_create_payload(payload)
+
+    vm = VOLUME_MUTATION_RE.match(norm)
+    if vm and m == "DELETE":
+        if await _is_managed_volume(vm.group(1)):
             return True, "ok"
-        return False, f"Refusing network operation on unmanaged network '{nm.group(1)}'."
+        return False, f"Refusing DELETE on unmanaged or non-workspace volume '{vm.group(1)}'."
 
     if m == "POST" and EXEC_ACTION_RE.match(norm):
         return True, "ok"

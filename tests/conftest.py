@@ -22,6 +22,12 @@ if str(ORCHESTRATOR_DIR) not in sys.path:
 os.environ.setdefault("PUBLIC_SCHEME", "http")
 os.environ.setdefault("BRANCHBOX_DOMAIN", "localtest.me")
 os.environ.setdefault("AUTH_SECRET", "test-auth-secret-please-do-not-use-in-prod-32bytes")
+os.environ.setdefault("BRANCHBOX_ENCRYPTION_KEY", "")
+os.environ.setdefault("GITHUB_APP_ID", "")
+os.environ.setdefault("GITHUB_CLIENT_ID", "")
+os.environ.setdefault("GITHUB_CLIENT_SECRET", "")
+os.environ.setdefault("GITHUB_APP_PRIVATE_KEY_B64", "")
+os.environ.setdefault("DATABASE_URL", "")
 os.environ.setdefault("AUTH_ACCESS_TOKEN", "user-passcode-123")
 os.environ.setdefault("ADMIN_BYPASS_TOKEN", "admin-bypass-456")
 os.environ.setdefault("METRICS_TOKEN", "metrics-token-789")
@@ -185,6 +191,14 @@ class FakeRedis:
             if hit:
                 removed += 1
         return removed
+
+    async def rename(self, src: str, dst: str) -> bool:
+        for store in (self._kv, self._lists, self._sets, self._zsets, self._expires):
+            if src in store:
+                store[dst] = store.pop(src)
+            elif dst in store:
+                store.pop(dst, None)
+        return True
 
     async def incr(self, key: str) -> int:
         self._evict_if_expired(key)
@@ -377,9 +391,48 @@ class FakeContainersCollection:
         raise KeyError(ref)
 
 
+class FakeVolume:
+    def __init__(self, name: str, labels: dict[str, str] | None = None) -> None:
+        self.name = name
+        self.id = name
+        self.labels = dict(labels or {})
+        self.attrs = {"Name": name, "Labels": self.labels}
+        self._collection: FakeVolumesCollection | None = None
+
+    def remove(self, force: bool = False) -> None:
+        del force
+        if self._collection is not None:
+            self._collection._volumes.pop(self.name, None)
+
+
+class FakeVolumesCollection:
+    def __init__(self) -> None:
+        self._volumes: dict[str, FakeVolume] = {}
+
+    def get(self, name: str) -> FakeVolume:
+        vol = self._volumes.get(name)
+        if vol is None:
+            raise KeyError(name)
+        return vol
+
+    def create(self, name: str, **kwargs: Any) -> FakeVolume:
+        vol = FakeVolume(name=name, labels=kwargs.get("labels"))
+        vol._collection = self
+        self._volumes[name] = vol
+        return vol
+
+    def list(self, **kwargs: Any) -> list[FakeVolume]:
+        del kwargs
+        return list(self._volumes.values())
+
+
 class FakeNetworksCollection:
     def get(self, name: str) -> Any:
         raise KeyError(name)
+
+    def list(self, **kwargs: Any) -> list[Any]:
+        del kwargs
+        return []
 
 
 class FakeImagesCollection:
@@ -398,10 +451,22 @@ class FakeImagesCollection:
         del kwargs
         return [type("FakeImg", (), {"id": r, "tags": [r]})() for r in sorted(self._refs)]
 
+    def remove(self, image: str, force: bool = False) -> None:
+        del force
+        self._refs.discard(image)
+
+    def prune(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {"SpaceReclaimed": 0}
+
 
 class FakeDockerAPI:
     def inspect_container(self, ref: str) -> dict[str, Any]:
         return {"Id": ref, "State": {"Status": "running", "OOMKilled": False}}
+
+    def tag(self, image: str, repository: str, tag: str = "latest") -> bool:
+        del image, repository, tag
+        return True
 
     def prune_builds(self, **kwargs: Any) -> dict[str, Any]:
         del kwargs
@@ -413,6 +478,7 @@ class FakeDockerClient:
         self.containers = FakeContainersCollection()
         self.networks = FakeNetworksCollection()
         self.images = FakeImagesCollection()
+        self.volumes = FakeVolumesCollection()
         self.api = FakeDockerAPI()
 
     def ping(self) -> bool:
@@ -453,7 +519,12 @@ def fake_docker() -> FakeDockerClient:
 def isolated_app(tmp_path: Path, fake_redis: FakeRedis, fake_docker: FakeDockerClient):
     import app.main as main_mod
     from app.config import Settings
+    from app.db import DatabaseManager
     from app.services.auth_service import AuthService
+    from app.services.crypto_service import CryptoService
+    from app.services.git_credentials import WorkspaceCredentialService
+    from app.services.github_auth import GitHubAuthService
+    from app.services.project_service import ProjectService
     from app.services.rate_limiter import RateLimiter
     from app.services.sandbox_manager import SandboxManager
     from app.services.session_orchestrator import SessionOrchestrator
@@ -493,10 +564,44 @@ def isolated_app(tmp_path: Path, fake_redis: FakeRedis, fake_docker: FakeDockerC
     )
     rate_limiter = RateLimiter(settings=test_settings, redis_client=fake_redis)
     auth_service = AuthService(settings=test_settings, redis_client=fake_redis)
+    db = DatabaseManager(f"sqlite+aiosqlite:///{tmp_path / 'accounts.db'}")
+    crypto_service = CryptoService(
+        encryption_key=test_settings.branchbox_encryption_key,
+        fallback_secret=test_settings.effective_auth_secret,
+        require_explicit_key=(test_settings.public_scheme == "https"),
+    )
+    github_auth = GitHubAuthService(
+        settings=test_settings,
+        db=db,
+        crypto=crypto_service,
+        redis_client=fake_redis,
+    )
+    cred_service = WorkspaceCredentialService(
+        settings=test_settings,
+        db=db,
+        github_auth=github_auth,
+        redis_client=fake_redis,
+    )
+    orchestrator.set_credential_service(cred_service)
+    project_service = ProjectService(
+        settings=test_settings,
+        db=db,
+        crypto=crypto_service,
+        github_auth=github_auth,
+        orchestrator=orchestrator,
+        sandbox_manager=sandbox_manager,
+        redis_client=fake_redis,
+        cred_service=cred_service,
+    )
 
     main_mod.app.state.settings = test_settings
     main_mod.app.state.redis = fake_redis
     main_mod.app.state.docker = fake_docker
+    main_mod.app.state.db = db
+    main_mod.app.state.crypto_service = crypto_service
+    main_mod.app.state.github_auth = github_auth
+    main_mod.app.state.cred_service = cred_service
+    main_mod.app.state.project_service = project_service
     main_mod.app.state.sandbox_manager = sandbox_manager
     main_mod.app.state.orchestrator = orchestrator
     main_mod.app.state.reaper = FakeReaper()

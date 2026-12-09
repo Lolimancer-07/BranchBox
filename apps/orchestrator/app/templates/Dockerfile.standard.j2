@@ -5,7 +5,6 @@ FROM {{ prewarmed_base or python_base_image or "python:3.12-slim" }}
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DEFAULT_TIMEOUT=120 \
-    PIP_NO_CACHE_DIR=0 \
     PIP_CACHE_DIR=/root/.cache/pip \
     UV_CACHE_DIR=/root/.cache/uv \
     UV_LINK_MODE=copy \
@@ -51,6 +50,8 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
 {% endif %}
 
 COPY . /app
+COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
+RUN chmod 0755 /usr/local/bin/git-credential-branchbox
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
 {% if stack.setup_cmd %}
 RUN cd {{ "/app" if stack.root_subdir == "." else "/app/" + stack.root_subdir }} && ({{ stack.setup_cmd }})
@@ -61,10 +62,19 @@ RUN cd {{ "/app" if stack.root_subdir == "." else "/app/" + stack.root_subdir }}
 
 {% for pkg in stack.python_editable_packages %}
 RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
-    pip install --disable-pip-version-check --no-deps -e /app/{{ pkg }}
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
+    python3 /tmp/bb_pip_install.py --editable "/app/{{ pkg }}"
 {% endfor %}
 
 RUN chmod +x /usr/local/bin/branchbox-entry.sh \
+    && rm -rf /app/.branchbox \
+    && if [ -f /app/.dockerignore ]; then \
+         if head -n 1 /app/.dockerignore | grep -qx '# branchbox-synthetic-dockerignore'; then \
+           rm -f /app/.dockerignore; \
+         elif grep -qx '# branchbox-augmented-dockerignore' /app/.dockerignore; then \
+           awk '/^# branchbox-augmented-dockerignore$/{exit} {print}' /app/.dockerignore > /tmp/.bb_orig_dockerignore && mv /tmp/.bb_orig_dockerignore /app/.dockerignore; \
+         fi; \
+       fi \
     && mkdir -p /app/data /opt/branchbox-seed \
     && for d in data instance uploads storage media; do \
          if [ -d "/app/$d" ]; then cp -a "/app/$d" "/opt/branchbox-seed/$d"; fi; \
@@ -173,6 +183,8 @@ RUN --mount=type=cache,id=bb-npm,target=/root/.npm \
 {% endif %}
 
 COPY . /app
+COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
+RUN chmod 0755 /usr/local/bin/git-credential-branchbox
 COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
 RUN if [ -f /tmp/.bb_node_ignored_scripts ]; then \
       cd {{ install_dir }} && (pnpm rebuild || yarn install || npm rebuild || true) && rm -f /tmp/.bb_node_ignored_scripts; \
@@ -184,13 +196,21 @@ RUN cd {{ node_dir }} && ({{ stack.setup_cmd }})
 RUN cd {{ node_dir }} && ({{ build_cmd }})
 {% elif stack.preview_mode != "fast" and (stack.node_has_build_script or (stack.node_is_monorepo and stack.node_root_has_build_script)) %}
 {% set node_build_cmd = "pnpm run build" if stack.node_package_manager == "pnpm" else ("yarn build" if stack.node_package_manager == "yarn" else "npm run build") %}
-COPY .branchbox/bb_node_build.mjs /tmp/bb_node_build.mjs
+COPY .branchbox/bb_node_build.mjs /opt/branchbox/bb_node_build.mjs
 RUN --mount=type=cache,id=bb-next-cache,target={{ node_dir }}/.next/cache \
-    node /tmp/bb_node_build.mjs --dir "{{ node_dir }}" --cmd "{{ node_build_cmd }}"{% if stack.node_is_monorepo and stack.node_root_has_build_script %} --alt-dir "{{ install_dir }}" --alt-cmd "{{ node_build_cmd }}"{% endif %}
+    node /opt/branchbox/bb_node_build.mjs --dir "{{ node_dir }}" --cmd "{{ node_build_cmd }}"{% if stack.node_is_monorepo and stack.node_root_has_build_script %} --alt-dir "{{ install_dir }}" --alt-cmd "{{ node_build_cmd }}"{% endif %}{% if stack.preview_mode == "production" %} --strict{% endif %}
 
 {% endif %}
 
 RUN chmod +x /usr/local/bin/branchbox-entry.sh \
+    && rm -rf /app/.branchbox \
+    && if [ -f /app/.dockerignore ]; then \
+         if head -n 1 /app/.dockerignore | grep -qx '# branchbox-synthetic-dockerignore'; then \
+           rm -f /app/.dockerignore; \
+         elif grep -qx '# branchbox-augmented-dockerignore' /app/.dockerignore; then \
+           awk '/^# branchbox-augmented-dockerignore$/{exit} {print}' /app/.dockerignore > /tmp/.bb_orig_dockerignore && mv /tmp/.bb_orig_dockerignore /app/.dockerignore; \
+         fi; \
+       fi \
     && mkdir -p /app/data /opt/branchbox-seed \
        {{ node_dir }}/.next/cache \
        {{ install_dir }}/node_modules/.vite \

@@ -398,7 +398,7 @@ def test_apply_runtime_resource_env_and_sandbox_manager_injection(tmp_path: Path
 
         def create(self, **kwargs: Any) -> Any:
             captured_creates.append(kwargs)
-            return SimpleNamespace(id="tap-container-1", start=lambda: None)
+            return SimpleNamespace(id=f"container-{len(captured_creates)}", start=lambda: None, remove=lambda force=True: None)
 
     stub_docker = SimpleNamespace(
         info=lambda: {"Runtimes": {"runc": {}, "runsc": {}}},
@@ -431,13 +431,12 @@ def test_apply_runtime_resource_env_and_sandbox_manager_injection(tmp_path: Path
         )
     )
 
-    assert len(captured_runs) == 1
-    run_call = captured_runs[0]
-    assert run_call["runtime"] == "runsc"
+    assert len(captured_runs) == 0
+    assert len(captured_creates) == 2
+    run_call = next(c for c in captured_creates if c["runtime"] == "runsc")
+    tap_call = next(c for c in captured_creates if c["runtime"] == "runc")
     assert run_call["mem_limit"] == "3g"
     assert run_call["environment"]["NODE_OPTIONS"] == "--max-old-space-size=1536"
     assert run_call["environment"]["OMP_NUM_THREADS"] == "2"
     assert run_call["environment"]["OPENBLAS_NUM_THREADS"] == "3"
-    assert len(captured_creates) == 1
-    assert captured_creates[0]["runtime"] == "runc"
-    assert captured_creates[0]["labels"]["branchbox.runtime"] == "runc"
+    assert tap_call["labels"]["branchbox.runtime"] == "runc"

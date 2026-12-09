@@ -19,6 +19,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+COPY --chown=appuser:appgrp alembic.ini ./
 COPY --chown=appuser:appgrp app ./app
 
 RUN mkdir -p /tmp/branchbox-sandboxes /tmp/branchbox-git-cache /data \

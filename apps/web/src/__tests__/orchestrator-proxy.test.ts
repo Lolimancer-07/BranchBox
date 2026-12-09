@@ -78,3 +78,48 @@ describe("Orchestrator Next proxy header sanitation & streaming", () => {
     expect(fwdHeaders.get("content-length")).toBe("1234");
   });
 });
+
+
+describe("proxyToOrchestrator redirect pass-through", () => {
+  it("preserves 302 status, Location, Set-Cookie, and manual redirect mode", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(null, {
+        status: 302,
+        headers: {
+          location: "https://github.com/login/oauth/authorize?client_id=abc",
+          "set-cookie": "bb_oauth_state=xyz; HttpOnly; Path=/",
+        },
+      })
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    try {
+      const fakeReq = {
+        method: "GET",
+        url: "http://branchbox.localtest.me/api/auth/github/login?next=%2Fdashboard",
+        nextUrl: new URL(
+          "http://branchbox.localtest.me/api/auth/github/login?next=%2Fdashboard"
+        ),
+        headers: new Headers({ host: "branchbox.localtest.me" }),
+        body: null,
+        arrayBuffer: async () => new ArrayBuffer(0),
+      };
+
+      const resp = await proxyToOrchestrator(
+        fakeReq as unknown as Parameters<typeof proxyToOrchestrator>[0],
+        "/api/auth/github/login"
+      );
+
+      expect(resp.status).toBe(302);
+      expect(resp.headers.get("location")).toBe(
+        "https://github.com/login/oauth/authorize?client_id=abc"
+      );
+      expect(resp.headers.get("set-cookie")).toContain("bb_oauth_state=xyz");
+      const [, init] = fetchMock.mock.calls[0];
+      expect(init.redirect).toBe("manual");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

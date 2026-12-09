@@ -1,17 +1,87 @@
-export function BrandLogo({ className = "" }: { className?: string }) {
+import React from "react";
+
+export interface BrandMarkProps {
+  size?: number;
+  variant?: "light" | "dark";
+  className?: string;
+}
+
+export function BrandMark({
+  size = 20,
+  variant = "light",
+  className = "",
+}: BrandMarkProps) {
+  const strokeColor = variant === "dark" ? "#FFFFFF" : "#111827";
+  const isCompact = size <= 16;
+  const bracketWidth = isCompact ? 3 : 2.5;
+  const branchWidth = isCompact ? 2.75 : 2.25;
+  const baseRadius = isCompact ? 2.5 : 2.1;
+  const tipRadius = isCompact ? 3 : 2.5;
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 32 32"
+      fill="none"
+      aria-hidden="true"
+      className={`shrink-0 ${className}`}
+    >
+      <path
+        d="M9.5 5H4.5V27H9.5"
+        stroke={strokeColor}
+        strokeWidth={bracketWidth}
+        strokeLinecap="square"
+        strokeLinejoin="miter"
+      />
+      <path
+        d="M22.5 5H27.5V27H22.5"
+        stroke={strokeColor}
+        strokeWidth={bracketWidth}
+        strokeLinecap="square"
+        strokeLinejoin="miter"
+      />
+      <path
+        d="M11.5 21.5V11.5"
+        stroke={strokeColor}
+        strokeWidth={branchWidth}
+        strokeLinecap="round"
+      />
+      <path
+        d="M11.5 18.5L20.5 10.5"
+        stroke={strokeColor}
+        strokeWidth={branchWidth}
+        strokeLinecap="round"
+      />
+      <circle cx="11.5" cy="21.5" r={baseRadius} fill={strokeColor} />
+      <circle cx="11.5" cy="11.5" r={baseRadius} fill={strokeColor} />
+      <circle cx="20.5" cy="10.5" r={tipRadius} fill="#0891B2" />
+    </svg>
+  );
+}
+
+export interface BrandLogoProps {
+  className?: string;
+  size?: number;
+  variant?: "light" | "dark";
+  wordmarkClassName?: string;
+}
+
+export function BrandLogo({
+  className = "",
+  size = 20,
+  variant = "light",
+  wordmarkClassName = "",
+}: BrandLogoProps) {
+  const textColor = variant === "dark" ? "text-[#FFFFFF]" : "text-[#111827]";
   return (
     <span className={`inline-flex items-center gap-2 ${className}`}>
-      <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true" className="shrink-0">
-        <rect x="1.5" y="1.5" width="15" height="15" rx="3.5" stroke="#111827" strokeWidth="1.5" />
-        <path
-          d="M6 5.5V12.5M6 9H9.5C10.6046 9 11.5 8.10457 11.5 7V5.5"
-          stroke="#111827"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-        />
-        <circle cx="11.5" cy="12" r="1.5" fill="#0891B2" />
-      </svg>
-      <span className="text-[14px] font-semibold tracking-tight text-[#111827]">branchbox</span>
+      <BrandMark size={size} variant={variant} />
+      <span
+        className={`whitespace-nowrap text-[14px] font-medium leading-5 tracking-[-0.03em] ${textColor} ${wordmarkClassName}`}
+      >
+        branchbox
+      </span>
     </span>
   );
 }

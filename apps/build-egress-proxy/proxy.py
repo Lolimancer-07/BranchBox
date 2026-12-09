@@ -13,6 +13,20 @@ logger = logging.getLogger("branchbox.build_egress_proxy")
 
 PROXY_HOST = os.environ.get("EGRESS_PROXY_HOST", "0.0.0.0")
 PROXY_PORT = int(os.environ.get("EGRESS_PROXY_PORT", "3128"))
+EGRESS_PROXY_MODE = os.environ.get("EGRESS_PROXY_MODE", "build").strip().lower()
+
+WORKSPACE_DEFAULT_ALLOWLIST = ",".join(
+    [
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "registry.npmjs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+    ]
+)
 
 DEFAULT_ALLOWLIST = ",".join(
     [
@@ -108,8 +122,14 @@ DEFAULT_ALLOWLIST = ",".join(
 )
 
 
-def parse_allowlist(raw: str | None = None) -> tuple[str, ...]:
-    src = raw if raw is not None else os.environ.get("BUILD_EGRESS_ALLOWLIST", DEFAULT_ALLOWLIST)
+def parse_allowlist(raw: str | None = None, *, mode: str | None = None) -> tuple[str, ...]:
+    eff_mode = (mode if mode is not None else os.environ.get("EGRESS_PROXY_MODE", EGRESS_PROXY_MODE)).strip().lower()
+    if raw is not None:
+        src = raw
+    elif eff_mode == "workspace":
+        src = os.environ.get("WORKSPACE_EGRESS_ALLOWLIST", WORKSPACE_DEFAULT_ALLOWLIST)
+    else:
+        src = os.environ.get("BUILD_EGRESS_ALLOWLIST", DEFAULT_ALLOWLIST)
     return tuple(item.strip().lower().lstrip(".") for item in src.split(",") if item.strip())
 
 
@@ -120,15 +140,32 @@ def is_host_allowlisted(hostname: str, allowlist: tuple[str, ...]) -> bool:
     return any(clean == dom or clean.endswith(f".{dom}") for dom in allowlist)
 
 
+_LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
+_ULA_V6 = ipaddress.ip_network("fc00::/7")
+
+
 def is_public_ip(ip_str: str) -> bool:
+    clean = ip_str.strip().strip("[]").split("%", 1)[0]
     try:
-        ip = ipaddress.ip_address(ip_str.split("%", 1)[0])
+        ip = ipaddress.ip_address(clean)
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         m = ip.ipv4_mapped
-        if m.is_private or m.is_loopback or m.is_link_local or m.is_multicast or m.is_reserved or m.is_unspecified:
+        if (
+            m in _LINK_LOCAL_V4
+            or m.is_private
+            or m.is_loopback
+            or m.is_link_local
+            or m.is_multicast
+            or m.is_reserved
+            or m.is_unspecified
+        ):
             return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _LINK_LOCAL_V4:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _ULA_V6:
+        return False
     return not (
         ip.is_private
         or ip.is_loopback
@@ -139,12 +176,25 @@ def is_public_ip(ip_str: str) -> bool:
     )
 
 
-async def resolve_safe_public_ips(hostname: str, port: int) -> list[str]:
-    allowlist = parse_allowlist()
-    if not is_host_allowlisted(hostname, allowlist):
-        raise PermissionError(f"Host '{hostname}' is not in BUILD_EGRESS_ALLOWLIST.")
+async def resolve_safe_public_ips(
+    hostname: str,
+    port: int,
+    *,
+    allowlist: tuple[str, ...] | None = None,
+) -> list[str]:
+    clean_host = (hostname or "").strip().strip("[]")
+    try:
+        ipaddress.ip_address(clean_host.split("%", 1)[0])
+        if not is_public_ip(clean_host):
+            raise PermissionError(f"Literal non-public IP '{hostname}' is forbidden by egress policy.")
+    except ValueError:
+        pass
+
+    eff_allowlist = allowlist if allowlist is not None else parse_allowlist()
+    if not is_host_allowlisted(clean_host, eff_allowlist):
+        raise PermissionError(f"Host '{hostname}' is not in egress allowlist.")
     loop = asyncio.get_running_loop()
-    infos = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    infos = await loop.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
     ips: list[str] = []
     for _family, _type, _proto, _canon, sockaddr in infos:
         ip_str = str(sockaddr[0])
@@ -214,7 +264,12 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
 
         if method.upper() == "CONNECT":
             host_port = target.strip()
-            if ":" in host_port:
+            if host_port.startswith("[") and "]" in host_port:
+                bracket_end = host_port.find("]")
+                host = host_port[1:bracket_end]
+                rest = host_port[bracket_end + 1 :]
+                port = int(rest[1:]) if rest.startswith(":") and rest[1:] else 443
+            elif ":" in host_port:
                 host, port_s = host_port.rsplit(":", 1)
                 port = int(port_s)
             else:

@@ -1,10 +1,17 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
+import re
+import secrets
+import socket
+import struct
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse, urlunparse
 
 import docker
 import httpx
@@ -22,6 +29,7 @@ from app.services.backing_services import (
     start_backing_services,
 )
 from app.services.builder import build_subroute_host
+from app.services.git_credentials import extract_github_owner_repo
 from app.services.health_prober import (
     discover_listening_ports_in_container,
     probe_http_via_traefik,
@@ -33,6 +41,9 @@ from app.services.health_prober import (
 from app.services.migrations import build_migration_plan, migration_env, run_migration_commands
 from app.services.security_policy import parse_mem_limit_bytes, validate_writable_relative_path
 
+if TYPE_CHECKING:
+    from app.services.git_credentials import WorkspaceCredentialService
+
 logger = logging.getLogger(__name__)
 
 _BLAS_THREAD_CAP_VARS = (
@@ -42,6 +53,7 @@ _BLAS_THREAD_CAP_VARS = (
     "NUMEXPR_NUM_THREADS",
     "TORCH_NUM_THREADS",
 )
+MANAGED_VOLUME_NAME_RE = re.compile(r"^branchbox-ws-[a-z0-9-]+$")
 
 
 def apply_runtime_resource_env(
@@ -70,9 +82,19 @@ class SandboxStartupError(RuntimeError):
 class SandboxManager:
     """Manages isolated branch containers, trusted tap sidecars, networks, and Traefik routing."""
 
-    def __init__(self, settings: Settings, docker_client: docker.DockerClient) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        docker_client: docker.DockerClient,
+        *,
+        cred_service: WorkspaceCredentialService | None = None,
+    ) -> None:
         self.settings = settings
         self.docker = docker_client
+        self.cred_service = cred_service
+
+    def set_credential_service(self, cred_service: WorkspaceCredentialService | None) -> None:
+        self.cred_service = cred_service
 
     @staticmethod
     def container_name(instance_id: str) -> str:
@@ -157,6 +179,77 @@ class SandboxManager:
             else:
                 build_env[key] = real_val
         return build_env, replacements
+
+    def _extract_network_subnet(self, net_name: str) -> str:
+        try:
+            net = self.docker.networks.get(net_name)
+            if hasattr(net, "reload"):
+                net.reload()
+            ipam_cfg = ((getattr(net, "attrs", None) or {}).get("IPAM") or {}).get("Config") or []
+            for entry in ipam_cfg:
+                if isinstance(entry, dict) and entry.get("Subnet"):
+                    return str(entry["Subnet"]).strip()
+        except Exception as exc:
+            logger.debug("Could not inspect subnet for network %s: %s", net_name, exc)
+        return ""
+
+    def _resolve_ws_egress_ips(self, egress_net_name: str) -> tuple[str, str]:
+        egress_proxy_ip = ""
+        orchestrator_ip = ""
+        try:
+            egress_net = self.docker.networks.get(egress_net_name)
+            if hasattr(egress_net, "reload"):
+                egress_net.reload()
+            containers = (getattr(egress_net, "attrs", None) or {}).get("Containers") or {}
+            for info in containers.values():
+                if not isinstance(info, dict):
+                    continue
+                cname = str(info.get("Name") or "").strip().lower()
+                raw_ip = str(info.get("IPv4Address") or "").split("/", 1)[0].strip()
+                if not raw_ip:
+                    continue
+                if "workspace-egress-proxy" in cname and not egress_proxy_ip:
+                    egress_proxy_ip = raw_ip
+                elif "orchestrator" in cname and not orchestrator_ip:
+                    orchestrator_ip = raw_ip
+        except Exception as exc:
+            logger.debug("Could not resolve service IPs on %s: %s", egress_net_name, exc)
+        return egress_proxy_ip, orchestrator_ip
+
+    def _extract_container_ip(self, container_obj: Any, net_name: str) -> str:
+        try:
+            if hasattr(container_obj, "reload"):
+                container_obj.reload()
+            nets = (getattr(container_obj, "attrs", None) or {}).get("NetworkSettings", {}).get("Networks") or {}
+            ip = str((nets.get(net_name) or {}).get("IPAddress") or "").strip()
+            if ip:
+                return ip
+        except Exception as exc:
+            logger.debug("Could not read container NetworkSettings IP for %s: %s", net_name, exc)
+        try:
+            net = self.docker.networks.get(net_name)
+            if hasattr(net, "reload"):
+                net.reload()
+            containers = (getattr(net, "attrs", None) or {}).get("Containers") or {}
+            cid = str(getattr(container_obj, "id", "") or "")
+            if cid and cid in containers:
+                raw_ip = str((containers[cid] or {}).get("IPv4Address") or "").split("/", 1)[0].strip()
+                if raw_ip:
+                    return raw_ip
+        except Exception as exc:
+            logger.debug("Could not read network Containers IP for %s: %s", net_name, exc)
+        return ""
+
+    @staticmethod
+    def _replace_url_host(raw_url: str, new_host: str) -> str:
+        clean = (raw_url or "").strip()
+        if not clean or not new_host:
+            return ""
+        parsed = urlparse(clean)
+        if not parsed.scheme or not parsed.hostname:
+            return ""
+        netloc = f"{new_host}:{parsed.port}" if parsed.port else new_host
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
 
     def _find_traefik_container(self):
         try:
@@ -248,6 +341,115 @@ class SandboxManager:
 
         return await asyncio.to_thread(_teardown)
 
+    @staticmethod
+    def build_terminal_exec_config(*, persistent_workspace: bool = False) -> tuple[list[str], dict[str, str], str]:
+        base_env = {
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "LANG": "C.UTF-8",
+        }
+        if not persistent_workspace:
+            return (
+                [
+                    "/bin/sh",
+                    "-c",
+                    "if [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi",
+                ],
+                {**base_env, "HISTFILE": "/tmp/.bash_history"},
+                "/app",
+            )
+        bootstrap = (
+            "mkdir -p /workspace/.bb-meta /tmp/tmux 2>/dev/null || true; "
+            "touch /workspace/.bb-meta/bash_history 2>/dev/null || true; "
+            'export HISTFILE="/workspace/.bb-meta/bash_history" '
+            'HISTSIZE="5000" '
+            'PROMPT_COMMAND="history -a" '
+            'TMUX_TMPDIR="/tmp/tmux" '
+            'GIT_CONFIG_GLOBAL="/tmp/bb-gitconfig"; '
+            '[ -x /bin/bash ] && export SHELL=/bin/bash; '
+            "if command -v tmux >/dev/null 2>&1; then "
+            'tmux set-environment -g GIT_CONFIG_GLOBAL "/tmp/bb-gitconfig" 2>/dev/null || true; '
+            "exec tmux new-session -A -s branchbox -c /workspace; "
+            "elif [ -x /bin/bash ]; then "
+            "exec /bin/bash -l; "
+            "else "
+            "exec /bin/sh -l; "
+            "fi"
+        )
+        return (
+            ["/bin/sh", "-c", bootstrap],
+            {
+                **base_env,
+                "HISTFILE": "/workspace/.bb-meta/bash_history",
+                "HISTSIZE": "5000",
+                "PROMPT_COMMAND": "history -a",
+                "TMUX_TMPDIR": "/tmp/tmux",
+                "GIT_CONFIG_GLOBAL": "/tmp/bb-gitconfig",
+            },
+            "/workspace",
+        )
+
+    async def ensure_workspace_volume(
+        self,
+        *,
+        project_id: str,
+        volume_name: str,
+        user_id: str = "",
+    ) -> str:
+        expected = f"branchbox-ws-{project_id}"
+        if volume_name != expected or not MANAGED_VOLUME_NAME_RE.match(volume_name):
+            raise SandboxStartupError(f"Invalid persistent workspace volume name '{volume_name}'.")
+
+        def _ensure() -> str:
+            try:
+                self.docker.volumes.get(volume_name)
+            except (NotFound, KeyError):
+                labels = {
+                    "branchbox.managed": "true",
+                    "branchbox.project_id": project_id,
+                    "branchbox.created_at": str(int(time.time())),
+                }
+                if user_id:
+                    labels["branchbox.user_id"] = user_id[:64]
+                self.docker.volumes.create(name=volume_name, labels=labels)
+            return volume_name
+
+        return await asyncio.to_thread(_ensure)
+
+    async def remove_workspace_volume_if_exists(self, volume_name: str) -> bool:
+        if not volume_name or not MANAGED_VOLUME_NAME_RE.match(volume_name):
+            return False
+
+        def _remove() -> bool:
+            try:
+                vol = self.docker.volumes.get(volume_name)
+                vol.remove(force=True)
+                return True
+            except (NotFound, KeyError, APIError):
+                return False
+
+        return await asyncio.to_thread(_remove)
+
+    async def measure_workspace_usage_mb(self, container_ref: str) -> float | None:
+        if not container_ref:
+            return None
+
+        def _measure() -> float | None:
+            try:
+                c = self.docker.containers.get(container_ref)
+                res = c.exec_run(["du", "-sk", "/workspace"], demux=False)
+                code = int(getattr(res, "exit_code", 1))
+                out = getattr(res, "output", b"") or b""
+                if code != 0 or not out:
+                    return None
+                text = out.decode("utf-8", errors="replace").strip() if isinstance(out, bytes) else str(out).strip()
+                first_tok = text.split()[0]
+                return round(int(first_tok) / 1024.0, 2)
+            except Exception:
+                return None
+
+        return await asyncio.to_thread(_measure)
+
     async def start_branch_container(
         self,
         *,
@@ -264,16 +466,30 @@ class SandboxManager:
         backing_reqs: BackingRequirements | None = None,
         backing_notes_out: list[str] | None = None,
         backing_statuses_out: list[BackingServiceStatus] | None = None,
+        persistent_project_id: str | None = None,
+        workspace_volume_name: str | None = None,
+        workspace_owner_id: str = "",
+        image_override: str | None = None,
+        source_type: str = "git",
+        repo_url: str | None = None,
     ) -> tuple[str, str, str, dict[str, int], SecurityPosture]:
         effective_runtime = await asyncio.to_thread(self.ensure_runtime_policy)
         net_name = await self.create_isolated_network(session_id, instance_id)
         cname = self.container_name(instance_id)
         tap_cname = self.tap_container_name(instance_id)
-        iname = self.image_name(instance_id)
+        iname = image_override or self.image_name(instance_id)
         limits = self.settings.get_resource_limits(stack.resource_profile)
         mem_limit_bytes = parse_mem_limit_bytes(limits.mem_limit)
         domain = self.settings.preview_domain
         primary_port = stack.primary_web_port or 3000
+        is_persistent = bool(persistent_project_id and workspace_volume_name)
+        if is_persistent:
+            assert persistent_project_id is not None and workspace_volume_name is not None
+            await self.ensure_workspace_volume(
+                project_id=persistent_project_id,
+                volume_name=workspace_volume_name,
+                user_id=workspace_owner_id,
+            )
 
         container_env: dict[str, str] = {
             **(hydrated_env or {}),
@@ -304,8 +520,34 @@ class SandboxManager:
             **public_env,
         }
         container_env["BRANCHBOX_PREVIEW_MODE"] = stack.preview_mode
-        if stack.use_workspace_copy:
+        if stack.use_workspace_copy or is_persistent:
             container_env["BRANCHBOX_WORKSPACE_COPY"] = "1"
+        raw_workspace_cred_token: str | None = None
+        effective_repo_url = (repo_url or "").strip()
+        if not effective_repo_url and owner and repo:
+            effective_repo_url = f"https://github.com/{owner}/{repo}"
+        proxy_url = (self.settings.workspace_egress_proxy_url or "").strip() if is_persistent else ""
+        wants_cred_bridge = bool(
+            is_persistent
+            and source_type == "git"
+            and self.cred_service is not None
+            and workspace_owner_id
+            and extract_github_owner_repo(effective_repo_url) is not None
+        )
+        if is_persistent:
+            container_env["BRANCHBOX_PERSISTENT_WORKSPACE"] = "1"
+            container_env["HISTFILE"] = "/workspace/.bb-meta/bash_history"
+            container_env["HISTSIZE"] = "5000"
+            container_env["PROMPT_COMMAND"] = "history -a"
+            container_env["TMUX_TMPDIR"] = "/tmp/tmux"
+            container_env["GIT_CONFIG_GLOBAL"] = "/tmp/bb-gitconfig"
+            if self.cred_service is not None and workspace_owner_id:
+                git_name, git_email = await self.cred_service.resolve_git_author(workspace_owner_id)
+                container_env["BRANCHBOX_GIT_USER_NAME"] = git_name
+                container_env["BRANCHBOX_GIT_USER_EMAIL"] = git_email
+            if wants_cred_bridge and self.cred_service is not None:
+                raw_workspace_cred_token = f"bbwc_{secrets.token_urlsafe(32)}"
+                container_env["WORKSPACE_CRED_TOKEN"] = raw_workspace_cred_token
         migration_plan = build_migration_plan(
             stack,
             timeout_seconds=self.settings.migration_timeout_seconds,
@@ -334,7 +576,7 @@ class SandboxManager:
                 clean_rel = validate_writable_relative_path(wdir)
                 if clean_rel and f"/app/{clean_rel}" not in tmpfs_mounts:
                     tmpfs_mounts[f"/app/{clean_rel}"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
-        if stack.use_workspace_copy:
+        if stack.use_workspace_copy and not is_persistent:
             ws_size = "512m" if stack.resource_profile == "polyglot_ml" else "256m"
             tmpfs_mounts["/workspace"] = f"rw,noexec,nosuid,nodev,mode=1777,size={ws_size}"
         if stack.has_node and stack.mode != "native_dockerfile":
@@ -397,6 +639,9 @@ class SandboxManager:
             "branchbox.network": net_name,
             "branchbox.runtime": effective_runtime,
         }
+        if is_persistent and persistent_project_id:
+            app_labels["branchbox.project_id"] = persistent_project_id
+            app_labels["branchbox.persistent"] = "true"
 
         tap_port_map: dict[str, int] = {"primary": 8081}
         extra_mappings: list[tuple[int, int]] = []
@@ -451,6 +696,9 @@ class SandboxManager:
             "branchbox.slug": branch_slug,
             "branchbox.runtime": "runc",
         }
+        if is_persistent and persistent_project_id:
+            tap_labels["branchbox.project_id"] = persistent_project_id
+            tap_labels["branchbox.persistent"] = "true"
         if use_https:
             tap_labels[f"traefik.http.routers.{cname}.tls"] = "true"
             tap_labels[f"traefik.http.routers.{cname}.tls.certresolver"] = "letsencrypt"
@@ -569,29 +817,33 @@ class SandboxManager:
                 backing_notes.extend(started_backing.notes)
                 backing_statuses.extend(started_backing.statuses)
 
-            app_container = self.docker.containers.run(
-                image=iname,
-                name=cname,
-                detach=True,
-                runtime=effective_runtime,
-                network=net_name,
-                networking_config={
+            run_kwargs: dict[str, Any] = {
+                "image": iname,
+                "name": cname,
+                "detach": True,
+                "runtime": effective_runtime,
+                "network": net_name,
+                "networking_config": {
                     net_name: self.docker.api.create_endpoint_config(aliases=["app"])
                 },
-                mem_limit=limits.mem_limit,
-                memswap_limit=mem_limit_bytes,
-                nano_cpus=limits.nano_cpus,
-                pids_limit=limits.pids_limit,
-                ulimits=ulimits,
-                read_only=True,
-                tmpfs=tmpfs_mounts,
-                cap_drop=["ALL"],
-                environment=run_env,
-                security_opt=["no-new-privileges:true"],
-                labels=app_labels,
-            )
+                "mem_limit": limits.mem_limit,
+                "memswap_limit": mem_limit_bytes,
+                "nano_cpus": limits.nano_cpus,
+                "pids_limit": limits.pids_limit,
+                "ulimits": ulimits,
+                "read_only": True,
+                "tmpfs": tmpfs_mounts,
+                "cap_drop": ["ALL"],
+                "environment": run_env,
+                "security_opt": ["no-new-privileges:true"],
+                "labels": app_labels,
+            }
+            if is_persistent and workspace_volume_name:
+                run_kwargs["volumes"] = {
+                    workspace_volume_name: {"bind": "/workspace", "mode": "rw"}
+                }
 
-            try:
+            def _create_tap() -> Any:
                 tap_container = self.docker.containers.create(
                     image=self.settings.tap_image,
                     name=tap_cname,
@@ -614,14 +866,163 @@ class SandboxManager:
                 try:
                     tap_redis_net = self.docker.networks.get(self.settings.branchbox_tap_redis_network)
                     tap_redis_net.connect(tap_container)
+                except (NotFound, KeyError):
+                    pass
+                return tap_container
+
+            def _cleanup_aux() -> None:
+                for aux_name in (tap_cname, *backing_container_names(instance_id)):
+                    try:
+                        self.docker.containers.get(aux_name).remove(force=True)
+                    except Exception as cleanup_exc:
+                        logger.debug("Auxiliary container %s cleanup failed: %s", aux_name, cleanup_exc)
+
+            # Start the tap first: its Python boot is the longest pole, so app
+            # container creation/start and app boot overlap with it.
+            tap_container: Any = None
+            app_container: Any = None
+            try:
+                tap_container = _create_tap()
+                tap_container.start()
+                app_container = self.docker.containers.create(**run_kwargs)
+                app_container.start()
+            except Exception:
+                for container in (tap_container, app_container):
+                    if container is not None:
+                        try:
+                            container.remove(force=True)
+                        except Exception as cleanup_exc:
+                            logger.debug("Container cleanup failed: %s", cleanup_exc)
+                _cleanup_aux()
+                raise
+            return str(app_container.id), str(tap_container.id), backing_notes, backing_statuses
+
+        def _prepare_and_start_persistent_tap() -> tuple[Any, str, dict[str, str], list[str], list[BackingServiceStatus]]:
+            for name in (tap_cname, cname, *backing_container_names(instance_id)):
+                try:
+                    existing = self.docker.containers.get(name)
+                    existing.remove(force=True)
                 except NotFound:
                     pass
-                tap_container.start()
-            except Exception:
+
+            try:
+                self.docker.images.get(self.settings.tap_image)
+            except ImageNotFound as exc:
+                raise SandboxStartupError(
+                    f"Tap sidecar image '{self.settings.tap_image}' not found. "
+                    "Build it with: docker compose build tap-sidecar"
+                ) from exc
+
+            run_env = dict(container_env)
+            backing_notes: list[str] = []
+            backing_statuses: list[BackingServiceStatus] = []
+            if (
+                self.settings.effective_backing_services_enabled()
+                and backing_reqs is not None
+                and backing_reqs.requested_kinds
+            ):
+                started_backing = start_backing_services(
+                    self.docker,
+                    session_id=session_id,
+                    instance_id=instance_id,
+                    net_name=net_name,
+                    effective_runtime=effective_runtime,
+                    requirements=backing_reqs,
+                    hydrated_env=hydrated_env,
+                    max_sidecars_per_branch=self.settings.max_backing_sidecars_per_branch,
+                    max_sidecars_total=self.settings.max_backing_sidecars_total,
+                    data_size=self.settings.backing_data_size,
+                )
+                run_env.update(started_backing.env_overrides)
+                backing_notes.extend(started_backing.notes)
+                backing_statuses.extend(started_backing.statuses)
+
+            egress_net = None
+            egress_net_name = (self.settings.workspace_egress_network or "").strip()
+            if egress_net_name:
                 try:
-                    app_container.remove(force=True)
-                except Exception as cleanup_exc:
-                    logger.debug("App container cleanup failed: %s", cleanup_exc)
+                    egress_net = self.docker.networks.get(egress_net_name)
+                except (NotFound, KeyError):
+                    egress_net = None
+
+            pers_tap_env = dict(tap_env)
+            egress_proxy_ip = ""
+            orchestrator_ip = ""
+            if egress_net is not None:
+                egress_proxy_ip, orchestrator_ip = self._resolve_ws_egress_ips(egress_net_name)
+                iso_cidr = self._extract_network_subnet(net_name)
+                if iso_cidr:
+                    pers_tap_env["TAP_ISO_CIDR"] = iso_cidr
+                if proxy_url:
+                    pers_tap_env["TAP_EGRESS_LISTEN_PORT"] = "8888"
+                    pers_tap_env["WORKSPACE_EGRESS_UPSTREAM"] = proxy_url
+                    if egress_proxy_ip:
+                        pers_tap_env["WORKSPACE_EGRESS_FALLBACK_HOST"] = egress_proxy_ip
+                if wants_cred_bridge:
+                    pers_tap_env["TAP_CRED_LISTEN_PORT"] = "8889"
+                    pers_tap_env["WORKSPACE_CRED_UPSTREAM"] = self.settings.workspace_cred_url
+                    fallback_cred_url = self._replace_url_host(
+                        self.settings.workspace_cred_url, orchestrator_ip
+                    )
+                    if fallback_cred_url:
+                        pers_tap_env["WORKSPACE_CRED_FALLBACK_URL"] = fallback_cred_url
+
+            tap_container: Any = None
+            try:
+                tap_container = self.docker.containers.create(
+                    image=self.settings.tap_image,
+                    name=tap_cname,
+                    detach=True,
+                    runtime="runc",
+                    network=edge_network_name,
+                    mem_limit=self.settings.tap_mem_limit,
+                    memswap_limit=parse_mem_limit_bytes(self.settings.tap_mem_limit),
+                    nano_cpus=self.settings.tap_nano_cpus,
+                    pids_limit=self.settings.tap_pids_limit,
+                    cap_drop=["ALL"],
+                    read_only=True,
+                    tmpfs={"/tmp": "rw,noexec,nosuid,nodev,size=16m"},
+                    environment=pers_tap_env,
+                    security_opt=["no-new-privileges:true"],
+                    labels=tap_labels,
+                )
+                iso_net = self.docker.networks.get(net_name)
+                iso_net.connect(tap_container)
+                try:
+                    tap_redis_net = self.docker.networks.get(self.settings.branchbox_tap_redis_network)
+                    tap_redis_net.connect(tap_container)
+                except (NotFound, KeyError):
+                    pass
+                if egress_net is not None:
+                    egress_net.connect(tap_container)
+                tap_container.start()
+                tap_host = self._extract_container_ip(tap_container, net_name) or tap_cname
+                if egress_net is not None:
+                    if proxy_url:
+                        bridge_proxy = f"http://{tap_host}:8888"
+                        no_proxy_val = (
+                            "localhost,127.0.0.1,orchestrator,app,postgres,redis,mysql,mongo,.local,.internal"
+                        )
+                        run_env["HTTP_PROXY"] = bridge_proxy
+                        run_env["HTTPS_PROXY"] = bridge_proxy
+                        run_env["http_proxy"] = bridge_proxy
+                        run_env["https_proxy"] = bridge_proxy
+                        run_env["NO_PROXY"] = no_proxy_val
+                        run_env["no_proxy"] = no_proxy_val
+                    if wants_cred_bridge:
+                        run_env["BRANCHBOX_CREDENTIAL_URL"] = f"http://{tap_host}:8889/internal/git-credentials"
+                elif wants_cred_bridge:
+                    run_env["BRANCHBOX_CREDENTIAL_URL"] = (
+                        self._replace_url_host(self.settings.workspace_cred_url, orchestrator_ip)
+                        or self.settings.workspace_cred_url
+                    )
+                return tap_container, str(tap_container.id), run_env, backing_notes, backing_statuses
+            except Exception:
+                if tap_container is not None:
+                    try:
+                        tap_container.remove(force=True)
+                    except Exception as cleanup_exc:
+                        logger.debug("Tap container cleanup failed: %s", cleanup_exc)
                 for aux_name in (tap_cname, *backing_container_names(instance_id)):
                     try:
                         self.docker.containers.get(aux_name).remove(force=True)
@@ -629,9 +1030,78 @@ class SandboxManager:
                         logger.debug("Auxiliary container %s cleanup failed: %s", aux_name, cleanup_exc)
                 raise
 
-            return str(app_container.id), str(tap_container.id), backing_notes, backing_statuses
+        def _create_persistent_app(run_env: dict[str, str]) -> Any:
+            create_kwargs: dict[str, Any] = {
+                "image": iname,
+                "name": cname,
+                "detach": True,
+                "runtime": effective_runtime,
+                "network": net_name,
+                "networking_config": {
+                    net_name: self.docker.api.create_endpoint_config(aliases=["app"])
+                },
+                "mem_limit": limits.mem_limit,
+                "memswap_limit": mem_limit_bytes,
+                "nano_cpus": limits.nano_cpus,
+                "pids_limit": limits.pids_limit,
+                "ulimits": ulimits,
+                "read_only": True,
+                "tmpfs": tmpfs_mounts,
+                "cap_drop": ["ALL"],
+                "environment": run_env,
+                "security_opt": ["no-new-privileges:true"],
+                "labels": app_labels,
+            }
+            if workspace_volume_name:
+                create_kwargs["volumes"] = {
+                    workspace_volume_name: {"bind": "/workspace", "mode": "rw"}
+                }
+            return self.docker.containers.create(**create_kwargs)
 
-        container_id, tap_container_id, backing_notes, backing_statuses = await asyncio.to_thread(_run)
+        if is_persistent:
+            tap_container, tap_container_id, run_env, backing_notes, backing_statuses = await asyncio.to_thread(
+                _prepare_and_start_persistent_tap
+            )
+            app_container: Any = None
+            app_cid = ""
+            try:
+                app_container = await asyncio.to_thread(_create_persistent_app, run_env)
+                app_cid = str(app_container.id)
+                if (
+                    raw_workspace_cred_token
+                    and self.cred_service is not None
+                    and persistent_project_id
+                ):
+                    await self.cred_service.issue_container_token(
+                        project_id=persistent_project_id,
+                        user_id=workspace_owner_id,
+                        container_id=app_cid,
+                        session_id=session_id,
+                        repo_url=effective_repo_url,
+                        raw_token=raw_workspace_cred_token,
+                    )
+                await asyncio.to_thread(app_container.start)
+                container_id = app_cid
+            except Exception:
+                if app_cid and self.cred_service is not None:
+                    try:
+                        await self.cred_service.revoke_for_container(app_cid)
+                    except Exception as cred_exc:
+                        logger.debug("Credential revoke failed for %s: %s", app_cid, cred_exc)
+                for c_obj in (app_container, tap_container):
+                    if c_obj is not None:
+                        try:
+                            await asyncio.to_thread(c_obj.remove, force=True)
+                        except Exception as rm_exc:
+                            logger.debug("Container cleanup removal failed: %s", rm_exc)
+                for aux_name in (cname, tap_cname, *backing_container_names(instance_id)):
+                    try:
+                        await self.remove_container_if_exists(aux_name)
+                    except Exception as rm_exc:
+                        logger.debug("Cleanup removal failed for %s: %s", aux_name, rm_exc)
+                raise
+        else:
+            container_id, tap_container_id, backing_notes, backing_statuses = await asyncio.to_thread(_run)
         if backing_notes_out is not None:
             backing_notes_out.extend(backing_notes)
         if backing_statuses_out is not None:
@@ -861,7 +1331,7 @@ class SandboxManager:
                             ]
                         )
 
-                await asyncio.sleep(0.25 if attempt <= 10 else 0.5)
+                await asyncio.sleep(0.12 if attempt <= 10 else 0.5)
 
         raise SandboxStartupError(
             f"Sandbox timed out after {timeout_s}s: {last_err}"
@@ -904,15 +1374,151 @@ class SandboxManager:
         )
 
     async def remove_container_if_exists(self, container_ref: str) -> bool:
-        def _remove() -> bool:
+        def _remove() -> tuple[bool, str | None]:
             try:
                 container = self.docker.containers.get(container_ref)
+                cid = str(getattr(container, "id", "") or "") or None
                 container.remove(force=True)
-                return True
+                return True, cid
             except NotFound:
-                return False
+                return False, None
 
-        return await asyncio.to_thread(_remove)
+        removed, cid = await asyncio.to_thread(_remove)
+        if self.cred_service is not None:
+            if cid:
+                await self.cred_service.revoke_for_container(cid)
+            if container_ref and container_ref != cid:
+                await self.cred_service.revoke_for_container(container_ref)
+        return removed
+
+    async def exec_container_command(
+        self,
+        container_ref: str,
+        cmd: list[str],
+        *,
+        workdir: str = "/workspace",
+    ) -> tuple[int, str]:
+        def _exec() -> tuple[int, str]:
+            container = self.docker.containers.get(container_ref)
+            res = container.exec_run(cmd, workdir=workdir, demux=False)
+            raw_out = getattr(res, "output", b"")
+            if isinstance(raw_out, (bytes, bytearray)):
+                text = raw_out.decode("utf-8", errors="replace")
+            else:
+                text = str(raw_out or "")
+            exit_code = getattr(res, "exit_code", None)
+            return (int(exit_code) if exit_code is not None else 1), text
+
+        return await asyncio.to_thread(_exec)
+
+    @staticmethod
+    def _decode_multiplexed_output(raw: bytes) -> tuple[str, str]:
+        if not raw:
+            return "", ""
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        pos = 0
+        total = len(raw)
+        parsed_any = False
+        while pos + 8 <= total:
+            stream_id = raw[pos]
+            if stream_id not in {0, 1, 2} or raw[pos + 1 : pos + 4] != b"\x00\x00\x00":
+                if not parsed_any:
+                    return raw.decode("utf-8", errors="replace"), ""
+                stdout_chunks.append(raw[pos:])
+                break
+            (frame_len,) = struct.unpack(">I", raw[pos + 4 : pos + 8])
+            pos += 8
+            if pos + frame_len > total:
+                stdout_chunks.append(raw[pos:])
+                break
+            payload = raw[pos : pos + frame_len]
+            if stream_id == 2:
+                stderr_chunks.append(payload)
+            else:
+                stdout_chunks.append(payload)
+            pos += frame_len
+            parsed_any = True
+        if not parsed_any and pos < total:
+            return raw.decode("utf-8", errors="replace"), ""
+        return (
+            b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+            b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+        )
+
+    async def exec_container_with_stdin(
+        self,
+        container_ref: str,
+        cmd: list[str],
+        stdin_data: bytes | str,
+        *,
+        workdir: str = "/workspace",
+        timeout_seconds: float = 30.0,
+    ) -> tuple[int, str, str]:
+        payload_bytes = stdin_data.encode("utf-8") if isinstance(stdin_data, str) else stdin_data
+
+        def _exec_io() -> tuple[int, str, str]:
+            exec_res = self.docker.api.exec_create(
+                container=container_ref,
+                cmd=cmd,
+                stdin=True,
+                stdout=True,
+                stderr=True,
+                tty=False,
+                workdir=workdir,
+            )
+            exec_id = exec_res["Id"]
+            sock = self.docker.api.exec_start(
+                exec_id=exec_id,
+                detach=False,
+                tty=False,
+                stream=False,
+                socket=True,
+            )
+            raw_sock = getattr(sock, "_sock", None)
+            if raw_sock is None and hasattr(sock, "_response") and hasattr(sock._response, "fp"):
+                raw_sock = getattr(sock._response.fp.raw, "_sock", None)
+            try:
+                if raw_sock is not None:
+                    raw_sock.settimeout(timeout_seconds)
+                if payload_bytes:
+                    if raw_sock is not None:
+                        raw_sock.sendall(payload_bytes)
+                    elif hasattr(sock, "write"):
+                        sock.write(payload_bytes)
+                if raw_sock is not None and hasattr(raw_sock, "shutdown"):
+                    try:
+                        raw_sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+
+                out_buf = bytearray()
+                read_fn = getattr(sock, "read", None)
+                while True:
+                    if callable(read_fn):
+                        chunk = read_fn(65536)
+                    elif raw_sock is not None:
+                        chunk = raw_sock.recv(65536)
+                    else:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    out_buf.extend(chunk)
+            finally:
+                try:
+                    sock.close()
+                except Exception as exc:
+                    logger.debug("Could not close stdin exec socket handle: %s", exc)
+
+            stdout_txt, stderr_txt = self._decode_multiplexed_output(bytes(out_buf))
+            try:
+                inspect_res = self.docker.api.exec_inspect(exec_id)
+                exit_code = inspect_res.get("ExitCode")
+            except Exception:
+                exit_code = 0
+            return (int(exit_code) if exit_code is not None else 1), stdout_txt, stderr_txt
+
+        return await asyncio.to_thread(_exec_io)
 
     async def remove_image_if_exists(self, image_ref: str) -> bool:
         def _remove() -> bool:
@@ -930,21 +1536,29 @@ class SandboxManager:
         for name in backing_container_names(instance_id):
             await self.remove_container_if_exists(name)
 
-        def _remove_labeled() -> None:
+        def _remove_labeled() -> list[str]:
+            removed_cids: list[str] = []
             try:
                 tagged = self.docker.containers.list(
                     all=True,
                     filters={"label": f"branchbox.instance_id={instance_id}"},
                 )
             except Exception:
-                return
+                return removed_cids
             for container in tagged:
+                cid = str(getattr(container, "id", "") or "")
+                if cid:
+                    removed_cids.append(cid)
                 try:
                     container.remove(force=True)
                 except Exception as exc:
                     logger.debug("Labeled container cleanup failed: %s", exc)
+            return removed_cids
 
-        await asyncio.to_thread(_remove_labeled)
+        removed_cids = await asyncio.to_thread(_remove_labeled)
+        if self.cred_service is not None:
+            for cid in removed_cids:
+                await self.cred_service.revoke_for_container(cid)
         await self.teardown_isolated_network(self.network_name(instance_id))
         await self.remove_image_if_exists(self.image_name(instance_id))
 
@@ -955,27 +1569,23 @@ class SandboxManager:
         initial_cols: int = 80,
         initial_rows: int = 24,
         on_activity: Callable[[], Awaitable[None]] | None = None,
+        persistent_workspace: bool = False,
     ) -> None:
-        """Attach an interactive PTY session (bash/sh) to a sandbox container and bridge it to WebSocket."""
+        """Attach an interactive PTY session (tmux/bash/sh) to a sandbox container and bridge it to WebSocket."""
+        cmd, pty_env, workdir = self.build_terminal_exec_config(
+            persistent_workspace=persistent_workspace
+        )
+
         def _create_exec():
             exec_res = self.docker.api.exec_create(
                 container=container.id,
-                cmd=[
-                    "/bin/sh",
-                    "-c",
-                    "if [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi",
-                ],
+                cmd=cmd,
                 stdin=True,
                 stdout=True,
                 stderr=True,
                 tty=True,
-                environment={
-                    "TERM": "xterm-256color",
-                    "COLORTERM": "truecolor",
-                    "LANG": "C.UTF-8",
-                    "HISTFILE": "/tmp/.bash_history",
-                },
-                workdir="/app",
+                environment=pty_env,
+                workdir=workdir,
             )
             exec_id = exec_res["Id"]
             sock = self.docker.api.exec_start(

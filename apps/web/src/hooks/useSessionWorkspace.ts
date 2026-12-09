@@ -4,6 +4,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { apiFetch } from "../lib/auth-client";
 import { mark, measure } from "../lib/perf";
+import {
+  createGitProject,
+  getProject,
+  getProjectGitStatus,
+  sleepProject,
+  wakeProject,
+} from "../lib/projects-client";
 import { BranchBoxStreamClient, WsConnectionState } from "../lib/ws-client";
 import { StreamLogItem } from "../components/MultiBranchLogDrawer";
 import {
@@ -25,19 +32,36 @@ import {
   SessionOverrides,
   StageTimings,
   StreamEnvelope,
+  GitStatusResponse,
+  ProjectResponse,
   readApiJson,
 } from "../components/types";
 
 export type ViewMode = "split" | "diff" | "runtime" | "split_runtime" | "both" | "terminal";
 
-export function useSessionWorkspace(sessionId: string) {
+export interface UseSessionWorkspaceOptions {
+  projectId?: string | null;
+}
+
+export function useSessionWorkspace(
+  sessionId: string,
+  options?: UseSessionWorkspaceOptions
+) {
   const router = useRouter();
+  const explicitProjectId = options?.projectId ?? null;
 
   const [session, setSession] = useState<SandboxSession | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pollWarning, setPollWarning] = useState<string | null>(null);
+  const [project, setProject] = useState<ProjectResponse | null>(null);
+  const [isWakingProject, setIsWakingProject] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
+  const [gitStatus, setGitStatus] = useState<GitStatusResponse | null>(null);
+  const [isPuttingToSleep, setIsPuttingToSleep] = useState(false);
+  const [isSavingPersistentProject, setIsSavingPersistentProject] = useState(false);
   const pollFailuresRef = useRef(0);
+  const wakeTriggeredRef = useRef(false);
 
   const [viewMode, setViewMode] = useState<ViewMode>("split");
   const [diffSummary, setDiffSummary] = useState<DiffResponse | null>(null);
@@ -554,7 +578,9 @@ export function useSessionWorkspace(sessionId: string) {
 
   useEffect(() => {
     if (!sessionStatus || sessionStatus === "stopped") return;
-    const ms = sessionStatus === "running" ? 8000 : 1200;
+    // Poll fast while the preview is coming up, then back off once it is running.
+    const ms =
+      sessionStatus === "running" ? 8000 : sessionStatus === "initializing" ? 350 : 4000;
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
         return;
@@ -853,12 +879,178 @@ export function useSessionWorkspace(sessionId: string) {
     return repoBranches.filter((b) => !activeSet.has(b.name));
   }, [repoBranches, session]);
 
+  const activeProjectId = explicitProjectId ?? session?.persistent_project_id ?? null;
+
+  const refreshGitStatus = useCallback(async () => {
+    if (!activeProjectId || isUploadSession || session?.status !== "running") {
+      return;
+    }
+    try {
+      const statusResp = await getProjectGitStatus(activeProjectId);
+      setGitStatus(statusResp);
+    } catch {
+      // Git status polling is non-fatal
+    }
+  }, [activeProjectId, isUploadSession, session?.status]);
+
+  useEffect(() => {
+    if (!activeProjectId) return;
+    let active = true;
+
+    const loadOrWakeProject = async () => {
+      try {
+        const proj = await getProject(activeProjectId);
+        if (!active) return;
+        setProject(proj);
+        setProjectError(null);
+
+        const needsWake =
+          proj.workspace_status === "sleeping" ||
+          proj.workspace_status === "stopped" ||
+          !proj.active_session_id;
+
+        if (needsWake && !wakeTriggeredRef.current) {
+          wakeTriggeredRef.current = true;
+          setSessionError(null);
+          setIsWakingProject(true);
+          const woken = await wakeProject(activeProjectId);
+          if (!active) return;
+          setProject(woken);
+          if (woken.active_session_id && woken.active_session_id !== sessionId) {
+            router.replace(
+              `/session/${woken.active_session_id}?project=${encodeURIComponent(woken.id)}`
+            );
+            return;
+          }
+          await fetchSession();
+        } else if (proj.workspace_status === "running") {
+          setIsWakingProject(false);
+        }
+      } catch (err) {
+        if (!active) return;
+        setIsWakingProject(false);
+        setProjectError(err instanceof Error ? err.message : "Failed to load persistent project.");
+      }
+    };
+
+    void loadOrWakeProject();
+    return () => {
+      active = false;
+    };
+  }, [activeProjectId, fetchSession, router, sessionId]);
+
+  const effectiveIsWakingProject =
+    isWakingProject &&
+    session?.status !== "running" &&
+    session?.status !== "failed";
+
+  useEffect(() => {
+    if (!activeProjectId || isUploadSession || session?.status !== "running") return;
+    let active = true;
+    const poll = () => {
+      void getProjectGitStatus(activeProjectId)
+        .then((statusResp) => {
+          if (active) setGitStatus(statusResp);
+        })
+        .catch(() => {
+          // Git status polling is non-fatal
+        });
+    };
+    poll();
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      poll();
+    }, 15_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [activeProjectId, isUploadSession, session?.status]);
+
+  const handleWakeProject = useCallback(async () => {
+    if (!activeProjectId) return;
+    setIsWakingProject(true);
+    setProjectError(null);
+    setActionError(null);
+    try {
+      const woken = await wakeProject(activeProjectId);
+      setProject(woken);
+      if (woken.active_session_id && woken.active_session_id !== sessionId) {
+        router.replace(
+          `/session/${woken.active_session_id}?project=${encodeURIComponent(woken.id)}`
+        );
+        return;
+      }
+      await fetchSession();
+    } catch (err) {
+      setIsWakingProject(false);
+      const msg = err instanceof Error ? err.message : "Failed to wake workspace.";
+      setProjectError(msg);
+      setActionError(msg);
+    }
+  }, [activeProjectId, fetchSession, router, sessionId]);
+
+  const handleSleepProject = useCallback(async () => {
+    if (!activeProjectId) return;
+    setIsPuttingToSleep(true);
+    setActionError(null);
+    try {
+      const slept = await sleepProject(activeProjectId);
+      setProject(slept);
+      await fetchSession();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to put workspace to sleep.");
+    } finally {
+      setIsPuttingToSleep(false);
+    }
+  }, [activeProjectId, fetchSession]);
+
+  const handleSaveAsPersistentProject = useCallback(async () => {
+    if (!session || isUploadSession || activeProjectId) return;
+    setIsSavingPersistentProject(true);
+    setActionError(null);
+    try {
+      const created = await createGitProject({
+        repoUrl: session.repo_url,
+        name: session.repo_name,
+        branch: session.instances[0]?.branch_name || session.base_branch,
+        autoStart: true,
+      });
+      setProject(created);
+      if (created.active_session_id) {
+        router.push(
+          `/session/${created.active_session_id}?project=${encodeURIComponent(created.id)}`
+        );
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to save as persistent project."
+      );
+    } finally {
+      setIsSavingPersistentProject(false);
+    }
+  }, [activeProjectId, isUploadSession, router, session]);
+
   return {
     session,
     sessionError,
     actionError,
     setActionError,
     pollWarning,
+    activeProjectId,
+    project,
+    setProject,
+    isWakingProject: effectiveIsWakingProject,
+    projectError,
+    gitStatus,
+    isPuttingToSleep,
+    isSavingPersistentProject,
+    refreshGitStatus,
+    handleWakeProject,
+    handleSleepProject,
+    handleSaveAsPersistentProject,
     viewMode,
     setViewMode: setViewModeSafe,
     diffSummary,
