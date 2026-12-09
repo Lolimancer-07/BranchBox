@@ -1688,6 +1688,36 @@ class SessionOrchestrator:
                 exclude_vcs_context=exclude_vcs_context,
             )
 
+    async def build_production_image(
+        self,
+        *,
+        clone_dir: Path,
+        img_name: str,
+        stack: DetectedStack,
+        public_env: dict[str, str],
+        build_log: Callable[[str], Awaitable[None]],
+        sys_log: Callable[[str], Awaitable[None]],
+        cache_registry: str = "",
+        cache_key: str = "",
+        telemetry_out: dict[str, Any] | None = None,
+    ) -> None:
+        """Build an immutable production image strictly without fast-preview auto-heal bypasses."""
+        if stack.preview_mode != "production" and stack.mode != "native_dockerfile":
+            raise BuildError("Production deployments must use preview_mode='production'.")
+        await self._build_single_stack(
+            clone_dir=clone_dir,
+            img_name=img_name,
+            stack=stack,
+            public_env=public_env,
+            build_log=build_log,
+            sys_log=sys_log,
+            cache_registry=cache_registry,
+            cache_key=cache_key,
+            telemetry_out=telemetry_out,
+            heal_opts=BuildHealOptions(),
+            exclude_vcs_context=True,
+        )
+
     async def _build_with_fallbacks(
         self,
         *,

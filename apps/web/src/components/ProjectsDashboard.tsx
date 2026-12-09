@@ -15,12 +15,14 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Rocket,
   Trash2,
   X,
 } from "lucide-react";
 
 import AccountMenu from "./AccountMenu";
 import { BrandLogo } from "./BrandLogo";
+import ProjectDeploymentsModal from "./ProjectDeploymentsModal";
 import ProjectSecretsModal from "./ProjectSecretsModal";
 import { RepoForm } from "./RepoForm";
 import type {
@@ -125,6 +127,7 @@ export default function ProjectsDashboard({
   const [busyProjectId, setBusyProjectId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [secretsProject, setSecretsProject] = useState<ProjectResponse | null>(null);
+  const [deployProject, setDeployProject] = useState<ProjectResponse | null>(null);
 
   const navigate = useCallback(
     (url: string) => {
@@ -562,6 +565,16 @@ export default function ProjectsDashboard({
                               <span>Env Secrets</span>
                             </button>
 
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setDeployProject(project)}
+                              className="inline-flex h-7 items-center gap-1 rounded-md border border-[#0891B2] bg-[#ECFEFF] px-2.5 text-xs font-medium text-[#0E7490] hover:bg-[#CFFAFE] disabled:opacity-50"
+                            >
+                              <Rocket className="h-3 w-3 text-[#0891B2]" />
+                              <span>Deploy</span>
+                            </button>
+
                             {isConfirmingDelete ? (
                               <div className="inline-flex items-center gap-1">
                                 <button
@@ -627,6 +640,15 @@ export default function ProjectsDashboard({
             }
             await handleWake(secretsProject);
           }}
+        />
+      )}
+      {deployProject && (
+        <ProjectDeploymentsModal
+          projectId={deployProject.id}
+          projectName={deployProject.name}
+          defaultBranch={deployProject.default_branch}
+          isOpen={true}
+          onClose={() => setDeployProject(null)}
         />
       )}
     </div>

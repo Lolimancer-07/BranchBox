@@ -22,6 +22,7 @@ import {
   KeyRound,
   Moon,
   RefreshCw,
+  Rocket,
   RotateCcw,
   Rows2,
   SlidersHorizontal,
@@ -80,6 +81,7 @@ interface WorkspaceTopBarProps {
   onLogout?: () => Promise<void> | void;
   project?: ProjectResponse | null;
   onOpenSecrets?: () => void;
+  onOpenDeployments?: () => void;
   onSleepProject?: () => Promise<void> | void;
   isPuttingToSleep?: boolean;
   onSaveAsPersistentProject?: () => Promise<void> | void;
@@ -166,6 +168,7 @@ export function WorkspaceTopBar({
   onLogout,
   project,
   onOpenSecrets,
+  onOpenDeployments,
   onSleepProject,
   isPuttingToSleep = false,
   onSaveAsPersistentProject,
@@ -490,6 +493,19 @@ export function WorkspaceTopBar({
         )}
 
         <ShareSnapshotButton sessionId={sessionId} disabled={!session} />
+
+        {/* Production Deploy Button (persistent workspaces) */}
+        {project && onOpenDeployments && (
+          <button
+            type="button"
+            onClick={onOpenDeployments}
+            title="Production deploys, custom domains, and scale-to-zero hosting"
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#0891B2] bg-[#ECFEFF] px-2.5 text-[12px] font-medium text-[#0E7490] transition-colors duration-100 hover:bg-[#CFFAFE] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2]"
+          >
+            <Rocket className="h-3.5 w-3.5 text-[#0891B2]" aria-hidden="true" />
+            <span>Deploy</span>
+          </button>
+        )}
 
         {/* Subtle Vertical Divider */}
         <div className="mx-1 h-4 w-px bg-[#E5E7EB]" aria-hidden="true" />

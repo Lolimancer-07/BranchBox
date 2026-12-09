@@ -32,15 +32,24 @@ networks:
 
 services:
   traefik:
-    image: traefik:v3
+    image: traefik:v3.6
     container_name: branchbox-traefik
     restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mkdir -p /etc/traefik/dynamic
+        chown 1001:1001 /etc/traefik/dynamic
+        chmod 755 /etc/traefik/dynamic
+        exec traefik
     ports:
       - "${BIND_ADDR:-127.0.0.1}:80:80"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
-      - ./traefik/traefik.dynamic.dev.yml:/etc/traefik/traefik.dynamic.dev.yml:ro
+      - traefik-dynamic:/etc/traefik/dynamic
+      - ./traefik/traefik.dynamic.dev.yml:/etc/traefik/dynamic/00-base.yml:ro
     networks:
       - branchbox-net
       - branchbox-tap-edge
@@ -101,6 +110,7 @@ services:
     environment:
       DOCKER_PROXY_HOST: 0.0.0.0
       DOCKER_PROXY_PORT: 2375
+      SABLIER_PROXY_PORT: 2376
       REQUIRE_GVISOR: ${REQUIRE_GVISOR:-true}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -112,6 +122,29 @@ services:
       timeout: 3s
       retries: 10
       start_period: 3s
+
+  sablier:
+    image: sablierapp/sablier:1.9.0
+    container_name: branchbox-sablier
+    restart: unless-stopped
+    mem_limit: 64m
+    command:
+      - start
+      - --provider.name=docker
+    environment:
+      DOCKER_HOST: tcp://docker-proxy:2376
+    networks:
+      - branchbox-net
+      - branchbox-build-ctrl
+    depends_on:
+      docker-proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/bin/sablier", "health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
   build-egress-proxy:
     build:
@@ -357,6 +390,15 @@ services:
       WORKSPACE_QUOTA_MB: ${WORKSPACE_QUOTA_MB:-1024}
       WORKSPACE_EGRESS_NETWORK: ${WORKSPACE_EGRESS_NETWORK:-branchbox-ws-egress}
       WORKSPACE_EGRESS_PROXY_URL: ${WORKSPACE_EGRESS_PROXY_URL:-http://workspace-egress-proxy:3128}
+      DEPLOY_BASE_DOMAIN: ${DEPLOY_BASE_DOMAIN:-}
+      DEFAULT_DEPLOY_MEMORY_MB: ${DEFAULT_DEPLOY_MEMORY_MB:-512}
+      DEFAULT_DEPLOY_CPU: ${DEFAULT_DEPLOY_CPU:-1.0}
+      DEFAULT_IDLE_TIMEOUT_SECONDS: ${DEFAULT_IDLE_TIMEOUT_SECONDS:-900}
+      MAX_ALWAYS_ON_DEPLOYMENTS_PER_USER: ${MAX_ALWAYS_ON_DEPLOYMENTS_PER_USER:-1}
+      SABLIER_ENABLED: ${SABLIER_ENABLED:-true}
+      SABLIER_URL: ${SABLIER_URL:-http://sablier:10000}
+      SABLIER_STRATEGY: ${SABLIER_STRATEGY:-dynamic}
+      TRAEFIK_DYNAMIC_DIR: ${TRAEFIK_DYNAMIC_DIR:-/etc/traefik/dynamic}
       ORCHESTRATOR_HOST: ${ORCHESTRATOR_HOST:-0.0.0.0}
       ORCHESTRATOR_PORT: ${ORCHESTRATOR_PORT:-8000}
       TAP_IMAGE: ${TAP_IMAGE:-branchbox-tap:latest}
@@ -370,6 +412,7 @@ services:
     volumes:
       - /tmp/branchbox-sandboxes:/tmp/branchbox-sandboxes
       - git-cache-data:/tmp/branchbox-git-cache
+      - traefik-dynamic:/etc/traefik/dynamic
     networks:
       - branchbox-net
       - branchbox-build-ctrl
@@ -433,5 +476,7 @@ volumes:
   buildkit-data:
   registry-data:
   git-cache-data:
+  traefik-dynamic:
+    name: branchbox-traefik-dynamic
   branchbox-pg-data:
     name: branchbox-pg-data

@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 
 import docker
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     Header,
@@ -42,10 +43,22 @@ from app.schemas import (
     CreateSessionRequest,
     CreateSnapshotRequest,
     CreateSnapshotResponse,
+    CustomDomainCreateRequest,
+    CustomDomainListResponse,
+    CustomDomainResponse,
+    CustomDomainVerifyResponse,
+    DeleteCustomDomainResponse,
+    DeleteDeploymentResponse,
     DeleteProjectResponse,
     DeleteSessionResponse,
     DeleteSnapshotResponse,
     DemoPreset,
+    DeploymentLogsResponse,
+    DeploymentMetricsResponse,
+    DeploymentResponse,
+    DeploymentRollbackRequest,
+    DeploymentUpdateRequest,
+    DeployProjectRequest,
     DiffFileContent,
     DiffResponse,
     ExtendSessionResponse,
@@ -60,6 +73,7 @@ from app.schemas import (
     PaginatedSnapshotsResponse,
     PrewarmResponse,
     ProjectCreateRequest,
+    ProjectDeploymentsResponse,
     ProjectResponse,
     ProjectSecretsResponse,
     ProjectSecretsUpsertRequest,
@@ -95,6 +109,7 @@ from app.services.auth_service import AuthPrincipal, AuthService, enforce_resour
 from app.services.builder import list_available_prewarmed_images
 from app.services.compat_inspector import inspect_repository
 from app.services.crypto_service import CryptoService
+from app.services.deploy_service import DeployService
 from app.services.detector import BranchboxConfigError
 from app.services.diff_service import DiffError, get_file_diff_contents
 from app.services.git_credentials import WorkspaceCredentialService
@@ -210,6 +225,15 @@ async def lifespan(app: FastAPI):
         orchestrator=orchestrator,
         sandbox_manager=sandbox_manager,
     )
+    deploy_service = DeployService(
+        settings=settings,
+        db=db,
+        project_service=project_service,
+        orchestrator=orchestrator,
+        sandbox_manager=sandbox_manager,
+        docker_client=docker_client,
+    )
+    project_service.set_deploy_service(deploy_service)
     reaper = SandboxReaper(
         settings=settings,
         docker_client=docker_client,
@@ -233,6 +257,7 @@ async def lifespan(app: FastAPI):
     app.state.cred_service = cred_service
     app.state.project_service = project_service
     app.state.workspace_files_service = workspace_files_service
+    app.state.deploy_service = deploy_service
     app.state.sandbox_manager = sandbox_manager
     app.state.orchestrator = orchestrator
     app.state.reaper = reaper
@@ -346,6 +371,22 @@ def get_workspace_files_service(request: Request) -> WorkspaceFilesService:
 
 def get_workspace_credential_service(request: Request) -> WorkspaceCredentialService:
     return request.app.state.cred_service
+
+
+def get_deploy_service(request: Request) -> DeployService:
+    svc = getattr(request.app.state, "deploy_service", None)
+    if svc is None:
+        svc = DeployService(
+            settings=getattr(request.app.state, "settings", settings),
+            db=request.app.state.db,
+            project_service=request.app.state.project_service,
+            orchestrator=request.app.state.orchestrator,
+            sandbox_manager=request.app.state.sandbox_manager,
+            docker_client=request.app.state.docker,
+        )
+        request.app.state.project_service.set_deploy_service(svc)
+        request.app.state.deploy_service = svc
+    return svc
 
 
 def _require_internal_peer(request: Request) -> None:
@@ -1393,6 +1434,206 @@ async def get_project_file_diff(
     )
 
 
+@app.post(
+    "/api/projects/{project_id}/deploy",
+    response_model=DeploymentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def deploy_project(
+    project_id: str,
+    request: Request,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    payload: DeployProjectRequest | None = Body(default=None),
+    deploy_service: DeployService = Depends(get_deploy_service),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+) -> DeploymentResponse:
+    await rate_limiter.check_action_rate(request, bucket="projects_deploy", limit=30, window_seconds=3600)
+    try:
+        return await deploy_service.deploy_project(
+            project_id=project_id,
+            principal=principal,
+            payload=payload,
+        )
+    except (GitHubValidationError, SecurityPolicyError, BranchboxConfigError) as exc:
+        raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
+    except GitHubAPIError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.get("/api/projects/{project_id}/deployments", response_model=ProjectDeploymentsResponse)
+async def get_project_deployments(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> ProjectDeploymentsResponse:
+    return await deploy_service.get_project_deployments(
+        project_id=project_id,
+        principal=principal,
+    )
+
+
+@app.post("/api/projects/{project_id}/deployments/rollback", response_model=DeploymentResponse)
+async def rollback_project_deployment(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    payload: DeploymentRollbackRequest | None = Body(default=None),
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeploymentResponse:
+    return await deploy_service.rollback_deployment(
+        project_id=project_id,
+        principal=principal,
+        payload=payload,
+    )
+
+
+@app.post("/api/projects/{project_id}/deployments/stop", response_model=DeploymentResponse)
+async def stop_project_deployment(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeploymentResponse:
+    return await deploy_service.stop_deployment(
+        project_id=project_id,
+        principal=principal,
+    )
+
+
+@app.post("/api/projects/{project_id}/deployments/restart", response_model=DeploymentResponse)
+async def restart_project_deployment(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeploymentResponse:
+    return await deploy_service.restart_deployment(
+        project_id=project_id,
+        principal=principal,
+    )
+
+
+@app.delete("/api/projects/{project_id}/deployments", response_model=DeleteDeploymentResponse)
+async def delete_project_deployment(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    delete_data: bool = Query(default=True),
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeleteDeploymentResponse:
+    return await deploy_service.delete_deployment(
+        project_id=project_id,
+        principal=principal,
+        delete_data=delete_data,
+    )
+
+
+@app.patch("/api/projects/{project_id}/deployments", response_model=DeploymentResponse)
+async def update_project_deployment_settings(
+    project_id: str,
+    payload: DeploymentUpdateRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeploymentResponse:
+    return await deploy_service.update_deployment_settings(
+        project_id=project_id,
+        principal=principal,
+        req=payload,
+    )
+
+
+@app.get("/api/projects/{project_id}/domains", response_model=CustomDomainListResponse)
+async def list_project_custom_domains(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> CustomDomainListResponse:
+    return await deploy_service.list_custom_domains(
+        project_id=project_id,
+        principal=principal,
+    )
+
+
+@app.post(
+    "/api/projects/{project_id}/domains",
+    response_model=CustomDomainResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_project_custom_domain(
+    project_id: str,
+    payload: CustomDomainCreateRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> CustomDomainResponse:
+    return await deploy_service.add_custom_domain(
+        project_id=project_id,
+        principal=principal,
+        req=payload,
+    )
+
+
+@app.post(
+    "/api/projects/{project_id}/domains/{domain_id}/verify",
+    response_model=CustomDomainVerifyResponse,
+)
+async def verify_project_custom_domain(
+    project_id: str,
+    domain_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> CustomDomainVerifyResponse:
+    return await deploy_service.verify_custom_domain(
+        project_id=project_id,
+        domain_id=domain_id,
+        principal=principal,
+    )
+
+
+@app.delete(
+    "/api/projects/{project_id}/domains/{domain_id}",
+    response_model=DeleteCustomDomainResponse,
+)
+async def delete_project_custom_domain(
+    project_id: str,
+    domain_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeleteCustomDomainResponse:
+    return await deploy_service.delete_custom_domain(
+        project_id=project_id,
+        domain_id=domain_id,
+        principal=principal,
+    )
+
+
+@app.get(
+    "/api/projects/{project_id}/deployments/metrics",
+    response_model=DeploymentMetricsResponse,
+)
+async def get_project_deployment_metrics(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeploymentMetricsResponse:
+    return await deploy_service.get_deployment_metrics(
+        project_id=project_id,
+        principal=principal,
+    )
+
+
+@app.get(
+    "/api/projects/{project_id}/deployments/logs",
+    response_model=DeploymentLogsResponse,
+)
+async def get_project_deployment_logs(
+    project_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    tail: int = Query(default=200, ge=1, le=2000),
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeploymentLogsResponse:
+    return await deploy_service.get_deployment_logs(
+        project_id=project_id,
+        principal=principal,
+        tail=tail,
+    )
+
+
 @app.post("/internal/git-credentials", response_model=GitCredentialResponse)
 async def exchange_internal_git_credentials(
     request: Request,
@@ -2141,3 +2382,53 @@ async def stream_instance_terminal(
         cols=cols,
         rows=rows,
     )
+
+
+@app.websocket("/ws/projects/{project_id}/deployments/logs")
+async def stream_project_deployment_logs(
+    websocket: WebSocket,
+    project_id: str,
+    tail: int = Query(default=100, ge=1, le=1000),
+) -> None:
+    auth_service: AuthService = websocket.app.state.auth_service
+    principal = await auth_service.authenticate_websocket(
+        websocket,
+        session_id=None,
+        required_scope="stream",
+    )
+    deploy_service: DeployService | None = getattr(websocket.app.state, "deploy_service", None)
+    if deploy_service is None:
+        raise WebSocketException(code=4503, reason="Deployment service unavailable.")
+    try:
+        await deploy_service.get_deployment_logs(
+            project_id=project_id,
+            principal=principal,
+            tail=tail,
+        )
+    except HTTPException as exc:
+        code = 4404 if exc.status_code == 404 else status.WS_1008_POLICY_VIOLATION
+        raise WebSocketException(code=code, reason=str(exc.detail)) from exc
+
+    await websocket.accept()
+    sent_count = 0
+    try:
+        while True:
+            snapshot = await deploy_service.get_deployment_logs(
+                project_id=project_id,
+                principal=principal,
+                tail=tail,
+            )
+            lines = snapshot.lines
+            if sent_count == 0:
+                await websocket.send_json(
+                    {"type": "snapshot", "status": snapshot.status, "lines": lines}
+                )
+                sent_count = len(lines)
+            elif len(lines) > sent_count:
+                await websocket.send_json(
+                    {"type": "append", "status": snapshot.status, "lines": lines[sent_count:]}
+                )
+                sent_count = len(lines)
+            await asyncio.sleep(2.0)
+    except Exception:
+        return

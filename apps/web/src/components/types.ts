@@ -820,3 +820,136 @@ export function statusBadgeStyle(status: SessionStatus | SessionAggregateStatus)
       return "border-[#E4E4E7] bg-[#F4F4F5] text-[#52525B]";
   }
 }
+
+export type DeploymentStatus =
+  | "pending"
+  | "building"
+  | "starting"
+  | "live"
+  | "sleeping"
+  | "stopped"
+  | "failed";
+
+export type DeploymentReleaseStatus =
+  | "building"
+  | "starting"
+  | "live"
+  | "superseded"
+  | "stopped"
+  | "failed";
+
+export interface DeploymentReleaseResponse {
+  id: string;
+  deployment_id: string;
+  project_id: string;
+  version: number;
+  commit_sha?: string | null;
+  image_ref: string;
+  status: DeploymentReleaseStatus;
+  container_id?: string | null;
+  network_name?: string | null;
+  port?: number | null;
+  build_duration_ms?: number | null;
+  error?: string | null;
+  created_at: string;
+  deployed_at?: string | null;
+}
+
+export interface DeploymentResponse {
+  id: string;
+  project_id: string;
+  subdomain: string;
+  domain: string;
+  url: string;
+  image_ref: string;
+  status: DeploymentStatus;
+  active_release_id?: string | null;
+  scale_to_zero: boolean;
+  idle_timeout_seconds: number;
+  memory_limit_mb: number;
+  cpu_limit: number;
+  data_volume_name?: string | null;
+  detected_port?: number | null;
+  last_error?: string | null;
+  created_at: string;
+  updated_at: string;
+  releases: DeploymentReleaseResponse[];
+}
+
+export interface ProjectDeploymentsResponse {
+  project_id: string;
+  deploy_base_domain: string;
+  deployment?: DeploymentResponse | null;
+}
+
+export interface DeleteDeploymentResponse {
+  project_id: string;
+  deployment_id?: string | null;
+  deleted: boolean;
+  message: string;
+}
+
+export interface CustomDomainResponse {
+  id: string;
+  project_id: string;
+  domain: string;
+  verification_token: string;
+  txt_record_name: string;
+  txt_record_value: string;
+  cname_target: string;
+  verified: boolean;
+  verified_at?: string | null;
+  last_checked_at?: string | null;
+  last_error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CustomDomainListResponse {
+  project_id: string;
+  domains: CustomDomainResponse[];
+}
+
+export interface CustomDomainVerifyResponse {
+  domain: CustomDomainResponse;
+  verified: boolean;
+  matched_by: "cname" | "txt" | "none";
+  message: string;
+}
+
+export interface DeleteCustomDomainResponse {
+  project_id: string;
+  domain_id: string;
+  deleted: boolean;
+  message: string;
+}
+
+export interface DeploymentMetricsResponse {
+  project_id: string;
+  deployment_id: string;
+  status: DeploymentStatus;
+  active_release_id?: string | null;
+  version?: number | null;
+  container_status: string;
+  started_at?: string | null;
+  uptime_seconds: number;
+  restart_count: number;
+  oom_killed: boolean;
+  exit_code?: number | null;
+  crash_reason?: string | null;
+  memory_usage_bytes: number;
+  memory_limit_bytes: number;
+  memory_percent: number;
+  cpu_percent: number;
+  pids: number;
+  last_error?: string | null;
+}
+
+export interface DeploymentLogsResponse {
+  project_id: string;
+  deployment_id: string;
+  release_id?: string | null;
+  container_name?: string | null;
+  status: DeploymentStatus;
+  lines: string[];
+}

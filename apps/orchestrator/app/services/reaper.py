@@ -117,12 +117,16 @@ class SandboxReaper:
             removed = 0
             for image in self.docker.images.list():
                 tags = image.tags or []
-                labels = image.labels or {}
+                labels = getattr(image, "labels", None) or {}
                 # Protect pre-warmed base images, trusted tap sidecar, and refcounted cached build images
-                if labels.get("branchbox.prewarmed") == "true":
+                if labels.get("branchbox.prewarmed") == "true" or labels.get("branchbox.role") == "deploy":
                     continue
                 if any(
-                    t == "branchbox-tap:latest" or t.startswith("branchbox-base-") or t.startswith("branchbox-proj-")
+                    t == "branchbox-tap:latest"
+                    or t.startswith("branchbox-base-")
+                    or t.startswith("branchbox-proj-")
+                    or t.startswith("deploy-")
+                    or "/deploy-" in t
                     for t in tags
                 ):
                     continue
@@ -346,6 +350,10 @@ class SandboxReaper:
             )
             for c in containers:
                 labels = c.labels or {}
+                role = str(labels.get("branchbox.role") or "")
+                if role == "deploy" or labels.get("branchbox.deployment_id") or labels.get("branchbox.release_id"):
+                    # Production deploy containers and their attached tap proxies are managed exclusively by DeployService.
+                    continue
                 sid = labels.get("branchbox.session_id")
                 iid = labels.get("branchbox.instance_id")
                 if sid and sid in active_session_ids:
@@ -432,6 +440,14 @@ class SandboxReaper:
 
         # 6. Check disk threshold & trigger GC when >= 75%
         await self.run_disk_gc(force=False)
+
+        # 7. Sync deployment health states (crash / OOM / Sablier sleep-wake)
+        deploy_svc = getattr(self.project_service, "_deploy_service", None) if self.project_service else None
+        if deploy_svc is not None:
+            try:
+                await deploy_svc.sync_deployment_health_states()
+            except Exception as exc:
+                logger.debug("Deployment health sync skipped: %s", exc)
         return reaped
 
     async def _loop(self) -> None:

@@ -1128,6 +1128,150 @@ class WorkspaceDiffResponse(BaseModel):
 WorkspaceFileEntry.model_rebuild()
 
 
+DeploymentStatus = Literal["pending", "building", "starting", "live", "sleeping", "stopped", "failed"]
+DeploymentReleaseStatus = Literal["building", "starting", "live", "superseded", "stopped", "failed"]
+
+
+class DeployProjectRequest(BaseModel):
+    subdomain: str | None = Field(default=None, min_length=2, max_length=63)
+    scale_to_zero: bool | None = None
+    idle_timeout_seconds: int | None = Field(default=None, ge=60, le=86400)
+    memory_limit_mb: int | None = Field(default=None, ge=128, le=16384)
+    cpu_limit: float | None = Field(default=None, ge=0.1, le=8.0)
+    enable_data_volume: bool = False
+
+
+class DeploymentRollbackRequest(BaseModel):
+    release_id: str | None = None
+    version: int | None = Field(default=None, ge=1)
+
+
+class DeploymentReleaseResponse(BaseModel):
+    id: str
+    deployment_id: str
+    project_id: str
+    version: int
+    commit_sha: str | None = None
+    image_ref: str
+    status: DeploymentReleaseStatus
+    container_id: str | None = None
+    network_name: str | None = None
+    port: int | None = None
+    build_duration_ms: float | None = None
+    diagnostic: DiagnosticDetail | None = None
+    error: str | None = None
+    created_at: str
+    deployed_at: str | None = None
+
+
+class DeploymentResponse(BaseModel):
+    id: str
+    project_id: str
+    subdomain: str
+    domain: str
+    url: str
+    image_ref: str
+    status: DeploymentStatus
+    active_release_id: str | None = None
+    scale_to_zero: bool = True
+    idle_timeout_seconds: int = 900
+    memory_limit_mb: int = 512
+    cpu_limit: float = 1.0
+    data_volume_name: str | None = None
+    detected_port: int | None = None
+    last_error: str | None = None
+    created_at: str
+    updated_at: str
+    releases: list[DeploymentReleaseResponse] = Field(default_factory=list)
+
+
+class ProjectDeploymentsResponse(BaseModel):
+    project_id: str
+    deploy_base_domain: str
+    deployment: DeploymentResponse | None = None
+
+
+class DeleteDeploymentResponse(BaseModel):
+    project_id: str
+    deployment_id: str | None = None
+    deleted: bool = True
+    message: str = "Deployment removed."
+
+
+class DeploymentUpdateRequest(BaseModel):
+    scale_to_zero: bool | None = None
+    idle_timeout_seconds: int | None = Field(default=None, ge=60, le=86400)
+
+
+class CustomDomainCreateRequest(BaseModel):
+    domain: str = Field(..., min_length=3, max_length=253)
+
+
+class CustomDomainResponse(BaseModel):
+    id: str
+    project_id: str
+    domain: str
+    verification_token: str
+    txt_record_name: str
+    txt_record_value: str
+    cname_target: str
+    verified: bool
+    verified_at: str | None = None
+    last_checked_at: str | None = None
+    last_error: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class CustomDomainListResponse(BaseModel):
+    project_id: str
+    domains: list[CustomDomainResponse] = Field(default_factory=list)
+
+
+class CustomDomainVerifyResponse(BaseModel):
+    domain: CustomDomainResponse
+    verified: bool
+    matched_by: Literal["cname", "txt", "none"] = "none"
+    message: str
+
+
+class DeleteCustomDomainResponse(BaseModel):
+    project_id: str
+    domain_id: str
+    deleted: bool = True
+    message: str = "Custom domain removed."
+
+
+class DeploymentMetricsResponse(BaseModel):
+    project_id: str
+    deployment_id: str
+    status: DeploymentStatus
+    active_release_id: str | None = None
+    version: int | None = None
+    container_status: str = "unknown"
+    started_at: str | None = None
+    uptime_seconds: int = 0
+    restart_count: int = 0
+    oom_killed: bool = False
+    exit_code: int | None = None
+    crash_reason: str | None = None
+    memory_usage_bytes: int = 0
+    memory_limit_bytes: int = 0
+    memory_percent: float = 0.0
+    cpu_percent: float = 0.0
+    pids: int = 0
+    last_error: str | None = None
+
+
+class DeploymentLogsResponse(BaseModel):
+    project_id: str
+    deployment_id: str
+    release_id: str | None = None
+    container_name: str | None = None
+    status: DeploymentStatus
+    lines: list[str] = Field(default_factory=list)
+
+
 def sanitize_instance_for_client(inst: BranchInstance, *, include_internals: bool = False) -> BranchInstance:
     term_ready = inst.terminal_available or (inst.status == "running" and bool(inst.container_id))
     if include_internals:

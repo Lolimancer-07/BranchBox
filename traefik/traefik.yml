@@ -24,8 +24,14 @@ providers:
     network: "branchbox-tap-edge"
     watch: true
   file:
-    filename: "/etc/traefik/traefik.dynamic.dev.yml"
+    directory: "/etc/traefik/dynamic"
     watch: true
+
+experimental:
+  plugins:
+    sablier:
+      moduleName: "github.com/sablierapp/sablier"
+      version: "v1.9.0"
 
 log:
   level: INFO

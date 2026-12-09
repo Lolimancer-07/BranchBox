@@ -14,6 +14,7 @@ logger = logging.getLogger("branchbox.docker_proxy")
 DOCKER_SOCKET_PATH = os.environ.get("DOCKER_SOCKET_PATH", "/var/run/docker.sock")
 PROXY_HOST = os.environ.get("DOCKER_PROXY_HOST", "0.0.0.0")
 PROXY_PORT = int(os.environ.get("DOCKER_PROXY_PORT", "2375"))
+SABLIER_PROXY_PORT = int(os.environ.get("SABLIER_PROXY_PORT", "2376"))
 REQUIRE_GVISOR = os.environ.get("REQUIRE_GVISOR", "true").strip().lower() == "true"
 
 VERSION_PREFIX_RE = re.compile(r"^/v\d+\.\d+(?=/|$)")
@@ -26,28 +27,47 @@ ALLOWED_GET_PATTERNS = (
     re.compile(r"^/containers/[A-Za-z0-9_.-]+/json$"),
     re.compile(r"^/containers/[A-Za-z0-9_.-]+/stats$"),
     re.compile(r"^/containers/[A-Za-z0-9_.-]+/logs$"),
+    re.compile(r"^/containers/[A-Za-z0-9_.-]+/archive$"),
     re.compile(r"^/images/json$"),
     re.compile(r"^/images/[A-Za-z0-9_.:/@%-]+/json$"),
     re.compile(r"^/networks$"),
     re.compile(r"^/networks/[A-Za-z0-9_.-]+$"),
     re.compile(r"^/volumes$"),
-    re.compile(r"^/volumes/branchbox-ws-[a-z0-9-]+$"),
+    re.compile(r"^/volumes/branchbox-(?:ws|data)-[a-z0-9-]+$"),
     re.compile(r"^/exec/[A-Za-z0-9_.-]+/json$"),
 )
 
+CONTAINER_ARCHIVE_RE = re.compile(r"^/containers/([A-Za-z0-9_.-]+)/archive$")
+CONTAINER_OBSERVE_RE = re.compile(r"^/containers/([A-Za-z0-9_.-]+)/(stats|logs)$")
 CONTAINER_MUTATION_RE = re.compile(
     r"^/containers/([A-Za-z0-9_.-]+)/(start|stop|kill|restart|wait|exec)$"
+)
+SABLIER_ALLOWED_GET_PATTERNS = (
+    re.compile(r"^/_ping$"),
+    re.compile(r"^/version$"),
+    re.compile(r"^/events$"),
+    re.compile(r"^/containers/json$"),
+    re.compile(r"^/containers/[A-Za-z0-9_.-]+/json$"),
+)
+SABLIER_CONTAINER_LIFECYCLE_RE = re.compile(
+    r"^/containers/([A-Za-z0-9_.-]+)/(start|stop)$"
 )
 CONTAINER_DELETE_RE = re.compile(r"^/containers/([A-Za-z0-9_.-]+)$")
 NETWORK_MUTATION_RE = re.compile(r"^/networks/([A-Za-z0-9_.-]+)(?:/(connect|disconnect))?$")
 VOLUME_MUTATION_RE = re.compile(r"^/volumes/([A-Za-z0-9_.-]+)$")
-MANAGED_VOLUME_NAME_RE = re.compile(r"^branchbox-ws-[a-z0-9-]+$")
+MANAGED_VOLUME_NAME_RE = re.compile(r"^branchbox-(?:ws|data)-[a-z0-9-]+$")
 EXEC_ACTION_RE = re.compile(r"^/exec/([A-Za-z0-9_.-]+)/(start|resize)$")
 IMAGE_MUTATION_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@%-]+)$")
 IMAGE_TAG_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@%-]+)/tag$")
 BRANCHBOX_IMAGE_REPO_RE = re.compile(r"^branchbox-[a-z0-9][a-z0-9_.-]{0,127}$")
+DEPLOY_IMAGE_REPO_RE = re.compile(
+    r"^(?:(?:branchbox-registry|registry|127\.0\.0\.1):5000/)?deploy-[a-z0-9][a-z0-9_.-]{0,96}$"
+)
 BRANCHBOX_IMAGE_TAG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 ALLOWED_LOCAL_PULL_REPO = "127.0.0.1:5000/branchbox/builds"
+ALLOWED_LOCAL_PULL_RE = re.compile(
+    r"^(?:127\.0\.0\.1|localhost|registry|branchbox-registry):5000/(?:branchbox/builds|deploy-[a-z0-9][a-z0-9_.-]{0,96})$"
+)
 
 
 def strip_api_version(path_only: str) -> str:
@@ -93,6 +113,11 @@ def validate_container_create_payload(
             False,
             f"NetworkMode '{net_mode}' is forbidden for role='{role}'; must use an isolated 'branchbox-iso-*' network.",
         )
+    if role == "deploy" and not net_mode.startswith("branchbox-deploy-"):
+        return (
+            False,
+            f"NetworkMode '{net_mode}' is forbidden for role='deploy'; must use an isolated 'branchbox-deploy-*' network.",
+        )
 
     binds = host_cfg.get("Binds") or []
     mounts = host_cfg.get("Mounts") or []
@@ -118,7 +143,15 @@ def validate_container_create_payload(
         return False, "Managed containers must set security_opt=['no-new-privileges:true']."
 
     role = str(labels.get("branchbox.role") or "")
-    if require_gvisor and role in {"app"}:
+    if role == "deploy":
+        mem = int(host_cfg.get("Memory") or 0)
+        nano_cpus = int(host_cfg.get("NanoCpus") or 0)
+        if mem <= 0 or nano_cpus <= 0:
+            return (
+                False,
+                "Production deploy containers (role='deploy') must enforce positive Memory and NanoCpus limits.",
+            )
+    if require_gvisor and role in {"app", "deploy"}:
         runtime = str(host_cfg.get("Runtime") or "").strip()
         if runtime != "runsc":
             return False, f"REQUIRE_GVISOR=true forbids runtime='{runtime or 'default'}' for role={role}."
@@ -135,16 +168,22 @@ def _validate_workspace_volume_mounts(
 ) -> tuple[bool, str]:
     if not isinstance(binds, list) or not isinstance(mounts, list):
         return False, "Container volume configuration must be a list."
-    if role != "app":
-        return False, f"Volume mounts are only permitted for role='app', not role='{role or 'none'}'."
+    if role == "app":
+        vol_prefix = "branchbox-ws-"
+        expected_target = "/workspace"
+    elif role == "deploy":
+        vol_prefix = "branchbox-data-"
+        expected_target = "/data"
+    else:
+        return False, f"Volume mounts are only permitted for role='app' or role='deploy', not role='{role or 'none'}'."
     project_id = str(labels.get("branchbox.project_id") or "").strip()
     if not project_id:
-        return False, "Workspace volume mounts require label branchbox.project_id."
-    expected_vol = f"branchbox-ws-{project_id}"
+        return False, "Managed volume mounts require label branchbox.project_id."
+    expected_vol = f"{vol_prefix}{project_id}"
     if not MANAGED_VOLUME_NAME_RE.match(expected_vol):
-        return False, f"Invalid workspace project volume name '{expected_vol}'."
+        return False, f"Invalid project volume name '{expected_vol}'."
     if len(binds) + len(mounts) > 1:
-        return False, "At most one /workspace named volume may be mounted per container."
+        return False, f"At most one {expected_target} named volume may be mounted per container."
 
     for raw_bind in binds:
         if not isinstance(raw_bind, str):
@@ -158,8 +197,8 @@ def _validate_workspace_volume_mounts(
             return False, f"Host path or arbitrary volume bind '{src}' is forbidden by Docker socket policy."
         if src != expected_vol:
             return False, f"Volume '{src}' does not match container project volume '{expected_vol}'."
-        if dst != "/workspace":
-            return False, f"Managed workspace volumes may only mount at '/workspace', not '{dst}'."
+        if dst != expected_target:
+            return False, f"Managed volumes for role='{role}' may only mount at '{expected_target}', not '{dst}'."
         if mode not in {"rw", "ro"}:
             return False, f"Unsupported volume mount mode '{mode}'."
 
@@ -173,8 +212,8 @@ def _validate_workspace_volume_mounts(
             return False, f"Mount type '{mtype}' is forbidden; only named Docker volumes are allowed."
         if src != expected_vol or not MANAGED_VOLUME_NAME_RE.match(src):
             return False, f"Volume mount source '{src}' does not match expected '{expected_vol}'."
-        if dst != "/workspace":
-            return False, f"Managed workspace volumes may only target '/workspace', not '{dst}'."
+        if dst != expected_target:
+            return False, f"Managed volumes for role='{role}' may only target '{expected_target}', not '{dst}'."
 
     return True, "ok"
 
@@ -182,14 +221,17 @@ def _validate_workspace_volume_mounts(
 def validate_volume_create_payload(payload: dict[str, Any]) -> tuple[bool, str]:
     name = str(payload.get("Name") or "").strip()
     if not MANAGED_VOLUME_NAME_RE.match(name):
-        return False, f"Volume name '{name}' must match ^branchbox-ws-[a-z0-9-]+$."
+        return False, f"Volume name '{name}' must match ^branchbox-(?:ws|data)-[a-z0-9-]+$."
     raw_labels: Any = payload.get("Labels")
     labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
     if str(labels.get("branchbox.managed") or "").lower() != "true":
         return False, "Created volumes must carry branchbox.managed=true."
     project_id = str(labels.get("branchbox.project_id") or "").strip()
-    if not project_id or name != f"branchbox-ws-{project_id}":
-        return False, "Created workspace volume name must match branchbox-ws-<branchbox.project_id>."
+    if not project_id or name not in {f"branchbox-ws-{project_id}", f"branchbox-data-{project_id}"}:
+        return (
+            False,
+            "Created managed volume name must match branchbox-ws-<project_id> or branchbox-data-<project_id>.",
+        )
     return True, "ok"
 
 
@@ -199,8 +241,8 @@ def validate_network_create_payload(payload: dict[str, Any]) -> tuple[bool, str]
     labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
     if str(labels.get("branchbox.managed") or "").lower() != "true":
         return False, "Created networks must carry branchbox.managed=true."
-    if name.startswith("branchbox-iso-") and payload.get("Internal") is not True:
-        return False, "Isolated sandbox networks must set Internal=true."
+    if (name.startswith("branchbox-iso-") or name.startswith("branchbox-deploy-")) and payload.get("Internal") is not True:
+        return False, "Isolated sandbox/deploy networks must set Internal=true."
     return True, "ok"
 
 
@@ -257,10 +299,10 @@ async def _unix_json_get(path: str) -> tuple[int, dict[str, Any] | None]:
         return status_code, None
 
 
-async def _is_managed_container(container_ref: str) -> bool:
+async def _is_managed_container(container_ref: str, *, allow_missing: bool = True) -> bool:
     code, info = await _unix_json_get(f"/containers/{container_ref}/json")
     if code != 200 or info is None:
-        return code == 404  # allow idempotent delete/cleanup when absent
+        return allow_missing and code == 404
     labels = ((info.get("Config") or {}).get("Labels") or {})
     return str(labels.get("branchbox.managed") or "").lower() == "true"
 
@@ -297,7 +339,13 @@ async def _is_managed_volume(vol_name: str) -> bool:
 
 async def _is_branchbox_image(img_ref: str) -> bool:
     decoded = unquote(img_ref)
-    if decoded.startswith("branchbox-") or decoded.startswith(f"{ALLOWED_LOCAL_PULL_REPO}:"):
+    repo_part = decoded.rsplit(":", 1)[0] if ":" in decoded else decoded
+    if (
+        decoded.startswith("branchbox-")
+        or decoded.startswith("deploy-")
+        or ALLOWED_LOCAL_PULL_RE.match(repo_part) is not None
+        or DEPLOY_IMAGE_REPO_RE.match(repo_part) is not None
+    ):
         return True
     if not decoded.startswith("sha256:"):
         return False
@@ -305,7 +353,15 @@ async def _is_branchbox_image(img_ref: str) -> bool:
     if code != 200 or info is None:
         return False
     tags = info.get("RepoTags") or []
-    return any(isinstance(t, str) and t.startswith("branchbox-") for t in tags)
+    return any(
+        isinstance(t, str)
+        and (
+            t.startswith("branchbox-")
+            or t.startswith("deploy-")
+            or DEPLOY_IMAGE_REPO_RE.match(t.rsplit(":", 1)[0]) is not None
+        )
+        for t in tags
+    )
 
 
 async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[bool, str]:
@@ -314,6 +370,22 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
     norm = strip_api_version(path_only)
 
     if m == "GET":
+        cm_archive = CONTAINER_ARCHIVE_RE.match(norm)
+        if cm_archive:
+            if await _is_managed_container(cm_archive.group(1), allow_missing=False):
+                return True, "ok"
+            return False, f"Refusing archive read on unmanaged container '{cm_archive.group(1)}'."
+        cm_observe = CONTAINER_OBSERVE_RE.match(norm)
+        if cm_observe:
+            cid, kind = cm_observe.group(1), cm_observe.group(2)
+            if not await _is_managed_container(cid, allow_missing=False):
+                return False, f"Refusing container '{kind}' read on unmanaged container '{cid}'."
+            if kind == "stats":
+                qs = parse_qs(urlsplit(raw_target).query, keep_blank_values=False)
+                stream_val = (qs.get("stream") or [""])[0].strip().lower()
+                if stream_val not in {"false", "0"}:
+                    return False, "Streaming /stats is blocked; pass stream=false."
+            return True, "ok"
         if any(pat.match(norm) for pat in ALLOWED_GET_PATTERNS):
             return True, "ok"
         return False, f"GET {norm} is not permitted by Docker socket policy."
@@ -332,7 +404,7 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
 
     cm = CONTAINER_MUTATION_RE.match(norm)
     if m == "POST" and cm:
-        if await _is_managed_container(cm.group(1)):
+        if await _is_managed_container(cm.group(1), allow_missing=False):
             return True, "ok"
         return False, f"Refusing container '{cm.group(2)}' on unmanaged container '{cm.group(1)}'."
 
@@ -393,6 +465,11 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
                     False,
                     f"Refusing to connect role='{c_role}' container to non-isolated network '{net_name}'.",
                 )
+            if c_role == "deploy" and not net_name.startswith("branchbox-deploy-"):
+                return (
+                    False,
+                    f"Refusing to connect role='deploy' container to non-deploy network '{net_name}'.",
+                )
         return True, "ok"
 
     if m == "POST" and norm == "/volumes/create":
@@ -420,7 +497,7 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
         qs = parse_qs(urlsplit(raw_target).query, keep_blank_values=False)
         from_image = (qs.get("fromImage") or [""])[0].strip()
         tag = (qs.get("tag") or [""])[0].strip()
-        if from_image != ALLOWED_LOCAL_PULL_REPO:
+        if ALLOWED_LOCAL_PULL_RE.match(from_image) is None:
             return False, f"Refusing image pull from untrusted source '{from_image}'."
         if not tag or not BRANCHBOX_IMAGE_TAG_RE.match(tag):
             return False, f"Refusing image pull with invalid tag '{tag}'."
@@ -431,7 +508,7 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
         qs = parse_qs(urlsplit(raw_target).query, keep_blank_values=False)
         target_repo = (qs.get("repo") or [""])[0].strip()
         target_tag = (qs.get("tag") or ["latest"])[0].strip()
-        if not BRANCHBOX_IMAGE_REPO_RE.match(target_repo):
+        if BRANCHBOX_IMAGE_REPO_RE.match(target_repo) is None and DEPLOY_IMAGE_REPO_RE.match(target_repo) is None:
             return False, f"Refusing image tag into non-branchbox repository '{target_repo}'."
         if target_tag and not BRANCHBOX_IMAGE_TAG_RE.match(target_tag):
             return False, f"Invalid target image tag '{target_tag}'."
@@ -442,15 +519,59 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
     im = IMAGE_MUTATION_RE.match(norm)
     if m == "DELETE" and im:
         img_ref = unquote(im.group(1))
+        img_repo = img_ref.rsplit(":", 1)[0] if ":" in img_ref else img_ref
         if (
             img_ref.startswith("branchbox-")
+            or img_ref.startswith("deploy-")
             or img_ref.startswith("sha256:")
-            or img_ref.startswith(f"{ALLOWED_LOCAL_PULL_REPO}:")
+            or ALLOWED_LOCAL_PULL_RE.match(img_repo) is not None
+            or DEPLOY_IMAGE_REPO_RE.match(img_repo) is not None
         ):
             return True, "ok"
         return False, f"Refusing image deletion on non-branchbox image '{img_ref}'."
 
     return False, f"{m} {norm} is blocked by Docker socket policy."
+
+
+async def _is_deploy_container(container_ref: str) -> bool:
+    code, info = await _get_container_info(container_ref)
+    if code != 200 or info is None:
+        return False
+    labels = (info.get("Config") or {}).get("Labels") or {}
+    return (
+        str(labels.get("branchbox.managed") or "").lower() == "true"
+        and str(labels.get("branchbox.role") or "") == "deploy"
+    )
+
+
+async def authorize_sablier_request(method: str, raw_target: str, body: bytes) -> tuple[bool, str]:
+    """Least-privilege Docker API policy for Sablier scale-to-zero controller (port 2376).
+
+    Permits only read-only discovery/events and start/stop on containers with
+    ``branchbox.managed=true`` and ``branchbox.role=deploy``.
+    """
+    m = method.upper()
+    path = urlsplit(raw_target).path
+    norm = strip_api_version(path)
+
+    if m in {"GET", "HEAD"}:
+        if any(p.match(norm) for p in SABLIER_ALLOWED_GET_PATTERNS):
+            return True, "ok"
+        return False, f"{m} {norm} is blocked by Sablier Docker socket policy."
+
+    if m == "POST":
+        cm = SABLIER_CONTAINER_LIFECYCLE_RE.match(norm)
+        if cm:
+            cid, action = cm.group(1), cm.group(2)
+            if await _is_deploy_container(cid):
+                return True, "ok"
+            return (
+                False,
+                f"Refusing Sablier '{action}' on non-deploy or unmanaged container '{cid}'.",
+            )
+        return False, f"POST {norm} is blocked by Sablier Docker socket policy."
+
+    return False, f"{m} {norm} is blocked by Sablier Docker socket policy."
 
 
 async def _read_http_request(
@@ -547,7 +668,11 @@ def _rewrite_connection_close(head_bytes: bytes) -> bytes:
     return ("\r\n".join(filtered) + "\r\n\r\n").encode("latin1")
 
 
-async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
+async def _handle_client(
+    client_reader: asyncio.StreamReader,
+    client_writer: asyncio.StreamWriter,
+    authorizer=authorize_request,
+) -> None:
     upstream_writer: asyncio.StreamWriter | None = None
     try:
         parsed = await _read_http_request(client_reader)
@@ -555,7 +680,7 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
             return
         head_bytes, method, target, _headers, body_or_rem, stream_body = parsed
 
-        allowed, reason = await authorize_request(method, target, b"" if stream_body else body_or_rem)
+        allowed, reason = await authorizer(method, target, b"" if stream_body else body_or_rem)
         if not allowed:
             await _send_json_error(client_writer, 403, reason)
             return
@@ -592,8 +717,23 @@ async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyn
         client_writer.close()
 
 
+async def handle_client(client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
+    await _handle_client(client_reader, client_writer, authorizer=authorize_request)
+
+
+async def handle_sablier_client(
+    client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
+) -> None:
+    await _handle_client(client_reader, client_writer, authorizer=authorize_sablier_request)
+
+
 async def main() -> None:
     server = await asyncio.start_server(handle_client, PROXY_HOST, PROXY_PORT)
+    sablier_server = (
+        await asyncio.start_server(handle_sablier_client, PROXY_HOST, SABLIER_PROXY_PORT)
+        if SABLIER_PROXY_PORT > 0
+        else None
+    )
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -602,8 +742,12 @@ async def main() -> None:
         except NotImplementedError:
             pass
 
-    async with server:
-        await stop_event.wait()
+    if sablier_server is not None:
+        async with server, sablier_server:
+            await stop_event.wait()
+    else:
+        async with server:
+            await stop_event.wait()
 
 
 if __name__ == "__main__":

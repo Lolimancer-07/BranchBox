@@ -149,8 +149,12 @@ class ProjectService:
         self.cred_service = cred_service
         if cred_service is not None and self.orchestrator.cred_service is None:
             self.orchestrator.set_credential_service(cred_service)
+        self.deploy_service: Any | None = None
         self._last_activity_flush: dict[str, float] = {}
         self.orchestrator.set_project_state_hook(self.on_session_state_change)
+
+    def set_deploy_service(self, deploy_service: Any | None) -> None:
+        self.deploy_service = deploy_service
 
     @staticmethod
     def _parse_iso_dt(raw: str | None) -> datetime | None:
@@ -693,6 +697,8 @@ class ProjectService:
     ) -> DeleteProjectResponse:
         project, _ = await self._load_owned_project(project_id, principal)
 
+        if self.deploy_service is not None:
+            await self.deploy_service.cleanup_project_deployments(project.id, delete_data=True)
         if project.active_session_id:
             await self.orchestrator.delete_session(
                 project.active_session_id,

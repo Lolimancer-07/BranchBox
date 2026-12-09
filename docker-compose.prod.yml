@@ -39,6 +39,8 @@ networks:
 volumes:
   letsencrypt:
     name: branchbox-letsencrypt
+  traefik-dynamic:
+    name: branchbox-traefik-dynamic
   snapshot-data:
     name: branchbox-snapshot-data
   redis-data:
@@ -54,7 +56,7 @@ volumes:
 
 services:
   traefik:
-    image: traefik:v3
+    image: traefik:v3.6
     container_name: branchbox-traefik
     restart: unless-stopped
     logging: *default-logging
@@ -71,7 +73,9 @@ services:
       - /bin/sh
       - -ec
       - |
-        mkdir -p /letsencrypt
+        mkdir -p /letsencrypt /etc/traefik/dynamic
+        chown 1001:1001 /etc/traefik/dynamic
+        chmod 755 /etc/traefik/dynamic
         touch /letsencrypt/acme.json
         chmod 600 /letsencrypt/acme.json
         EMAIL_VAL="$${ACME_EMAIL:?ACME_EMAIL must be set}"
@@ -88,7 +92,8 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./traefik/traefik.prod.yml:/etc/traefik/traefik.prod.yml:ro
-      - ./traefik/traefik.dynamic.prod.yml:/etc/traefik/traefik.dynamic.prod.yml:ro
+      - traefik-dynamic:/etc/traefik/dynamic
+      - ./traefik/traefik.dynamic.prod.yml:/etc/traefik/dynamic/00-base.yml:ro
       - letsencrypt:/letsencrypt
     networks:
       - branchbox-net
@@ -163,6 +168,7 @@ services:
     environment:
       DOCKER_PROXY_HOST: 0.0.0.0
       DOCKER_PROXY_PORT: 2375
+      SABLIER_PROXY_PORT: 2376
       REQUIRE_GVISOR: ${REQUIRE_GVISOR:-true}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -174,6 +180,30 @@ services:
       timeout: 3s
       retries: 10
       start_period: 3s
+
+  sablier:
+    image: sablierapp/sablier:1.9.0
+    container_name: branchbox-sablier
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 64m
+    command:
+      - start
+      - --provider.name=docker
+    environment:
+      DOCKER_HOST: tcp://docker-proxy:2376
+    networks:
+      - branchbox-net
+      - branchbox-build-ctrl
+    depends_on:
+      docker-proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/bin/sablier", "health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
   build-egress-proxy:
     build:
@@ -340,6 +370,7 @@ services:
       PUBLIC_SCHEME: ${PUBLIC_SCHEME:-https}
       BRANCHBOX_DOMAIN: ${BASE_DOMAIN:?BASE_DOMAIN is required in .env.prod}
       PREVIEW_DOMAIN: ${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}}
+      DEPLOY_BASE_DOMAIN: ${DEPLOY_BASE_DOMAIN:-apps.${BASE_DOMAIN}}
       DOCKER_HOST: tcp://docker-proxy:2375
       BUILD_WORKER_URL: http://build-worker:8090
       BUILD_WORKER_TOKEN: ${BUILD_WORKER_TOKEN:?BUILD_WORKER_TOKEN is required in .env.prod}
@@ -411,9 +442,18 @@ services:
       BRANCHBOX_TAP_REDIS_NETWORK: ${BRANCHBOX_TAP_REDIS_NETWORK:-branchbox-tap-redis}
       WORKSPACE_EGRESS_NETWORK: ${WORKSPACE_EGRESS_NETWORK:-branchbox-ws-egress}
       WORKSPACE_EGRESS_PROXY_URL: ${WORKSPACE_EGRESS_PROXY_URL:-http://workspace-egress-proxy:3128}
+      DEFAULT_DEPLOY_MEMORY_MB: ${DEFAULT_DEPLOY_MEMORY_MB:-512}
+      DEFAULT_DEPLOY_CPU: ${DEFAULT_DEPLOY_CPU:-1.0}
+      DEFAULT_IDLE_TIMEOUT_SECONDS: ${DEFAULT_IDLE_TIMEOUT_SECONDS:-900}
+      MAX_ALWAYS_ON_DEPLOYMENTS_PER_USER: ${MAX_ALWAYS_ON_DEPLOYMENTS_PER_USER:-1}
+      SABLIER_ENABLED: ${SABLIER_ENABLED:-true}
+      SABLIER_URL: ${SABLIER_URL:-http://sablier:10000}
+      SABLIER_STRATEGY: ${SABLIER_STRATEGY:-dynamic}
+      TRAEFIK_DYNAMIC_DIR: ${TRAEFIK_DYNAMIC_DIR:-/etc/traefik/dynamic}
     volumes:
       - sandbox-work:/tmp/branchbox-sandboxes
       - snapshot-data:/data
+      - traefik-dynamic:/etc/traefik/dynamic
     networks:
       - branchbox-net
       - branchbox-build-ctrl
@@ -430,7 +470,7 @@ services:
       - "traefik.http.routers.branchbox-api.tls=true"
       - "traefik.http.routers.branchbox-api.tls.certresolver=letsencrypt"
       - "traefik.http.routers.branchbox-api.tls.domains[0].main=${BASE_DOMAIN}"
-      - "traefik.http.routers.branchbox-api.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}}"
+      - "traefik.http.routers.branchbox-api.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}},*.${DEPLOY_BASE_DOMAIN:-apps.${BASE_DOMAIN}}"
       - "traefik.http.routers.branchbox-api.priority=100"
       - "traefik.http.services.branchbox-api.loadbalancer.server.port=8000"
     healthcheck:
@@ -470,7 +510,7 @@ services:
       - "traefik.http.routers.web-root.tls=true"
       - "traefik.http.routers.web-root.tls.certresolver=letsencrypt"
       - "traefik.http.routers.web-root.tls.domains[0].main=${BASE_DOMAIN}"
-      - "traefik.http.routers.web-root.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}}"
+      - "traefik.http.routers.web-root.tls.domains[0].sans=*.${BASE_DOMAIN},*.${PREVIEW_DOMAIN:-preview.${BASE_DOMAIN}},*.${DEPLOY_BASE_DOMAIN:-apps.${BASE_DOMAIN}}"
       - "traefik.http.routers.web-root.priority=10"
       - "traefik.http.services.web-root.loadbalancer.server.port=3000"
     healthcheck:

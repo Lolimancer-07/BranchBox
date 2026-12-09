@@ -111,6 +111,8 @@ def _env_int(name: str, default: int) -> int:
 UPSTREAM_HOST = os.environ.get("UPSTREAM_HOST", "app").strip() or "app"
 UPSTREAM_PORT = _env_int("UPSTREAM_PORT", 3000)
 LISTEN_PORT = _env_int("LISTEN_PORT", 8081)
+DISABLE_CAPTURE = os.environ.get("DISABLE_CAPTURE", "").strip().lower() in {"1", "true", "yes"}
+PRESERVE_APP_HEADERS = os.environ.get("PRESERVE_APP_HEADERS", "").strip().lower() in {"1", "true", "yes"}
 INSTANCE_ID = os.environ.get("INSTANCE_ID", "").strip()
 SESSION_ID = os.environ.get("SESSION_ID", "unknown").strip()
 BRANCH_NAME = os.environ.get("BRANCH_NAME", "").strip()
@@ -510,7 +512,11 @@ def try_decode_mqtt_publish(data: bytes) -> tuple[str | None, bytes | None]:
 
 class TapState:
     def __init__(self) -> None:
-        self.redis: Redis = Redis.from_url(REDIS_URL, decode_responses=True)
+        self.redis: Redis | None = (
+            None
+            if (DISABLE_CAPTURE or not REDIS_URL)
+            else Redis.from_url(REDIS_URL, decode_responses=True)
+        )
         self.http_client: ClientSession = ClientSession(
             auto_decompress=True,
             timeout=ClientTimeout(total=60, connect=10),
@@ -538,6 +544,8 @@ class TapState:
             self._port_watch_task = asyncio.create_task(self._watch_upstream_port())
 
     def start_event_batcher(self) -> None:
+        if DISABLE_CAPTURE or self.redis is None:
+            return
         if self._batch_task is None or self._batch_task.done():
             self._batch_task = asyncio.create_task(self._event_batcher())
 
@@ -563,7 +571,7 @@ class TapState:
             return self.primary_upstream_port
         self._last_upstream_sync = now
 
-        if self.upstream_port_key:
+        if self.upstream_port_key and self.redis is not None:
             try:
                 raw = await self.redis.get(self.upstream_port_key)
                 if raw and str(raw).strip().isdigit():
@@ -597,7 +605,7 @@ class TapState:
             for port, ok in zip(candidates, results, strict=True):
                 if ok:
                     self.primary_upstream_port = port
-                    if self.upstream_port_key:
+                    if self.upstream_port_key and self.redis is not None:
                         try:
                             await self.redis.set(self.upstream_port_key, str(port), ex=7200)
                         except Exception as redis_exc:
@@ -622,10 +630,11 @@ class TapState:
             await asyncio.gather(*list(self.pending_tasks), return_exceptions=True)
         await self.http_client.close()
         await self.probe_client.close()
-        await self.redis.aclose()
+        if self.redis is not None:
+            await self.redis.aclose()
 
     def touch_activity_async(self) -> None:
-        if SESSION_ID == "unknown":
+        if DISABLE_CAPTURE or self.redis is None or SESSION_ID == "unknown":
             return
         now = time.monotonic()
         if (now - self.last_activity_report) < ACTIVITY_HEARTBEAT_SECONDS:
@@ -638,6 +647,8 @@ class TapState:
         task.add_done_callback(self.pending_tasks.discard)
 
     async def _push_activity_heartbeat(self) -> None:
+        if self.redis is None:
+            return
         try:
             await self.redis.set(
                 self.activity_key,
@@ -648,6 +659,8 @@ class TapState:
             logger.debug("Could not push activity heartbeat to Redis: %s", exc)
 
     def emit_event_async(self, event: dict[str, Any]) -> None:
+        if DISABLE_CAPTURE or self.redis is None:
+            return
         try:
             self.event_queue.put_nowait(event)
             self.events_emitted += 1
@@ -682,7 +695,7 @@ class TapState:
                 logger.debug("Tap event batch failed: %s", exc)
 
     async def _flush_batch(self, batch: list[dict[str, Any]]) -> None:
-        if not batch:
+        if not batch or self.redis is None:
             return
         try:
             async with self.redis.pipeline(transaction=False) as pipe:
@@ -936,6 +949,11 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
                     out_headers: CIMultiDict[str] = CIMultiDict()
                     for k, v in upstream_resp.headers.items():
                         kl = k.lower()
+                        if PRESERVE_APP_HEADERS:
+                            if kl in HOP_BY_HOP_RESPONSE_HEADERS and kl != "x-frame-options":
+                                continue
+                            out_headers.add(k, v)
+                            continue
                         if kl in HOP_BY_HOP_RESPONSE_HEADERS:
                             continue
                         if kl in ("content-security-policy", "content-security-policy-report-only"):
@@ -943,7 +961,7 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
                             continue
                         out_headers.add(k, v)
 
-                    if "content-security-policy" not in {k.lower() for k in out_headers.keys()}:
+                    if not PRESERVE_APP_HEADERS and "content-security-policy" not in {k.lower() for k in out_headers.keys()}:
                         out_headers.add("Content-Security-Policy", ALLOWED_FRAME_ANCESTORS)
 
                     resp_ct = upstream_resp.headers.get("Content-Type", "")

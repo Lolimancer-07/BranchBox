@@ -269,6 +269,7 @@ async def probe_http_via_traefik(
     path: str = "/",
     expected_status: set[int] | None = None,
     tcp_only: bool = False,
+    provider: str = "docker",
 ) -> tuple[bool, bool, int | None, str | None]:
     """Verify Traefik router registration and an accepted HTTP response.
 
@@ -277,13 +278,13 @@ async def probe_http_via_traefik(
     """
     router_registered = False
     try:
-        tr_resp = await client.get(f"{traefik_api_url.rstrip('/')}/api/http/routers/{router_name}@docker")
+        tr_resp = await client.get(f"{traefik_api_url.rstrip('/')}/api/http/routers/{router_name}@{provider}")
         router_registered = tr_resp.status_code == 200
     except httpx.HTTPError:
         router_registered = False
 
     if not router_registered:
-        return False, False, None, f"Traefik router {router_name}@docker not yet registered"
+        return False, False, None, f"Traefik router {router_name}@{provider} not yet registered"
 
     if tcp_only:
         return True, True, None, None
@@ -806,3 +807,114 @@ async def wait_for_polyglot_ready(
     else:
         await log_cb(f"[health] All {len(final_health)} supervised services RUNNING and routed{port_note}")
     return final_health
+
+
+class DeployStartupError(RuntimeError):
+    """Raised when a production deploy candidate container fails startup or health checks."""
+
+
+async def wait_for_deploy_ready(
+    *,
+    docker_client: docker.DockerClient,
+    container_id: str,
+    tap_container_name: str,
+    probe_router_name: str,
+    probe_host_header: str,
+    traefik_api_url: str,
+    traefik_proxy_url: str,
+    preferred_ports: list[int],
+    timeout_seconds: int = 90,
+    health_path: str = "/",
+    expected_status: set[int] | None = None,
+    log_cb: Callable[[str], Awaitable[None]] | None = None,
+) -> int:
+    """Wait for a blue-green production deploy candidate to pass port & HTTP health checks."""
+    deadline = time.monotonic() + max(5, timeout_seconds)
+    last_err = "Production container HTTP health probe did not pass"
+    warned_loopback: set[int] = set()
+
+    def _inspect_candidate() -> tuple[str, str, str]:
+        c = docker_client.containers.get(container_id)
+        c.reload()
+        state = c.attrs.get("State") or {}
+        health_status = str(((state.get("Health") or {}).get("Status")) or "")
+        tail = ""
+        if c.status in ("exited", "dead", "removing") or health_status == "unhealthy":
+            tail = c.logs(tail=30).decode("utf-8", errors="replace").strip()
+        try:
+            t = docker_client.containers.get(tap_container_name)
+            t.reload()
+            if t.status in ("exited", "dead", "removing"):
+                tap_tail = t.logs(tail=20).decode("utf-8", errors="replace").strip()
+                raise DeployStartupError(
+                    f"Deploy proxy sidecar exited prematurely ({t.status}). {tap_tail[-300:]}"
+                )
+        except NotFound as exc:
+            raise DeployStartupError("Deploy proxy sidecar disappeared during startup.") from exc
+        return str(c.status), health_status, tail
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        attempt = 0
+        while time.monotonic() < deadline:
+            attempt += 1
+            try:
+                c_status, docker_health, tail = await asyncio.to_thread(_inspect_candidate)
+            except NotFound as exc:
+                raise DeployStartupError("Production deploy container disappeared during startup.") from exc
+
+            if c_status in ("exited", "dead", "removing"):
+                snippet = f" Last logs: {tail[-400:]}" if tail else ""
+                raise DeployStartupError(f"Production container exited prematurely ({c_status}).{snippet}")
+            if docker_health == "unhealthy" and attempt >= 3:
+                snippet = f" Last logs: {tail[-400:]}" if tail else ""
+                raise DeployStartupError(f"Docker HEALTHCHECK reported unhealthy.{snippet}")
+
+            discovery = await asyncio.to_thread(
+                discover_listening_ports_in_container,
+                docker_client,
+                container_id,
+                preferred_ports=preferred_ports,
+            )
+            for lp in discovery.loopback_only_ports:
+                if lp not in warned_loopback:
+                    warned_loopback.add(lp)
+                    ok_fwd = await asyncio.to_thread(start_loopback_forwarder, docker_client, container_id, lp)
+                    if ok_fwd and log_cb is not None:
+                        await log_cb(f"[deploy] Started safe loopback forwarder (eth0:{lp} -> 127.0.0.1:{lp})")
+
+            candidate_ports = list(discovery.reachable_ports)
+            if not discovery.exec_supported:
+                candidate_ports = list(preferred_ports or [3000])
+
+            if candidate_ports:
+                router_ok, http_ok, code, err = await probe_http_via_traefik(
+                    client,
+                    traefik_api_url,
+                    traefik_proxy_url,
+                    probe_router_name,
+                    probe_host_header,
+                    path=health_path,
+                    expected_status=expected_status,
+                    provider="file",
+                )
+                if router_ok and http_ok:
+                    resolved = candidate_ports[0]
+                    if log_cb is not None:
+                        await log_cb(
+                            f"[deploy] Candidate healthy on :{resolved} via Traefik probe (HTTP {code})"
+                        )
+                    return resolved
+                if err:
+                    last_err = err
+                elif code is not None:
+                    last_err = f"HTTP {code} on {health_path}"
+            else:
+                last_err = (
+                    f"Loopback-only binding on 127.0.0.1:{discovery.loopback_only_ports[0]}"
+                    if discovery.loopback_only_ports
+                    else "Waiting for production server to listen on a TCP port"
+                )
+
+            await asyncio.sleep(0.15 if attempt <= 10 else 0.6)
+
+    raise DeployStartupError(f"Production deploy timed out after {timeout_seconds}s: {last_err}")

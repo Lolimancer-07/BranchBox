@@ -41,7 +41,7 @@ providers:
     network: "branchbox-tap-edge"
     watch: true
   file:
-    filename: "/etc/traefik/traefik.dynamic.prod.yml"
+    directory: "/etc/traefik/dynamic"
     watch: true
 
 certificatesResolvers:
@@ -55,6 +55,19 @@ certificatesResolvers:
         resolvers:
           - "1.1.1.1:53"
           - "8.8.8.8:53"
+
+  letsencrypt_http:
+    acme:
+      email: "${ACME_EMAIL}"
+      storage: "/letsencrypt/acme.json"
+      httpChallenge:
+        entryPoint: web
+
+experimental:
+  plugins:
+    sablier:
+      moduleName: "github.com/sablierapp/sablier"
+      version: "v1.9.0"
 
 log:
   level: INFO

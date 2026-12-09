@@ -10,10 +10,12 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
     false,
+    true,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -128,6 +130,11 @@ class Project(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    custom_domains: Mapped[list[CustomDomain]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
 
 class ProjectSecret(Base):
@@ -153,6 +160,12 @@ class ProjectSecret(Base):
 class Deployment(Base):
     __tablename__ = "deployments"
     __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'building', 'starting', 'live', 'sleeping', 'stopped', 'failed')",
+            name="ck_deployments_status",
+        ),
+        UniqueConstraint("project_id", name="uq_deployments_project_id"),
+        UniqueConstraint("subdomain", name="uq_deployments_subdomain"),
         Index("idx_deployments_project_created", "project_id", "created_at"),
     )
 
@@ -163,9 +176,119 @@ class Deployment(Base):
         nullable=False,
         index=True,
     )
+    subdomain: Mapped[str] = mapped_column(String(128), nullable=False)
     image_ref: Mapped[str] = mapped_column(Text, nullable=False, default="")
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    active_release_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    scale_to_zero: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=true(),
+    )
+    idle_timeout_seconds: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=900,
+        server_default="900",
+    )
+    memory_limit_mb: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=512,
+        server_default="512",
+    )
+    cpu_limit: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=1.0,
+        server_default="1.0",
+    )
+    data_volume_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    detected_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     project: Mapped[Project] = relationship(back_populates="deployments")
+    releases: Mapped[list[DeploymentRelease]] = relationship(
+        back_populates="deployment",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="DeploymentRelease.version.desc()",
+    )
+
+
+class DeploymentRelease(Base):
+    __tablename__ = "deployment_releases"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('building', 'starting', 'live', 'superseded', 'stopped', 'failed')",
+            name="ck_deployment_releases_status",
+        ),
+        UniqueConstraint("deployment_id", "version", name="uq_deployment_releases_dep_version"),
+        Index("idx_deployment_releases_dep_ver", "deployment_id", "version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    deployment_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("deployments.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    image_ref: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="building")
+    container_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    container_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    tap_container_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    tap_container_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    network_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    build_duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    diagnostic_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    deployed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    deployment: Mapped[Deployment] = relationship(back_populates="releases")
+
+
+class CustomDomain(Base):
+    __tablename__ = "custom_domains"
+    __table_args__ = (
+        UniqueConstraint("domain", name="uq_custom_domains_domain"),
+        Index("idx_custom_domains_project_created", "project_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    verification_token: Mapped[str] = mapped_column(String(128), nullable=False)
+    verified: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    project: Mapped[Project] = relationship(back_populates="custom_domains")

@@ -55,6 +55,11 @@ const ProjectSecretsModal = dynamic(
   { ssr: false, loading: () => null }
 );
 
+const ProjectDeploymentsModal = dynamic(
+  () => import("../../../components/ProjectDeploymentsModal"),
+  { ssr: false, loading: () => null }
+);
+
 const CodeDiffViewer = dynamic(
   () => import("../../../components/CodeDiffViewer").then((mod) => mod.CodeDiffViewer),
   {
@@ -215,6 +220,7 @@ function SessionWorkspaceView({
 
   const [newRepoOpen, setNewRepoOpen] = useState(false);
   const [secretsModalOpen, setSecretsModalOpen] = useState(false);
+  const [deployModalOpen, setDeployModalOpen] = useState(false);
   const [stopCurrentOnNewRepo, setStopCurrentOnNewRepo] = useState(false);
   const [retryModalOpen, setRetryModalOpen] = useState(false);
   const [retryDraft, setRetryDraft] = useState<OverridesDraft>(() => createEmptyOverridesDraft());
@@ -367,6 +373,7 @@ function SessionWorkspaceView({
         onLogout={onLogout}
         project={project}
         onOpenSecrets={() => setSecretsModalOpen(true)}
+        onOpenDeployments={() => setDeployModalOpen(true)}
         onSleepProject={handleSleepProject}
         isPuttingToSleep={isPuttingToSleep}
         onSaveAsPersistentProject={handleSaveAsPersistentProject}
@@ -924,6 +931,16 @@ function SessionWorkspaceView({
               await handleRestartBranchAction(firstBranch);
             }
           }}
+        />
+      )}
+
+      {deployModalOpen && (project || activeProjectId) && (
+        <ProjectDeploymentsModal
+          projectId={project?.id ?? activeProjectId ?? ""}
+          projectName={project?.name ?? session?.repo_name ?? "Project"}
+          defaultBranch={project?.default_branch ?? session?.base_branch ?? "main"}
+          isOpen={true}
+          onClose={() => setDeployModalOpen(false)}
         />
       )}
     </div>

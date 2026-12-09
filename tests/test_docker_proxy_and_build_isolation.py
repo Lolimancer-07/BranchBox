@@ -323,3 +323,123 @@ def test_build_worker_cache_specs_and_buildkit_gc_config(monkeypatch: pytest.Mon
     assert len(oci["gcpolicy"]) >= 2
     assert "type==exec.cachemount" in oci["gcpolicy"][0]["filters"]
     assert toml_data["registry"]["registry:5000"]["insecure"] is True
+
+
+def test_docker_proxy_enforces_deploy_container_network_volume_and_image_invariants() -> None:
+    import asyncio
+    import json
+
+    docker_proxy = _load_module("branchbox_docker_proxy_deploy", REPO_ROOT / "apps" / "docker-proxy" / "proxy.py")
+
+    valid_deploy = {
+        "Labels": {
+            "branchbox.managed": "true",
+            "branchbox.role": "deploy",
+            "branchbox.project_id": "proj-123",
+        },
+        "HostConfig": {
+            "Runtime": "runsc",
+            "CapDrop": ["ALL"],
+            "ReadonlyRootfs": True,
+            "SecurityOpt": ["no-new-privileges:true"],
+            "NetworkMode": "branchbox-deploy-proj-123-v1",
+            "Memory": 536870912,
+            "NanoCpus": 1_000_000_000,
+            "Binds": ["branchbox-data-proj-123:/data:rw"],
+        },
+    }
+    ok, msg = docker_proxy.validate_container_create_payload(valid_deploy, require_gvisor=True)
+    assert ok is True, msg
+
+    bad_deploys = [
+        # Must use runsc when gVisor is required
+        {**valid_deploy, "HostConfig": {**valid_deploy["HostConfig"], "Runtime": "runc"}},
+        # Must use branchbox-deploy-* network (not branchbox-iso-* or bridge)
+        {**valid_deploy, "HostConfig": {**valid_deploy["HostConfig"], "NetworkMode": "branchbox-iso-abc"}},
+        {**valid_deploy, "HostConfig": {**valid_deploy["HostConfig"], "NetworkMode": "bridge"}},
+        # Must enforce CPU & RAM limits
+        {**valid_deploy, "HostConfig": {**valid_deploy["HostConfig"], "Memory": 0}},
+        {**valid_deploy, "HostConfig": {**valid_deploy["HostConfig"], "NanoCpus": 0}},
+        # role=deploy cannot mount /workspace volume, only branchbox-data-* at /data
+        {**valid_deploy, "HostConfig": {**valid_deploy["HostConfig"], "Binds": ["branchbox-ws-proj-123:/workspace:rw"]}},
+        {**valid_deploy, "HostConfig": {**valid_deploy["HostConfig"], "Binds": ["branchbox-data-proj-123:/etc:rw"]}},
+        {**valid_deploy, "HostConfig": {**valid_deploy["HostConfig"], "ReadonlyRootfs": False}},
+    ]
+    for bad in bad_deploys:
+        assert not docker_proxy.validate_container_create_payload(bad, require_gvisor=True)[0], f"Expected rejection: {bad}"
+
+    # Network create enforces Internal=True on branchbox-deploy-*
+    assert docker_proxy.validate_network_create_payload(
+        {"Name": "branchbox-deploy-proj-123-v1", "Internal": True, "Labels": {"branchbox.managed": "true"}}
+    )[0]
+    assert not docker_proxy.validate_network_create_payload(
+        {"Name": "branchbox-deploy-proj-123-v1", "Internal": False, "Labels": {"branchbox.managed": "true"}}
+    )[0]
+
+    # Data volume create allowed strictly with matching project_id
+    assert docker_proxy.validate_volume_create_payload(
+        {
+            "Name": "branchbox-data-proj-123",
+            "Labels": {"branchbox.managed": "true", "branchbox.project_id": "proj-123"},
+        }
+    )[0]
+    assert not docker_proxy.validate_volume_create_payload(
+        {
+            "Name": "branchbox-data-proj-123",
+            "Labels": {"branchbox.managed": "true", "branchbox.project_id": "proj-other"},
+        }
+    )[0]
+
+    async def fake_unix_get(path_only: str):
+        if path_only == "/containers/branchbox-deploy-proj-123/json":
+            return 200, {"Config": {"Labels": {"branchbox.managed": "true", "branchbox.role": "deploy"}}}
+        if path_only == "/containers/branchbox-app-abc/json":
+            return 200, {"Config": {"Labels": {"branchbox.managed": "true", "branchbox.role": "app"}}}
+        if path_only == "/networks/branchbox-deploy-proj-123-v1":
+            return 200, {"Name": "branchbox-deploy-proj-123-v1", "Labels": {"branchbox.managed": "true"}}
+        if path_only == "/networks/branchbox-tap-edge":
+            return 200, {"Name": "branchbox-tap-edge", "Labels": {"branchbox.managed": "true"}}
+        return 404, None
+
+    orig_get = docker_proxy._unix_json_get
+    docker_proxy._unix_json_get = fake_unix_get
+    try:
+        assert asyncio.run(docker_proxy.authorize_request("GET", "/containers/branchbox-app-abc/archive?path=/workspace", b""))[0]
+        assert not asyncio.run(docker_proxy.authorize_request("GET", "/containers/traefik/archive?path=/etc", b""))[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/images/create?fromImage=127.0.0.1:5000/deploy-proj-123&tag=v1",
+                b"",
+            )
+        )[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/v1.47/images/127.0.0.1:5000/deploy-proj-123:v1/tag?repo=branchbox-registry:5000/deploy-proj-123&tag=v1",
+                b"",
+            )
+        )[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "DELETE",
+                "/v1.47/images/branchbox-registry:5000/deploy-proj-123:v1",
+                b"",
+            )
+        )[0]
+        assert not asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/networks/branchbox-tap-edge/connect",
+                json.dumps({"Container": "branchbox-deploy-proj-123"}).encode(),
+            )
+        )[0]
+        assert asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/networks/branchbox-deploy-proj-123-v1/connect",
+                json.dumps({"Container": "branchbox-deploy-proj-123"}).encode(),
+            )
+        )[0]
+    finally:
+        docker_proxy._unix_json_get = orig_get

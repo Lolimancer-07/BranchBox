@@ -302,6 +302,29 @@ class Settings(BaseSettings):
     )
     workspace_cred_ttl_seconds: int = Field(default=86400, ge=300, alias="WORKSPACE_CRED_TTL_SECONDS")
 
+    # Production deployments & custom domains (Track 3)
+    deploy_base_domain: str = Field(default="", alias="DEPLOY_BASE_DOMAIN")
+    default_deploy_memory_mb: int = Field(default=512, ge=128, le=16384, alias="DEFAULT_DEPLOY_MEMORY_MB")
+    default_deploy_cpu: float = Field(default=1.0, ge=0.1, le=8.0, alias="DEFAULT_DEPLOY_CPU")
+    default_idle_timeout_seconds: int = Field(default=900, ge=60, le=86400, alias="DEFAULT_IDLE_TIMEOUT_SECONDS")
+    max_always_on_deployments_per_user: int = Field(
+        default=1, ge=0, le=20, alias="MAX_ALWAYS_ON_DEPLOYMENTS_PER_USER"
+    )
+    deploy_retain_releases: int = Field(default=3, ge=1, le=20, alias="DEPLOY_RETAIN_RELEASES")
+    deploy_health_timeout_seconds: int = Field(
+        default=90, ge=10, le=600, alias="DEPLOY_HEALTH_TIMEOUT_SECONDS"
+    )
+    traefik_dynamic_dir: Path = Field(default=Path("/etc/traefik/dynamic"), alias="TRAEFIK_DYNAMIC_DIR")
+    sablier_enabled: bool = Field(default=True, alias="SABLIER_ENABLED")
+    sablier_url: str = Field(default="http://sablier:10000", alias="SABLIER_URL")
+    sablier_strategy: Literal["dynamic", "blocking"] = Field(default="dynamic", alias="SABLIER_STRATEGY")
+    sablier_blocking_timeout_seconds: int = Field(
+        default=30, ge=5, le=120, alias="SABLIER_BLOCKING_TIMEOUT_SECONDS"
+    )
+    custom_domain_dns_timeout_seconds: float = Field(
+        default=5.0, ge=1.0, le=30.0, alias="CUSTOM_DOMAIN_DNS_TIMEOUT_SECONDS"
+    )
+
     # Redis (control-plane + restricted tap credentials)
     redis_url: str = Field(default="redis://redis:6379/0", alias="REDIS_URL")
     tap_redis_url: str = Field(default="", alias="TAP_REDIS_URL")
@@ -356,6 +379,11 @@ class Settings(BaseSettings):
             clean_preview = f"preview.{clean_branchbox}" if clean_branchbox != "localtest.me" else "localtest.me"
         self.preview_domain = clean_preview
 
+        clean_deploy = self.deploy_base_domain.strip().strip("/")
+        if not clean_deploy:
+            clean_deploy = "apps.branchbox.localtest.me" if clean_base == "localtest.me" else f"apps.{clean_base}"
+        self.deploy_base_domain = clean_deploy.lower()
+
         if self.sandbox_ttl_minutes is not None and "sandbox_idle_ttl_minutes" not in self.model_fields_set:
             self.sandbox_idle_ttl_minutes = self.sandbox_ttl_minutes
         self.sandbox_ttl_minutes = self.sandbox_idle_ttl_minutes
@@ -408,6 +436,9 @@ class Settings(BaseSettings):
 
         if self.sandbox_base_dir.exists() and not os.access(self.sandbox_base_dir, os.W_OK):
             self.sandbox_base_dir = Path("/tmp/branchbox-work")
+        if "traefik_dynamic_dir" not in self.model_fields_set:
+            if not (self.traefik_dynamic_dir.exists() and os.access(self.traefik_dynamic_dir, os.W_OK)):
+                self.traefik_dynamic_dir = self.sandbox_base_dir / ".traefik-dynamic"
         return self
 
     @property

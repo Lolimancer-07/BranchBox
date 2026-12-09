@@ -251,9 +251,11 @@ async def _pull_and_retag_from_registry(
     pull_registry: str,
     pull_tag: str,
     image_name: str,
+    pull_repo_subpath: str = "branchbox/builds",
+    delete_pulled_alias: bool = True,
 ) -> tuple[bool, str]:
     repo, tag = image_name.rsplit(":", 1) if ":" in image_name else (image_name, "latest")
-    pull_repo = f"{pull_registry.rstrip('/')}/branchbox/builds"
+    pull_repo = f"{pull_registry.rstrip('/')}/{pull_repo_subpath.strip('/')}"
     pull_ref = f"{pull_repo}:{pull_tag}"
     proxy_base = DOCKER_PROXY_URL.rstrip("/")
     try:
@@ -266,17 +268,19 @@ async def _pull_and_retag_from_registry(
                 if pull_resp.status >= 400 or '"error"' in pull_body.lower():
                     return False, f"Image pull failed ({pull_resp.status}): {pull_body[:240]}"
 
-            encoded_src = quote(pull_ref, safe=":/")
-            async with session.post(
-                f"{proxy_base}/images/{encoded_src}/tag",
-                params={"repo": repo, "tag": tag},
-            ) as tag_resp:
-                tag_body = await tag_resp.text()
-                if tag_resp.status >= 400:
-                    return False, f"Image retag failed ({tag_resp.status}): {tag_body[:240]}"
+            if pull_ref != image_name:
+                encoded_src = quote(pull_ref, safe=":/")
+                async with session.post(
+                    f"{proxy_base}/images/{encoded_src}/tag",
+                    params={"repo": repo, "tag": tag},
+                ) as tag_resp:
+                    tag_body = await tag_resp.text()
+                    if tag_resp.status >= 400:
+                        return False, f"Image retag failed ({tag_resp.status}): {tag_body[:240]}"
 
-            async with session.delete(f"{proxy_base}/images/{encoded_src}"):
-                pass
+                if delete_pulled_alias:
+                    async with session.delete(f"{proxy_base}/images/{encoded_src}"):
+                        pass
         return True, ""
     except Exception as exc:
         return False, str(exc)
@@ -601,15 +605,26 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
         loaded_via_registry = False
         image_bytes = 0
         image_load_ms = 0.0
+        deploy_tag_match = re.match(
+            r"^(?:branchbox-registry|registry|127\.0\.0\.1):5000/(deploy-[a-z0-9][a-z0-9_.-]*):([A-Za-z0-9_.-]+)$",
+            image_name,
+        )
         use_registry_delivery = bool(
-            has_registry_base
+            (has_registry_base or deploy_tag_match is not None)
             and registry_ok
             and DOCKER_PULL_REGISTRY
             and _SAFE_REGISTRY_RE.match(DOCKER_PULL_REGISTRY)
         )
         if use_registry_delivery:
-            raw_pull_tag = re.sub(r"[^A-Za-z0-9_.-]", "-", image_name.split(":", 1)[0])[:64].strip("-") or "build"
-            reg_push_ref = f"{cache_registry}/branchbox/builds:{raw_pull_tag}"
+            if deploy_tag_match is not None:
+                pull_subpath = deploy_tag_match.group(1)
+                raw_pull_tag = deploy_tag_match.group(2)
+                is_ephemeral_pull = False
+            else:
+                pull_subpath = "branchbox/builds"
+                raw_pull_tag = re.sub(r"[^A-Za-z0-9_.-]", "-", image_name.split(":", 1)[0])[:64].strip("-") or "build"
+                is_ephemeral_pull = True
+            reg_push_ref = f"{cache_registry}/{pull_subpath}:{raw_pull_tag}"
             push_cmd = [
                 *base_buildctl_cmd,
                 "--output",
@@ -646,8 +661,11 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
                 pull_registry=DOCKER_PULL_REGISTRY,
                 pull_tag=raw_pull_tag,
                 image_name=image_name,
+                pull_repo_subpath=pull_subpath,
+                delete_pulled_alias=is_ephemeral_pull,
             )
-            asyncio.create_task(_delete_ephemeral_registry_manifest(cache_registry, "branchbox/builds", raw_pull_tag))
+            if is_ephemeral_pull:
+                asyncio.create_task(_delete_ephemeral_registry_manifest(cache_registry, "branchbox/builds", raw_pull_tag))
             if loaded_via_registry:
                 image_load_ms = round((time.monotonic() - load_started) * 1000.0, 2)
             else:

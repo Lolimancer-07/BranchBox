@@ -7,6 +7,8 @@ import re
 import secrets
 import socket
 import struct
+import tarfile
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -53,7 +55,25 @@ _BLAS_THREAD_CAP_VARS = (
     "NUMEXPR_NUM_THREADS",
     "TORCH_NUM_THREADS",
 )
-MANAGED_VOLUME_NAME_RE = re.compile(r"^branchbox-ws-[a-z0-9-]+$")
+MANAGED_VOLUME_NAME_RE = re.compile(r"^branchbox-(?:ws|data)-[a-z0-9-]+$")
+_DEPLOY_ARCHIVE_SKIP_PARTS = frozenset(
+    {
+        ".git",
+        ".bb-meta",
+        ".branchbox",
+        "node_modules",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
+_DEPLOY_ARCHIVE_SKIP_FILES = frozenset({".branchbox_ready", ".env", ".env.local", ".env.prod", ".env.production"})
 
 
 def apply_runtime_resource_env(
@@ -389,16 +409,17 @@ class SandboxManager:
             "/workspace",
         )
 
-    async def ensure_workspace_volume(
+    async def _ensure_managed_volume(
         self,
         *,
         project_id: str,
         volume_name: str,
+        expected_prefix: str,
         user_id: str = "",
     ) -> str:
-        expected = f"branchbox-ws-{project_id}"
+        expected = f"{expected_prefix}{project_id}"
         if volume_name != expected or not MANAGED_VOLUME_NAME_RE.match(volume_name):
-            raise SandboxStartupError(f"Invalid persistent workspace volume name '{volume_name}'.")
+            raise SandboxStartupError(f"Invalid managed volume name '{volume_name}'.")
 
         def _ensure() -> str:
             try:
@@ -415,6 +436,34 @@ class SandboxManager:
             return volume_name
 
         return await asyncio.to_thread(_ensure)
+
+    async def ensure_workspace_volume(
+        self,
+        *,
+        project_id: str,
+        volume_name: str,
+        user_id: str = "",
+    ) -> str:
+        return await self._ensure_managed_volume(
+            project_id=project_id,
+            volume_name=volume_name,
+            expected_prefix="branchbox-ws-",
+            user_id=user_id,
+        )
+
+    async def ensure_data_volume(
+        self,
+        *,
+        project_id: str,
+        volume_name: str,
+        user_id: str = "",
+    ) -> str:
+        return await self._ensure_managed_volume(
+            project_id=project_id,
+            volume_name=volume_name,
+            expected_prefix="branchbox-data-",
+            user_id=user_id,
+        )
 
     async def remove_workspace_volume_if_exists(self, volume_name: str) -> bool:
         if not volume_name or not MANAGED_VOLUME_NAME_RE.match(volume_name):
@@ -449,6 +498,54 @@ class SandboxManager:
                 return None
 
         return await asyncio.to_thread(_measure)
+
+    @staticmethod
+    def _build_runtime_tmpfs(stack: DetectedStack, *, is_persistent: bool = False) -> dict[str, str]:
+        tmpfs_mounts: dict[str, str] = {
+            "/tmp": "rw,nosuid,nodev,mode=1777,size=128m",
+            "/run": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
+            "/var/run": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
+            "/var/log/supervisor": "rw,noexec,nosuid,nodev,mode=1777,size=32m",
+            "/var/lib/mosquitto": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
+            "/root/.cache": "rw,noexec,nosuid,nodev,mode=1777,size=64m",
+            "/root/.local": "rw,noexec,nosuid,nodev,mode=1777,size=32m",
+        }
+        if stack.mode in {"static_html", "native_dockerfile"}:
+            tmpfs_mounts["/var/cache/nginx"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+        if stack.needs_writable_workspace or stack.mode == "native_dockerfile":
+            data_size = "256m" if stack.resource_profile == "polyglot_ml" else "128m"
+            tmpfs_mounts["/app/data"] = f"rw,noexec,nosuid,nodev,mode=1777,size={data_size}"
+            tmpfs_mounts["/app/instance"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+            tmpfs_mounts["/app/uploads"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+            for wdir in stack.writable_paths:
+                clean_rel = validate_writable_relative_path(wdir)
+                if clean_rel and f"/app/{clean_rel}" not in tmpfs_mounts:
+                    tmpfs_mounts[f"/app/{clean_rel}"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+        if stack.use_workspace_copy and not is_persistent:
+            ws_size = "512m" if stack.resource_profile == "polyglot_ml" else "256m"
+            tmpfs_mounts["/workspace"] = f"rw,noexec,nosuid,nodev,mode=1777,size={ws_size}"
+        if stack.has_node and stack.mode != "native_dockerfile":
+            node_subdir = stack.node_workdir.strip("/")
+            node_base = f"/app/{node_subdir}" if node_subdir and node_subdir != "." else "/app"
+            install_subdir = stack.node_install_dir.strip("/")
+            install_base = f"/app/{install_subdir}" if install_subdir and install_subdir != "." else "/app"
+            if stack.preview_mode == "fast":
+                tmpfs_mounts[f"{node_base}/.next"] = "rw,noexec,nosuid,nodev,mode=1777,size=128m"
+                tmpfs_mounts[f"{node_base}/.nuxt"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+                tmpfs_mounts[f"{node_base}/.svelte-kit"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+                tmpfs_mounts[f"{node_base}/.astro"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+            elif "Next.js" in stack.languages:
+                tmpfs_mounts[f"{node_base}/.next/cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+            tmpfs_mounts[f"{install_base}/node_modules/.vite"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+            tmpfs_mounts[f"{install_base}/node_modules/.cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+            if node_base != install_base:
+                tmpfs_mounts[f"{node_base}/node_modules/.vite"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+                tmpfs_mounts[f"{node_base}/node_modules/.cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
+        elif "Next.js" in stack.languages:
+            node_subdir = stack.node_workdir.strip("/")
+            next_base = f"/app/{node_subdir}" if node_subdir and node_subdir != "." else "/app"
+            tmpfs_mounts[f"{next_base}/.next/cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+        return tmpfs_mounts
 
     async def start_branch_container(
         self,
@@ -555,51 +652,7 @@ class SandboxManager:
         )
         container_env.update(migration_env(migration_plan))
         apply_runtime_resource_env(container_env, stack, mem_limit_bytes)
-
-        tmpfs_mounts: dict[str, str] = {
-            "/tmp": "rw,nosuid,nodev,mode=1777,size=128m",
-            "/run": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
-            "/var/run": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
-            "/var/log/supervisor": "rw,noexec,nosuid,nodev,mode=1777,size=32m",
-            "/var/lib/mosquitto": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
-            "/root/.cache": "rw,noexec,nosuid,nodev,mode=1777,size=64m",
-            "/root/.local": "rw,noexec,nosuid,nodev,mode=1777,size=32m",
-        }
-        if stack.mode in {"static_html", "native_dockerfile"}:
-            tmpfs_mounts["/var/cache/nginx"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
-        if stack.needs_writable_workspace or stack.mode == "native_dockerfile":
-            data_size = "256m" if stack.resource_profile == "polyglot_ml" else "128m"
-            tmpfs_mounts["/app/data"] = f"rw,noexec,nosuid,nodev,mode=1777,size={data_size}"
-            tmpfs_mounts["/app/instance"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
-            tmpfs_mounts["/app/uploads"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
-            for wdir in stack.writable_paths:
-                clean_rel = validate_writable_relative_path(wdir)
-                if clean_rel and f"/app/{clean_rel}" not in tmpfs_mounts:
-                    tmpfs_mounts[f"/app/{clean_rel}"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
-        if stack.use_workspace_copy and not is_persistent:
-            ws_size = "512m" if stack.resource_profile == "polyglot_ml" else "256m"
-            tmpfs_mounts["/workspace"] = f"rw,noexec,nosuid,nodev,mode=1777,size={ws_size}"
-        if stack.has_node and stack.mode != "native_dockerfile":
-            node_subdir = stack.node_workdir.strip("/")
-            node_base = f"/app/{node_subdir}" if node_subdir and node_subdir != "." else "/app"
-            install_subdir = stack.node_install_dir.strip("/")
-            install_base = f"/app/{install_subdir}" if install_subdir and install_subdir != "." else "/app"
-            if stack.preview_mode == "fast":
-                tmpfs_mounts[f"{node_base}/.next"] = "rw,noexec,nosuid,nodev,mode=1777,size=128m"
-                tmpfs_mounts[f"{node_base}/.nuxt"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
-                tmpfs_mounts[f"{node_base}/.svelte-kit"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
-                tmpfs_mounts[f"{node_base}/.astro"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
-            elif "Next.js" in stack.languages:
-                tmpfs_mounts[f"{node_base}/.next/cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
-            tmpfs_mounts[f"{install_base}/node_modules/.vite"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
-            tmpfs_mounts[f"{install_base}/node_modules/.cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
-            if node_base != install_base:
-                tmpfs_mounts[f"{node_base}/node_modules/.vite"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
-                tmpfs_mounts[f"{node_base}/node_modules/.cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=64m"
-        elif "Next.js" in stack.languages:
-            node_subdir = stack.node_workdir.strip("/")
-            next_base = f"/app/{node_subdir}" if node_subdir and node_subdir != "." else "/app"
-            tmpfs_mounts[f"{next_base}/.next/cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+        tmpfs_mounts = self._build_runtime_tmpfs(stack, is_persistent=is_persistent)
 
         ulimits = [
             Ulimit(
@@ -1561,6 +1614,329 @@ class SandboxManager:
                 await self.cred_service.revoke_for_container(cid)
         await self.teardown_isolated_network(self.network_name(instance_id))
         await self.remove_image_if_exists(self.image_name(instance_id))
+
+    @staticmethod
+    def deploy_container_name(project_id: str, release_id: str) -> str:
+        clean_p = re.sub(r"[^a-z0-9-]+", "-", project_id.lower()).strip("-")[:20] or "proj"
+        clean_r = re.sub(r"[^a-z0-9-]+", "-", release_id.lower()).strip("-")[:20] or "rel"
+        return f"branchbox-deploy-{clean_p}-{clean_r}"
+
+    @staticmethod
+    def deploy_tap_container_name(project_id: str, release_id: str) -> str:
+        clean_p = re.sub(r"[^a-z0-9-]+", "-", project_id.lower()).strip("-")[:20] or "proj"
+        clean_r = re.sub(r"[^a-z0-9-]+", "-", release_id.lower()).strip("-")[:20] or "rel"
+        return f"branchbox-deploy-tap-{clean_p}-{clean_r}"
+
+    @staticmethod
+    def deploy_network_name(project_id: str, release_id: str) -> str:
+        clean_p = re.sub(r"[^a-z0-9-]+", "-", project_id.lower()).strip("-")[:20] or "proj"
+        clean_r = re.sub(r"[^a-z0-9-]+", "-", release_id.lower()).strip("-")[:20] or "rel"
+        return f"branchbox-deploy-{clean_p}-{clean_r}"
+
+    async def export_container_workspace_archive(self, container_id: str, dest_dir: Path) -> Path:
+        """Stream `/workspace` from a running workspace container safely into a local staging directory."""
+        dest_root = dest_dir.resolve()
+        dest_root.mkdir(parents=True, exist_ok=True)
+
+        def _export() -> Path:
+            container = self.docker.containers.get(container_id)
+            stream, _stat = container.get_archive("/workspace/.")
+            fd, tmp_tar_name = tempfile.mkstemp(prefix="bb-dep-arc-", suffix=".tar")
+            tmp_tar = Path(tmp_tar_name)
+            try:
+                with open(fd, "wb") as fh:
+                    for chunk in stream:
+                        fh.write(chunk)
+                with tarfile.open(tmp_tar, "r:*") as tf:
+                    for member in tf.getmembers():
+                        if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                            continue
+                        raw_parts = [p for p in Path(member.name).parts if p not in {"", "."}]
+                        if raw_parts and raw_parts[0] == "workspace":
+                            raw_parts = raw_parts[1:]
+                        if not raw_parts:
+                            continue
+                        if any(p == ".." or "\\" in p or ":" in p for p in raw_parts):
+                            continue
+                        if any(p in _DEPLOY_ARCHIVE_SKIP_PARTS for p in raw_parts):
+                            continue
+                        if raw_parts[-1] in _DEPLOY_ARCHIVE_SKIP_FILES or raw_parts[-1].startswith(".env.") and raw_parts[-1] not in {".env.example", ".env.sample", ".env.template"}:
+                            continue
+                        target = (dest_root / Path(*raw_parts)).resolve()
+                        if not target.is_relative_to(dest_root) or target == dest_root:
+                            continue
+                        if member.isdir():
+                            target.mkdir(parents=True, exist_ok=True)
+                        elif member.isfile():
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            src_f = tf.extractfile(member)
+                            if src_f is not None:
+                                with src_f, target.open("wb") as out_f:
+                                    out_f.write(src_f.read())
+            finally:
+                tmp_tar.unlink(missing_ok=True)
+            return dest_root
+
+        return await asyncio.to_thread(_export)
+
+    async def start_deploy_release(
+        self,
+        *,
+        project_id: str,
+        deployment_id: str,
+        release_id: str,
+        release_version: int,
+        subdomain: str,
+        scale_to_zero: bool,
+        image_ref: str,
+        stack: DetectedStack,
+        env_vars: dict[str, str],
+        memory_limit_mb: int,
+        cpu_limit: float,
+        data_volume_name: str | None = None,
+    ) -> tuple[str, str, str, str, str]:
+        """Start hardened candidate deploy container (`runsc`) and routing sidecar (`runc`) on an isolated deploy network."""
+        effective_runtime = self.ensure_runtime_policy()
+        primary_port = stack.primary_web_port or (stack.services[0].port if stack.services else None) or 3000
+        health_path = stack.healthcheck.path if stack.healthcheck else "/"
+        hc_path = health_path if health_path.startswith("/") else f"/{health_path}"
+
+        app_cname = self.deploy_container_name(project_id, release_id)
+        tap_cname = self.deploy_tap_container_name(project_id, release_id)
+        net_name = self.deploy_network_name(project_id, release_id)
+
+        mem_limit_str = f"{max(128, int(memory_limit_mb))}m"
+        mem_limit_bytes = max(128, int(memory_limit_mb)) * 1024 * 1024
+        nano_cpus = max(100_000_000, int(round(float(cpu_limit) * 1_000_000_000)))
+
+        run_env = dict(env_vars)
+        run_env.setdefault("PORT", str(primary_port))
+        run_env["BRANCHBOX_PRODUCTION"] = "1"
+        run_env["NODE_ENV"] = "production"
+        apply_runtime_resource_env(run_env, stack, mem_limit_bytes)
+
+        tmpfs_mounts = self._build_runtime_tmpfs(stack, is_persistent=False)
+        ulimits = [
+            Ulimit(
+                name="nofile",
+                soft=self.settings.sandbox_nofile_soft,
+                hard=self.settings.sandbox_nofile_hard,
+            )
+        ]
+
+        app_labels = {
+            "branchbox.managed": "true",
+            "branchbox.role": "deploy",
+            "branchbox.project_id": project_id,
+            "branchbox.deployment_id": deployment_id,
+            "branchbox.release_id": release_id,
+            "branchbox.release_version": str(release_version),
+            "branchbox.subdomain": subdomain,
+            "branchbox.scale_to_zero": "true" if scale_to_zero else "false",
+            "branchbox.runtime": effective_runtime,
+            "branchbox.created_at": str(int(time.time())),
+        }
+        tap_labels = {
+            "traefik.enable": "false",
+            "branchbox.managed": "true",
+            "branchbox.role": "tap",
+            "branchbox.project_id": project_id,
+            "branchbox.deployment_id": deployment_id,
+            "branchbox.release_id": release_id,
+            "branchbox.subdomain": subdomain,
+            "branchbox.runtime": "runc",
+            "branchbox.created_at": str(int(time.time())),
+        }
+        tap_env = {
+            "INSTANCE_ID": release_id,
+            "UPSTREAM_HOST": "app",
+            "UPSTREAM_PORT": str(primary_port),
+            "LISTEN_PORT": "8081",
+            "SESSION_ID": f"deploy-{deployment_id}",
+            "BRANCH_NAME": "production",
+            "BRANCH_SLUG": subdomain,
+            "REDIS_URL": "",
+            "DISABLE_CAPTURE": "true",
+            "PRESERVE_APP_HEADERS": "true",
+            "PUBLIC_SCHEME": self.settings.public_scheme,
+        }
+
+        healthcheck_cfg = {
+            "Test": [
+                "CMD-SHELL",
+                (
+                    f"(command -v curl >/dev/null 2>&1 && curl -fsS http://127.0.0.1:{primary_port}{hc_path} >/dev/null) "
+                    f"|| python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:{primary_port}{hc_path}', timeout=3)\""
+                ),
+            ],
+            "Interval": 10_000_000_000,
+            "Timeout": 5_000_000_000,
+            "Retries": 3,
+            "StartPeriod": 10_000_000_000,
+        }
+
+        if data_volume_name:
+            await self.ensure_data_volume(project_id=project_id, volume_name=data_volume_name)
+
+        def _create_and_start() -> tuple[str, str]:
+            edge_net = self.settings.branchbox_network
+            try:
+                self.docker.networks.get(self.settings.branchbox_tap_edge_network)
+                edge_net = self.settings.branchbox_tap_edge_network
+            except NotFound:
+                pass
+
+            for cname in (tap_cname, app_cname):
+                try:
+                    self.docker.containers.get(cname).remove(force=True)
+                except NotFound:
+                    pass
+
+            try:
+                self.docker.networks.get(net_name)
+            except NotFound:
+                self.docker.networks.create(
+                    net_name,
+                    driver="bridge",
+                    internal=True,
+                    labels={
+                        "branchbox.managed": "true",
+                        "branchbox.role": "deploy",
+                        "branchbox.internal": "true",
+                        "branchbox.project_id": project_id,
+                        "branchbox.deployment_id": deployment_id,
+                        "branchbox.release_id": release_id,
+                        "branchbox.created_at": str(int(time.time())),
+                    },
+                )
+
+            try:
+                self.docker.images.get(self.settings.tap_image)
+            except ImageNotFound as exc:
+                raise SandboxStartupError(
+                    f"Tap sidecar image '{self.settings.tap_image}' not found."
+                ) from exc
+
+            tap_container = None
+            app_container = None
+            try:
+                tap_container = self.docker.containers.create(
+                    image=self.settings.tap_image,
+                    name=tap_cname,
+                    detach=True,
+                    runtime="runc",
+                    network=edge_net,
+                    mem_limit=self.settings.tap_mem_limit,
+                    memswap_limit=parse_mem_limit_bytes(self.settings.tap_mem_limit),
+                    nano_cpus=self.settings.tap_nano_cpus,
+                    pids_limit=self.settings.tap_pids_limit,
+                    cap_drop=["ALL"],
+                    read_only=True,
+                    tmpfs={"/tmp": "rw,noexec,nosuid,nodev,size=16m"},
+                    environment=tap_env,
+                    security_opt=["no-new-privileges:true"],
+                    labels=tap_labels,
+                )
+                deploy_net = self.docker.networks.get(net_name)
+                deploy_net.connect(tap_container)
+                tap_container.start()
+
+                create_kwargs: dict[str, Any] = {
+                    "image": image_ref,
+                    "name": app_cname,
+                    "detach": True,
+                    "runtime": effective_runtime,
+                    "network": net_name,
+                    "networking_config": {
+                        net_name: self.docker.api.create_endpoint_config(aliases=["app"])
+                    },
+                    "mem_limit": mem_limit_str,
+                    "memswap_limit": mem_limit_bytes,
+                    "nano_cpus": nano_cpus,
+                    "pids_limit": 256,
+                    "ulimits": ulimits,
+                    "read_only": True,
+                    "tmpfs": tmpfs_mounts,
+                    "cap_drop": ["ALL"],
+                    "environment": run_env,
+                    "security_opt": ["no-new-privileges:true"],
+                    "healthcheck": healthcheck_cfg,
+                    "labels": app_labels,
+                }
+                if data_volume_name:
+                    create_kwargs["volumes"] = {
+                        data_volume_name: {"bind": "/data", "mode": "rw"}
+                    }
+                app_container = self.docker.containers.create(**create_kwargs)
+                app_container.start()
+                return str(app_container.id), str(tap_container.id)
+            except Exception:
+                for obj in (app_container, tap_container):
+                    if obj is not None:
+                        try:
+                            obj.remove(force=True)
+                        except Exception as cleanup_exc:
+                            logger.debug("Deploy candidate cleanup removal failed: %s", cleanup_exc)
+                raise
+
+        app_cid, tap_cid = await asyncio.to_thread(_create_and_start)
+        return app_cid, app_cname, tap_cid, tap_cname, net_name
+
+    async def stop_deploy_containers(
+        self,
+        *,
+        container_ref: str | None,
+        tap_ref: str | None = None,
+    ) -> None:
+        def _stop() -> None:
+            for ref in (container_ref, tap_ref):
+                if not ref:
+                    continue
+                try:
+                    c = self.docker.containers.get(ref)
+                    c.stop(timeout=5)
+                except (NotFound, APIError):
+                    pass
+
+        await asyncio.to_thread(_stop)
+
+    async def start_or_restart_deploy_containers(
+        self,
+        *,
+        container_ref: str | None,
+        tap_ref: str | None = None,
+    ) -> None:
+        def _start() -> None:
+            if tap_ref:
+                t = self.docker.containers.get(tap_ref)
+                t.reload()
+                if t.status == "running":
+                    t.restart(timeout=5)
+                else:
+                    t.start()
+            if container_ref:
+                c = self.docker.containers.get(container_ref)
+                c.reload()
+                if c.status == "running":
+                    c.restart(timeout=5)
+                else:
+                    c.start()
+
+        await asyncio.to_thread(_start)
+
+    async def remove_deploy_release_resources(
+        self,
+        *,
+        container_ref: str | None = None,
+        tap_ref: str | None = None,
+        network_name: str | None = None,
+    ) -> None:
+        if tap_ref:
+            await self.remove_container_if_exists(tap_ref)
+        if container_ref:
+            await self.remove_container_if_exists(container_ref)
+        if network_name and network_name.startswith("branchbox-deploy-"):
+            await self.teardown_isolated_network(network_name)
 
     async def stream_container_pty(
         self,

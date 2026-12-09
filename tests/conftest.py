@@ -602,6 +602,8 @@ def isolated_app(tmp_path: Path, fake_redis: FakeRedis, fake_docker: FakeDockerC
     main_mod.app.state.github_auth = github_auth
     main_mod.app.state.cred_service = cred_service
     main_mod.app.state.project_service = project_service
+    main_mod.app.state.workspace_files_service = None
+    main_mod.app.state.deploy_service = None
     main_mod.app.state.sandbox_manager = sandbox_manager
     main_mod.app.state.orchestrator = orchestrator
     main_mod.app.state.reaper = FakeReaper()
