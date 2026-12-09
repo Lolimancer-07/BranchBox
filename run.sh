@@ -144,13 +144,13 @@ ensure_env_and_dirs() {
   fi
 }
 
-CORE_SERVICES=(traefik redis docker-proxy build-egress-proxy registry buildkitd build-worker orchestrator web)
+CORE_SERVICES=(traefik redis postgres docker-proxy sablier build-egress-proxy workspace-egress-proxy registry buildkitd build-worker orchestrator web)
 
 build_images() {
   log "Building tap sidecar image (branchbox-tap:latest)..."
   docker compose --profile build build tap-sidecar
   log "Building isolation proxies, build-worker, orchestrator, and web images..."
-  docker compose build docker-proxy build-egress-proxy build-worker orchestrator web
+  docker compose build docker-proxy build-egress-proxy workspace-egress-proxy build-worker orchestrator web
 }
 
 print_endpoints() {
@@ -208,8 +208,8 @@ case "${ACTION}" in
     ;;
   restart)
     ensure_env_and_dirs
-    log "Restarting orchestrator, build-worker, docker-proxy, and web..."
-    docker compose up -d --wait --force-recreate docker-proxy build-worker orchestrator web
+    log "Restarting docker-proxy, sablier, build-worker, orchestrator, and web..."
+    docker compose up -d --wait --force-recreate docker-proxy sablier build-worker orchestrator web
     print_endpoints
     ;;
   logs)
