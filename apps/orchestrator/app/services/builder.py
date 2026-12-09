@@ -1,6 +1,6 @@
 import asyncio
 import base64
-from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import os
@@ -9,7 +9,8 @@ import shutil
 import tarfile
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,10 @@ _JINJA_ENV = Environment(
 class BuildError(RuntimeError):
     """Raised when git clone, Nixpacks, or polyglot Docker build fails."""
 
+    def __init__(self, message: str, *, error_tail: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.error_tail = tuple(str(line) for line in error_tail if str(line).strip())
+
 
 @dataclass
 class BuildHealOptions:
@@ -70,6 +75,7 @@ class BuildHealOptions:
     relaxed_node_install: bool = False
     node_max_old_space_mb: int | None = None
     ts_eslint_bypassed: bool = False
+    allow_next_ts_fallback: bool = False
 
 
 def compute_capped_node_heap_mb(mem_limit: str, *, requested_mb: int = 2048) -> int:
@@ -965,6 +971,17 @@ def _repair_contained_symlinks(clone_dir: Path) -> int:
 
 
 _REGISTRY_BASE_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+_REGISTRY_BASE_DIGEST_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+
+
+def _sanitize_project_cache_id(project_cache_id: str | None) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "-", (project_cache_id or "").strip()).strip(".-")
+    return cleaned[:48]
+
+
+def _format_worker_registry_ref(cache_registry: str, subpath: str, tag: str) -> str:
+    clean_reg = cache_registry.strip().rstrip("/").removeprefix("http://").removeprefix("https://")
+    return f"{clean_reg}/{subpath.strip('/')}:{tag}"
 
 
 def _worker_base_candidate(stack: DetectedStack, *, mode: str) -> str | None:
@@ -1008,17 +1025,19 @@ def is_prewarmed_base_error(exc: BaseException) -> bool:
     )
 
 
-async def _registry_has_prewarmed_base(cache_registry: str, base_tag: str) -> bool:
+async def _registry_get_base_info(cache_registry: str, base_tag: str) -> tuple[bool, str]:
     clean_reg = cache_registry.strip().rstrip("/")
     if not clean_reg or not base_tag:
-        return False
+        return False, ""
     repo_name = base_tag.split(":", 1)[0]
     tag = base_tag.split(":", 1)[1] if ":" in base_tag else "latest"
     cache_k = (clean_reg, base_tag)
     now = time.monotonic()
     cached = _REGISTRY_BASE_CACHE.get(cache_k)
     if cached is not None and (now - cached[0]) < (60.0 if cached[1] else 15.0):
-        return cached[1]
+        digest_cached = _REGISTRY_BASE_DIGEST_CACHE.get(cache_k)
+        digest = digest_cached[1] if digest_cached and cached[1] else ""
+        return cached[1], digest
     scheme = "http"
     reg_host = clean_reg
     if "://" in clean_reg:
@@ -1033,16 +1052,100 @@ async def _registry_has_prewarmed_base(cache_registry: str, base_tag: str) -> bo
         )
     }
     ok = False
+    digest = ""
     try:
         async with httpx.AsyncClient(timeout=1.5) as client:
             resp = await client.head(url, headers=headers)
             if resp.status_code == 405:
                 resp = await client.get(url, headers=headers)
             ok = resp.status_code == 200
+            if ok:
+                digest = str(resp.headers.get("Docker-Content-Digest") or "").strip()
     except Exception:
         ok = False
+        digest = ""
     _REGISTRY_BASE_CACHE[cache_k] = (now, ok)
+    _REGISTRY_BASE_DIGEST_CACHE[cache_k] = (now, digest)
+    return ok, digest
+
+
+async def _registry_has_prewarmed_base(cache_registry: str, base_tag: str) -> bool:
+    ok, _ = await _registry_get_base_info(cache_registry, base_tag)
     return ok
+
+
+_DEPS_EXTRA_MANIFEST_NAMES = frozenset(
+    {
+        "Cargo.toml",
+        "Cargo.lock",
+        "go.mod",
+        "go.sum",
+        "CMakeLists.txt",
+        "Makefile",
+        "meson.build",
+        "apt.txt",
+        "Aptfile",
+    }
+)
+
+
+def compute_deps_layer_hash(
+    clone_dir: Path,
+    stack: DetectedStack,
+    *,
+    mode: str,
+    prewarmed_base: str | None = None,
+    base_digest: str = "",
+    relaxed_node_install: bool = False,
+) -> str:
+    """Compute a deterministic hash covering OS/language dependency installation inputs."""
+    hasher = hashlib.sha256()
+    req_files = set(stack.python_requirements_files or [])
+    relpaths = _walk_manifest_relpaths(clone_dir)
+    manifest_hashes: list[list[str]] = []
+    for rel in relpaths:
+        name = Path(rel).name
+        is_req = rel in req_files or (name.startswith("requirements") and name.endswith(".txt"))
+        if not (
+            name in _NODE_MANIFEST_NAMES
+            or name in _PYTHON_MANIFEST_NAMES
+            or name in _DEPS_EXTRA_MANIFEST_NAMES
+            or is_req
+        ):
+            continue
+        file_path = clone_dir / rel
+        if not file_path.is_file():
+            continue
+        try:
+            data = file_path.read_bytes()
+        except OSError:
+            continue
+        manifest_hashes.append([rel, hashlib.sha256(data).hexdigest()])
+
+    payload = {
+        "v": "deps-v1",
+        "mode": mode,
+        "prewarmed_base": prewarmed_base or "",
+        "base_digest": base_digest,
+        "relaxed_node_install": bool(relaxed_node_install),
+        "has_python": bool(stack.has_python),
+        "python_version_hint": stack.python_version_hint,
+        "python_tool": stack.python_tool,
+        "python_requirements_files": sorted(req_files),
+        "inferred_python_packages": sorted(stack.inferred_python_packages or []),
+        "apt_pkgs": sorted(stack.apt_pkgs or []),
+        "has_node": bool(stack.has_node),
+        "node_package_manager": stack.node_package_manager,
+        "node_workdir": stack.node_workdir,
+        "node_install_dir": stack.node_install_dir,
+        "has_go": bool(stack.has_go),
+        "has_rust": bool(stack.has_rust),
+        "has_c": bool(stack.has_c),
+        "has_mosquitto": bool(stack.has_mosquitto),
+        "manifests": manifest_hashes,
+    }
+    hasher.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    return hasher.hexdigest()[:24]
 
 
 def _rewrite_dockerfile_worker_base(dockerfile_path: Path, base_tag: str, cache_registry: str) -> None:
@@ -1493,6 +1596,12 @@ async def _build_via_worker(
     relaxed_node_install: bool = False,
     node_max_old_space_mb: int | None = None,
     include_vcs: bool = False,
+    deps_tag: str = "",
+    deps_dockerfile_rel: str = "",
+    app_dockerfile_rel: str = "",
+    export_cache: bool = False,
+    export_cache_mode: str = "",
+    project_cache_id: str = "",
 ) -> None:
     tmp_tar = Path(tempfile.mkstemp(prefix="bb-ctx-", suffix=".tar.gz")[1])
     try:
@@ -1517,6 +1626,12 @@ async def _build_via_worker(
             "relaxed_node_install": bool(relaxed_node_install),
             "node_max_old_space_mb": node_max_old_space_mb,
             "include_vcs": bool(include_vcs),
+            "deps_tag": deps_tag,
+            "deps_dockerfile_rel": deps_dockerfile_rel,
+            "app_dockerfile_rel": app_dockerfile_rel,
+            "export_cache": bool(export_cache),
+            "export_cache_mode": export_cache_mode,
+            "project_cache_id": _sanitize_project_cache_id(project_cache_id),
         }
         headers: dict[str, str] = {}
         if build_worker_token.strip():
@@ -1540,25 +1655,42 @@ async def _build_via_worker(
                         raise BuildError(f"build-worker rejected build ({resp.status_code}): {err_text[:300]}")
                     done_ok = False
                     done_err = ""
+                    done_tail: list[str] = []
+                    streamed_tail: list[str] = []
                     async for line in resp.aiter_lines():
                         if not line.strip():
                             continue
                         try:
                             ev = json.loads(line)
                         except json.JSONDecodeError:
+                            streamed_tail.append(line.strip())
+                            if len(streamed_tail) > 40:
+                                del streamed_tail[: len(streamed_tail) - 40]
                             await log_cb(line)
                             continue
                         if ev.get("type") == "log" and ev.get("line"):
-                            await log_cb(str(ev["line"]))
+                            log_line = str(ev["line"])
+                            if log_line.strip():
+                                streamed_tail.append(log_line.strip())
+                                if len(streamed_tail) > 40:
+                                    del streamed_tail[: len(streamed_tail) - 40]
+                            await log_cb(log_line)
                         elif ev.get("type") == "done":
                             done_ok = bool(ev.get("ok"))
                             done_err = str(ev.get("error") or "")
+                            raw_tail = ev.get("error_tail")
+                            if isinstance(raw_tail, list):
+                                done_tail = [str(x).strip() for x in raw_tail if str(x).strip()][-40:]
                             if telemetry_out is not None:
                                 for tk in ("image_load_ms", "image_bytes", "registry_cache_used", "registry_fail_open"):
                                     if tk in ev:
                                         telemetry_out[tk] = ev[tk]
                     if not done_ok:
-                        raise BuildError(done_err or f"Isolated build failed for '{image_name}'.")
+                        final_tail = done_tail or streamed_tail
+                        raise BuildError(
+                            done_err or f"Isolated build failed for '{image_name}'.",
+                            error_tail=final_tail,
+                        )
     finally:
         tmp_tar.unlink(missing_ok=True)
 
@@ -1582,6 +1714,12 @@ async def _build_with_buildx(
     cache_key: str = "",
     prewarmed_tag: str = "",
     telemetry_out: dict[str, Any] | None = None,
+    deps_tag: str = "",
+    deps_dockerfile_rel: str = "",
+    app_dockerfile_rel: str = "",
+    export_cache: bool = False,
+    export_cache_mode: str = "",
+    project_cache_id: str = "",
 ) -> None:
     if not exclude_vcs_context:
         await asyncio.to_thread(scrub_git_config_credentials, clone_dir)
@@ -1608,6 +1746,12 @@ async def _build_with_buildx(
                 prewarmed_tag=prewarmed_tag,
                 telemetry_out=telemetry_out,
                 include_vcs=not exclude_vcs_context,
+                deps_tag=deps_tag,
+                deps_dockerfile_rel=deps_dockerfile_rel,
+                app_dockerfile_rel=app_dockerfile_rel,
+                export_cache=export_cache,
+                export_cache_mode=export_cache_mode,
+                project_cache_id=project_cache_id,
             )
             return
 
@@ -1648,15 +1792,30 @@ async def _build_with_buildx(
                     cmd.extend(["--secret", f"id={sec_id},src={sec_path}"])
             cmd.append(str(clone_dir))
 
+            captured_buildx_tail: list[str] = []
+
+            async def _tracked_buildx_log(raw_line: str) -> None:
+                if raw_line.strip():
+                    captured_buildx_tail.append(raw_line.strip())
+                    if len(captured_buildx_tail) > 40:
+                        del captured_buildx_tail[: len(captured_buildx_tail) - 40]
+                await log_cb(raw_line)
+
             rc = await _run_streaming_command(
                 cmd,
                 env=env,
-                log_cb=log_cb,
+                log_cb=_tracked_buildx_log,
                 timeout_seconds=timeout_seconds,
                 step_label=step_label,
             )
             if rc != 0:
-                raise BuildError(f"{step_label} failed with exit code {rc}.")
+                detail = captured_buildx_tail[-1][:240] if captured_buildx_tail else ""
+                msg = (
+                    f"{step_label} failed with exit code {rc}: {detail}"
+                    if detail
+                    else f"{step_label} failed with exit code {rc}."
+                )
+                raise BuildError(msg, error_tail=captured_buildx_tail)
         finally:
             for sf in secret_files:
                 sf.unlink(missing_ok=True)
@@ -1672,6 +1831,12 @@ def prepare_fast_standard_artifacts(
     *,
     relaxed_node_install: bool = False,
     node_max_old_space_mb: int | None = None,
+    allow_next_ts_fallback: bool = False,
+    render_mode: str = "full",
+    deps_base_ref: str = "",
+    project_cache_id: str = "",
+    unify_workspace: bool = False,
+    out_filename: str = "Dockerfile.standard",
 ) -> Path:
     meta_dir = clone_dir / ".branchbox"
     meta_dir.mkdir(parents=True, exist_ok=True)
@@ -1701,8 +1866,13 @@ def prepare_fast_standard_artifacts(
         standard_pyproject_dirs=pp_dirs,
         relaxed_node_install=relaxed_node_install,
         node_max_old_space_mb=node_max_old_space_mb,
+        allow_next_ts_fallback=allow_next_ts_fallback,
+        render_mode=render_mode,
+        deps_base_ref=deps_base_ref,
+        project_cache_id=_sanitize_project_cache_id(project_cache_id),
+        unify_workspace=unify_workspace,
     )
-    df_path = meta_dir / "Dockerfile.standard"
+    df_path = meta_dir / out_filename
     df_path.write_text(content, encoding="utf-8")
     return df_path
 
@@ -1726,8 +1896,14 @@ async def build_fast_standard_image(
     telemetry_out: dict[str, Any] | None = None,
     relaxed_node_install: bool = False,
     node_max_old_space_mb: int | None = None,
+    allow_next_ts_fallback: bool = False,
     exclude_vcs_context: bool = True,
+    project_cache_id: str = "",
+    export_cache: bool = False,
+    export_cache_mode: str = "",
+    unify_workspace: bool = False,
 ) -> None:
+    clean_cache_id = _sanitize_project_cache_id(project_cache_id)
     prewarmed_base = await _resolve_worker_prewarmed_base(
         stack=stack,
         mode="fast_standard",
@@ -1744,9 +1920,59 @@ async def build_fast_standard_image(
         prewarmed_base,
         relaxed_node_install=relaxed_node_install,
         node_max_old_space_mb=node_max_old_space_mb,
+        allow_next_ts_fallback=allow_next_ts_fallback,
+        project_cache_id=clean_cache_id,
+        unify_workspace=unify_workspace,
     )
     if prewarmed_base and build_worker_url.strip():
         await asyncio.to_thread(_rewrite_dockerfile_worker_base, df_path, prewarmed_base, cache_registry)
+
+    deps_tag = ""
+    deps_dockerfile_rel = ""
+    app_dockerfile_rel = ""
+    if build_worker_url.strip() and cache_registry.strip() and not force_cold and (stack.has_node or stack.has_python):
+        deps_tag = await asyncio.to_thread(
+            compute_deps_layer_hash,
+            clone_dir,
+            stack,
+            mode="fast_standard",
+            prewarmed_base=prewarmed_base,
+            relaxed_node_install=relaxed_node_install,
+        )
+        deps_base_ref = _format_worker_registry_ref(cache_registry, "branchbox/deps", deps_tag)
+        deps_df = await asyncio.to_thread(
+            prepare_fast_standard_artifacts,
+            clone_dir,
+            stack,
+            start_cmd,
+            prewarmed_base,
+            relaxed_node_install=relaxed_node_install,
+            node_max_old_space_mb=node_max_old_space_mb,
+            allow_next_ts_fallback=allow_next_ts_fallback,
+            render_mode="deps_only",
+            project_cache_id=clean_cache_id,
+            unify_workspace=unify_workspace,
+            out_filename="Dockerfile.standard.deps",
+        )
+        if prewarmed_base:
+            await asyncio.to_thread(_rewrite_dockerfile_worker_base, deps_df, prewarmed_base, cache_registry)
+        await asyncio.to_thread(
+            prepare_fast_standard_artifacts,
+            clone_dir,
+            stack,
+            start_cmd,
+            prewarmed_base,
+            relaxed_node_install=relaxed_node_install,
+            node_max_old_space_mb=node_max_old_space_mb,
+            allow_next_ts_fallback=allow_next_ts_fallback,
+            render_mode="app_from_deps",
+            deps_base_ref=deps_base_ref,
+            project_cache_id=clean_cache_id,
+            unify_workspace=unify_workspace,
+            out_filename="Dockerfile.standard.app",
+        )
+        deps_dockerfile_rel = ".branchbox/Dockerfile.standard.deps"
+        app_dockerfile_rel = ".branchbox/Dockerfile.standard.app"
 
     py_ver = stack.python_version_hint or "3.12"
     runtime_label = prewarmed_base or (f"python:{py_ver}-slim" if stack.has_python else "node:22-bookworm-slim")
@@ -1767,6 +1993,12 @@ async def build_fast_standard_image(
         prewarmed_tag=prewarmed_base or "",
         telemetry_out=telemetry_out,
         exclude_vcs_context=exclude_vcs_context,
+        deps_tag=deps_tag,
+        deps_dockerfile_rel=deps_dockerfile_rel,
+        app_dockerfile_rel=app_dockerfile_rel,
+        export_cache=export_cache,
+        export_cache_mode=export_cache_mode,
+        project_cache_id=clean_cache_id,
     )
     await log_cb(f"[fast-build] Image '{image_name}' built successfully")
 
@@ -1798,6 +2030,12 @@ def prepare_polyglot_artifacts(
     *,
     relaxed_node_install: bool = False,
     node_max_old_space_mb: int | None = None,
+    allow_next_ts_fallback: bool = False,
+    render_mode: str = "full",
+    deps_base_ref: str = "",
+    project_cache_id: str = "",
+    unify_workspace: bool = False,
+    out_filename: str = "Dockerfile",
 ) -> list[int]:
     meta_dir = clone_dir / ".branchbox"
     meta_dir.mkdir(parents=True, exist_ok=True)
@@ -1875,8 +2113,13 @@ def prepare_polyglot_artifacts(
         ),
         relaxed_node_install=relaxed_node_install,
         node_max_old_space_mb=node_max_old_space_mb,
+        allow_next_ts_fallback=allow_next_ts_fallback,
+        render_mode=render_mode,
+        deps_base_ref=deps_base_ref,
+        project_cache_id=_sanitize_project_cache_id(project_cache_id),
+        unify_workspace=unify_workspace,
     )
-    (meta_dir / "Dockerfile").write_text(dockerfile_content, encoding="utf-8")
+    (meta_dir / out_filename).write_text(dockerfile_content, encoding="utf-8")
 
     return sorted_ports
 
@@ -1900,8 +2143,14 @@ async def build_polyglot_image(
     telemetry_out: dict[str, Any] | None = None,
     relaxed_node_install: bool = False,
     node_max_old_space_mb: int | None = None,
+    allow_next_ts_fallback: bool = False,
     exclude_vcs_context: bool = True,
+    project_cache_id: str = "",
+    export_cache: bool = False,
+    export_cache_mode: str = "",
+    unify_workspace: bool = False,
 ) -> None:
+    clean_cache_id = _sanitize_project_cache_id(project_cache_id)
     prewarmed_base = await _resolve_worker_prewarmed_base(
         stack=stack,
         mode="polyglot",
@@ -1917,6 +2166,9 @@ async def build_polyglot_image(
         prewarmed_base,
         relaxed_node_install=relaxed_node_install,
         node_max_old_space_mb=node_max_old_space_mb,
+        allow_next_ts_fallback=allow_next_ts_fallback,
+        project_cache_id=clean_cache_id,
+        unify_workspace=unify_workspace,
     )
     if prewarmed_base and build_worker_url.strip():
         await asyncio.to_thread(
@@ -1925,6 +2177,56 @@ async def build_polyglot_image(
             prewarmed_base,
             cache_registry,
         )
+
+    deps_tag = ""
+    deps_dockerfile_rel = ""
+    app_dockerfile_rel = ""
+    if build_worker_url.strip() and cache_registry.strip() and not force_cold:
+        deps_tag = await asyncio.to_thread(
+            compute_deps_layer_hash,
+            clone_dir,
+            stack,
+            mode="polyglot",
+            prewarmed_base=prewarmed_base,
+            relaxed_node_install=relaxed_node_install,
+        )
+        deps_base_ref = _format_worker_registry_ref(cache_registry, "branchbox/deps", deps_tag)
+        await asyncio.to_thread(
+            prepare_polyglot_artifacts,
+            clone_dir,
+            stack,
+            prewarmed_base,
+            relaxed_node_install=relaxed_node_install,
+            node_max_old_space_mb=node_max_old_space_mb,
+            allow_next_ts_fallback=allow_next_ts_fallback,
+            render_mode="deps_only",
+            project_cache_id=clean_cache_id,
+            unify_workspace=unify_workspace,
+            out_filename="Dockerfile.deps",
+        )
+        if prewarmed_base:
+            await asyncio.to_thread(
+                _rewrite_dockerfile_worker_base,
+                clone_dir / ".branchbox" / "Dockerfile.deps",
+                prewarmed_base,
+                cache_registry,
+            )
+        await asyncio.to_thread(
+            prepare_polyglot_artifacts,
+            clone_dir,
+            stack,
+            prewarmed_base,
+            relaxed_node_install=relaxed_node_install,
+            node_max_old_space_mb=node_max_old_space_mb,
+            allow_next_ts_fallback=allow_next_ts_fallback,
+            render_mode="app_from_deps",
+            deps_base_ref=deps_base_ref,
+            project_cache_id=clean_cache_id,
+            unify_workspace=unify_workspace,
+            out_filename="Dockerfile.app",
+        )
+        deps_dockerfile_rel = ".branchbox/Dockerfile.deps"
+        app_dockerfile_rel = ".branchbox/Dockerfile.app"
 
     py_ver = stack.python_version_hint or "3.12"
     base_info = f"base={prewarmed_base}" if prewarmed_base else f"base=python:{py_ver}-slim (cold)"
@@ -1949,6 +2251,12 @@ async def build_polyglot_image(
         prewarmed_tag=prewarmed_base or "",
         telemetry_out=telemetry_out,
         exclude_vcs_context=exclude_vcs_context,
+        deps_tag=deps_tag,
+        deps_dockerfile_rel=deps_dockerfile_rel,
+        app_dockerfile_rel=app_dockerfile_rel,
+        export_cache=export_cache,
+        export_cache_mode=export_cache_mode,
+        project_cache_id=clean_cache_id,
     )
     await log_cb(f"[polyglot] Image '{image_name}' built successfully")
 
@@ -2070,7 +2378,13 @@ async def build_recipe_image(
     cache_key: str = "",
     telemetry_out: dict[str, Any] | None = None,
     exclude_vcs_context: bool = True,
+    project_cache_id: str = "",
+    export_cache: bool = False,
+    export_cache_mode: str = "",
+    unify_workspace: bool = False,
 ) -> None:
+    clean_cache_id = _sanitize_project_cache_id(project_cache_id)
+    is_python_recipe = stack.has_python and not stack.has_go and not stack.has_rust and "Dart" not in stack.languages
     prewarmed_base: str | None = None
     if stack.has_python and not stack.has_go and not stack.has_rust:
         prewarmed_base = await _resolve_worker_prewarmed_base(
@@ -2082,7 +2396,11 @@ async def build_recipe_image(
             docker_client=docker_client,
         )
 
-    def _prep() -> tuple[Path, str, str]:
+    def _prep(
+        render_mode: str = "full",
+        deps_base_ref: str = "",
+        out_filename: str = "Dockerfile.recipe",
+    ) -> tuple[Path, str, str]:
         meta_dir = clone_dir / ".branchbox"
         meta_dir.mkdir(parents=True, exist_ok=True)
         _write_entrypoint_script(meta_dir)
@@ -2125,14 +2443,38 @@ async def build_recipe_image(
             svc_subdir=svc_subdir,
             prewarmed_base=prewarmed_base,
             python_base_image=f"python:{py_ver}-slim",
+            render_mode=render_mode,
+            deps_base_ref=deps_base_ref,
+            project_cache_id=clean_cache_id,
+            unify_workspace=unify_workspace,
         )
-        df_path = meta_dir / "Dockerfile.recipe"
+        df_path = meta_dir / out_filename
         df_path.write_text(content, encoding="utf-8")
         return df_path, start_cmd, str(primary_port)
 
     df_path, start_cmd, port_hint = await asyncio.to_thread(_prep)
     if prewarmed_base and build_worker_url.strip():
         await asyncio.to_thread(_rewrite_dockerfile_worker_base, df_path, prewarmed_base, cache_registry)
+
+    deps_tag = ""
+    deps_dockerfile_rel = ""
+    app_dockerfile_rel = ""
+    if build_worker_url.strip() and cache_registry.strip() and not force_cold and is_python_recipe:
+        deps_tag = await asyncio.to_thread(
+            compute_deps_layer_hash,
+            clone_dir,
+            stack,
+            mode="recipe",
+            prewarmed_base=prewarmed_base,
+        )
+        deps_base_ref = _format_worker_registry_ref(cache_registry, "branchbox/deps", deps_tag)
+        deps_df, _, _ = await asyncio.to_thread(_prep, "deps_only", "", "Dockerfile.recipe.deps")
+        if prewarmed_base:
+            await asyncio.to_thread(_rewrite_dockerfile_worker_base, deps_df, prewarmed_base, cache_registry)
+        await asyncio.to_thread(_prep, "app_from_deps", deps_base_ref, "Dockerfile.recipe.app")
+        deps_dockerfile_rel = ".branchbox/Dockerfile.recipe.deps"
+        app_dockerfile_rel = ".branchbox/Dockerfile.recipe.app"
+
     lang_label = (
         "Go"
         if stack.has_go
@@ -2157,5 +2499,11 @@ async def build_recipe_image(
         prewarmed_tag=prewarmed_base or "",
         telemetry_out=telemetry_out,
         exclude_vcs_context=exclude_vcs_context,
+        deps_tag=deps_tag,
+        deps_dockerfile_rel=deps_dockerfile_rel,
+        app_dockerfile_rel=app_dockerfile_rel,
+        export_cache=export_cache,
+        export_cache_mode=export_cache_mode,
+        project_cache_id=clean_cache_id,
     )
     await log_cb(f"[recipe] Image '{image_name}' built successfully")

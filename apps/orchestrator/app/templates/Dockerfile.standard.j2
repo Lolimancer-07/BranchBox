@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
 {% if stack.has_python and not stack.has_node %}
+{% if render_mode == "app_from_deps" and deps_base_ref %}
+FROM {{ deps_base_ref }}
+{% else %}
 FROM {{ prewarmed_base or python_base_image or "python:3.12-slim" }}
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -8,6 +11,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_CACHE_DIR=/root/.cache/pip \
     UV_CACHE_DIR=/root/.cache/uv \
     UV_LINK_MODE=copy \
+    BRANCHBOX_CPU_ONLY=1 \
     PYTHONPATH=/app \
     PORT={{ primary_port }} \
     HOST=0.0.0.0
@@ -48,7 +52,9 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
     --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
     python3 /tmp/bb_pip_install.py --pkgs {{ stack.inferred_python_packages | join(" ") }}
 {% endif %}
+{% endif %}
 
+{% if render_mode != "deps_only" %}
 COPY . /app
 COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
 RUN chmod 0755 /usr/local/bin/git-credential-branchbox
@@ -84,9 +90,16 @@ RUN chmod +x /usr/local/bin/branchbox-entry.sh \
 ENV BRANCHBOX_SUBDIR={{ stack.root_subdir }}
 WORKDIR /app/{{ stack.root_subdir }}
 {% endif %}
+{% if unify_workspace %}
+RUN mkdir -p /workspace && rm -rf /opt/branchbox-app && if [ -d /app ] && [ ! -L /app ]; then mv /app /opt/branchbox-app && ln -s /workspace /app; fi
+{% endif %}
 EXPOSE {{ primary_port }}
 LABEL branchbox.mode="standard"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/bash", "-c", {{ start_cmd_json }}]
+{% endif %}
+{% else %}
+{% if render_mode == "app_from_deps" and deps_base_ref %}
+FROM {{ deps_base_ref }}
 {% else %}
 FROM {{ prewarmed_base or "node:22-bookworm-slim" }}
 
@@ -181,7 +194,9 @@ RUN --mount=type=cache,id=bb-npm,target=/root/.npm \
         fi; \
     fi
 {% endif %}
+{% endif %}
 
+{% if render_mode != "deps_only" %}
 COPY . /app
 COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
 RUN chmod 0755 /usr/local/bin/git-credential-branchbox
@@ -193,12 +208,17 @@ RUN if [ -f /tmp/.bb_node_ignored_scripts ]; then \
 RUN cd {{ node_dir }} && ({{ stack.setup_cmd }})
 {% endif %}
 {% if build_cmd %}
-RUN cd {{ node_dir }} && ({{ build_cmd }})
+RUN --mount=type=cache,id=bb-next-{{ project_cache_id or "cache" }},target={{ node_dir }}/.next/cache \
+    --mount=type=cache,id=bb-turbo-{{ project_cache_id or "cache" }},target={{ install_dir }}/.turbo \
+    --mount=type=cache,id=bb-vite-{{ project_cache_id or "cache" }},target={{ node_dir }}/node_modules/.vite \
+    cd {{ node_dir }} && ({{ build_cmd }})
 {% elif stack.preview_mode != "fast" and (stack.node_has_build_script or (stack.node_is_monorepo and stack.node_root_has_build_script)) %}
 {% set node_build_cmd = "pnpm run build" if stack.node_package_manager == "pnpm" else ("yarn build" if stack.node_package_manager == "yarn" else "npm run build") %}
 COPY .branchbox/bb_node_build.mjs /opt/branchbox/bb_node_build.mjs
-RUN --mount=type=cache,id=bb-next-cache,target={{ node_dir }}/.next/cache \
-    node /opt/branchbox/bb_node_build.mjs --dir "{{ node_dir }}" --cmd "{{ node_build_cmd }}"{% if stack.node_is_monorepo and stack.node_root_has_build_script %} --alt-dir "{{ install_dir }}" --alt-cmd "{{ node_build_cmd }}"{% endif %}{% if stack.preview_mode == "production" %} --strict{% endif %}
+RUN --mount=type=cache,id=bb-next-{{ project_cache_id or "cache" }},target={{ node_dir }}/.next/cache \
+    --mount=type=cache,id=bb-turbo-{{ project_cache_id or "cache" }},target={{ install_dir }}/.turbo \
+    --mount=type=cache,id=bb-vite-{{ project_cache_id or "cache" }},target={{ node_dir }}/node_modules/.vite \
+    node /opt/branchbox/bb_node_build.mjs --dir "{{ node_dir }}" --cmd "{{ node_build_cmd }}"{% if stack.node_is_monorepo and stack.node_root_has_build_script %} --alt-dir "{{ install_dir }}" --alt-cmd "{{ node_build_cmd }}"{% endif %}{% if stack.preview_mode == "production" %} --strict{% endif %}{% if allow_next_ts_fallback %} --allow-ts-fallback{% endif %}
 
 {% endif %}
 
@@ -229,8 +249,12 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     COREPACK_ENABLE_STRICT=0 \
     pnpm_config_manage_package_manager_versions=false \
     npm_config_manage_package_manager_versions=false
+{% if unify_workspace %}
+RUN mkdir -p /workspace && rm -rf /opt/branchbox-app && if [ -d /app ] && [ ! -L /app ]; then mv /app /opt/branchbox-app && ln -s /workspace /app; fi
+{% endif %}
 WORKDIR {{ node_dir }}
 EXPOSE {{ primary_port }}
 LABEL branchbox.mode="standard"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
+{% endif %}
 {% endif %}

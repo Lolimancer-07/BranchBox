@@ -502,16 +502,21 @@ class SandboxManager:
     @staticmethod
     def _build_runtime_tmpfs(stack: DetectedStack, *, is_persistent: bool = False) -> dict[str, str]:
         tmpfs_mounts: dict[str, str] = {
-            "/tmp": "rw,nosuid,nodev,mode=1777,size=128m",
+            "/tmp": f"rw,nosuid,nodev,mode=1777,size={'256m' if is_persistent else '128m'}",
             "/run": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
             "/var/run": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
             "/var/log/supervisor": "rw,noexec,nosuid,nodev,mode=1777,size=32m",
             "/var/lib/mosquitto": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
-            "/root/.cache": "rw,noexec,nosuid,nodev,mode=1777,size=64m",
-            "/root/.local": "rw,noexec,nosuid,nodev,mode=1777,size=32m",
+            "/root/.cache": f"rw,noexec,nosuid,nodev,mode=1777,size={'256m' if is_persistent else '64m'}",
+            "/root/.local": f"rw,noexec,nosuid,nodev,mode=1777,size={'64m' if is_persistent else '32m'}",
         }
+        if is_persistent:
+            tmpfs_mounts["/home/node/.cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=128m"
+            tmpfs_mounts["/home/app/.cache"] = "rw,noexec,nosuid,nodev,mode=1777,size=128m"
         if stack.mode in {"static_html", "native_dockerfile"}:
             tmpfs_mounts["/var/cache/nginx"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
+        if is_persistent:
+            return tmpfs_mounts
         if stack.needs_writable_workspace or stack.mode == "native_dockerfile":
             data_size = "256m" if stack.resource_profile == "polyglot_ml" else "128m"
             tmpfs_mounts["/app/data"] = f"rw,noexec,nosuid,nodev,mode=1777,size={data_size}"
@@ -521,7 +526,7 @@ class SandboxManager:
                 clean_rel = validate_writable_relative_path(wdir)
                 if clean_rel and f"/app/{clean_rel}" not in tmpfs_mounts:
                     tmpfs_mounts[f"/app/{clean_rel}"] = "rw,noexec,nosuid,nodev,mode=1777,size=32m"
-        if stack.use_workspace_copy and not is_persistent:
+        if stack.use_workspace_copy:
             ws_size = "512m" if stack.resource_profile == "polyglot_ml" else "256m"
             tmpfs_mounts["/workspace"] = f"rw,noexec,nosuid,nodev,mode=1777,size={ws_size}"
         if stack.has_node and stack.mode != "native_dockerfile":
@@ -1099,6 +1104,7 @@ class SandboxManager:
                 "pids_limit": limits.pids_limit,
                 "ulimits": ulimits,
                 "read_only": True,
+                "working_dir": "/workspace",
                 "tmpfs": tmpfs_mounts,
                 "cap_drop": ["ALL"],
                 "environment": run_env,

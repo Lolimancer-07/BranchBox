@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from docker.errors import APIError
 
@@ -262,8 +262,39 @@ class BuildFailureAnalysis:
     offending_line: str | None = None
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BUILDKIT_PROGRESS_CHROME_RE = re.compile(
+    r"^(?:#\d+\s+(?:\d+\.\d+\s+(?:DONE|CACHED|sha256:[0-9a-f]+)|\[[^\]]+\]\s*(?:DONE\s+[\d.]+s)?|DONE\s+[\d.]+s|transferring\s+|loading\s+)|-+$|Dockerfile:$)",
+    re.IGNORECASE,
+)
+
+
 def _strip_buildkit_prefix(line: str) -> str:
-    return _BUILDKIT_STEP_PREFIX_RE.sub("", line).strip()
+    no_ansi = _ANSI_ESCAPE_RE.sub("", line)
+    return _BUILDKIT_STEP_PREFIX_RE.sub("", no_ansi).strip()
+
+
+def extract_buildctl_error_tail(
+    lines: Sequence[str],
+    *,
+    limit: int = 40,
+    secret_values: Sequence[str] = (),
+) -> list[str]:
+    """Keep up to `limit` meaningful scrubbed build/compiler lines, stripping BuildKit progress noise."""
+    cleaned: list[str] = []
+    for raw in lines:
+        if not raw:
+            continue
+        stripped_ansi = _ANSI_ESCAPE_RE.sub("", raw).strip()
+        if not stripped_ansi or _BUILDKIT_PROGRESS_CHROME_RE.match(stripped_ansi):
+            continue
+        line = _strip_buildkit_prefix(stripped_ansi)
+        if not line or _BUILDKIT_PROGRESS_CHROME_RE.match(line):
+            continue
+        safe = scrub_diagnostic_text(line, secret_values=secret_values)
+        if safe:
+            cleaned.append(safe)
+    return cleaned[-limit:]
 
 
 def _clean_file_ref(raw_path: str) -> str:
@@ -395,13 +426,15 @@ def _is_install_step_failure(lines: Sequence[str], lower: str) -> tuple[bool, st
     return False, None, None
 
 
-def _slice_relevant_tail(safe_lines: Sequence[str], focus_idx: int | None) -> list[str]:
+def _slice_relevant_tail(safe_lines: Sequence[str], focus_idx: int | None, *, limit: int = 40) -> list[str]:
     if not safe_lines:
         return []
     if focus_idx is None or focus_idx < 0 or focus_idx >= len(safe_lines):
-        return list(safe_lines[-15:])
-    start = max(0, focus_idx - 5)
-    end = min(len(safe_lines), focus_idx + 10)
+        return list(safe_lines[-limit:])
+    start = max(0, focus_idx - 12)
+    end = min(len(safe_lines), focus_idx + (limit - 12))
+    if end - start < limit and start > 0:
+        start = max(0, end - limit)
     return list(safe_lines[start:end])
 
 
@@ -487,12 +520,16 @@ def analyze_failure(
     """Classify a failure exception and logs into a DiagnosticDetail plus offending file/line context."""
     raw_msg = str(exc) or exc.__class__.__name__
     safe_msg = scrub_diagnostic_text(raw_msg, secret_values=secret_values)
-    safe_scan = [
-        scrub_diagnostic_text(line, secret_values=secret_values)
-        for line in list(logs)[-80:]
-        if line and line.strip()
-    ]
-    safe_tail = list(safe_scan[-15:])
+    exc_tail = tuple(getattr(exc, "error_tail", ()) or ())
+    merged_logs = [*logs, *exc_tail] if exc_tail and not logs else list(logs)
+    safe_scan = extract_buildctl_error_tail(merged_logs[-160:], limit=80, secret_values=secret_values)
+    if not safe_scan:
+        safe_scan = [
+            scrub_diagnostic_text(line, secret_values=secret_values)
+            for line in merged_logs[-80:]
+            if line and line.strip()
+        ]
+    safe_tail = list(safe_scan[-40:])
     haystack = f"{safe_msg}\n" + "\n".join(safe_scan)
     lower = haystack.lower()
 

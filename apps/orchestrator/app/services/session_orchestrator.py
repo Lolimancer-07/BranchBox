@@ -152,6 +152,41 @@ class _BuildAutoHealState:
     applied_actions: list[str] = field(default_factory=list)
 
 
+def _sanitize_project_cache_id(raw_id: str | None) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "-", (raw_id or "").strip()).strip(".-")
+    return cleaned[:48]
+
+
+def _is_non_nixpacks_fixable_error(exc: BaseException) -> bool:
+    parts = [str(exc)]
+    tail = getattr(exc, "error_tail", None)
+    if isinstance(tail, list):
+        parts.extend(str(item) for item in tail)
+    combined = "\n".join(parts).lower()
+    return any(
+        tok in combined
+        for tok in (
+            "no space left on device",
+            "enospc",
+            "disk quota exceeded",
+            "no matching distribution",
+            "resolutionimpossible",
+            "could not find a version",
+            "err_pnpm_",
+            "npm error",
+            "error ts",
+            "type error:",
+            "syntaxerror",
+            "indentationerror",
+            "cannot find module",
+            "module not found",
+            "modulenotfounderror",
+            "cannot find package",
+            "failed to compile",
+        )
+    )
+
+
 class SessionOrchestrator:
     """Coordinates parallel multi-branch sandbox lifecycles, diffs, and multiplexed streaming."""
 
@@ -1289,7 +1324,7 @@ class SessionOrchestrator:
             elif (
                 nix_start_cmd
                 and not nix_provider
-                and any(tok in nix_start_cmd for tok in ("python", "uvicorn", "gunicorn"))
+                and any(tok in nix_start_cmd for tok in ("python", "uvicorn", "gunicorn", "streamlit", "flask", "fastapi"))
             ):
                 nix_pkgs = list(dict.fromkeys([*(nix_pkgs or []), "python3"]))
 
@@ -1550,6 +1585,10 @@ class SessionOrchestrator:
         telemetry_out: dict[str, Any] | None = None,
         heal_opts: BuildHealOptions | None = None,
         exclude_vcs_context: bool = True,
+        project_cache_id: str = "",
+        export_cache: bool = False,
+        export_cache_mode: str = "",
+        unify_workspace: bool = False,
     ) -> None:
         await sys_log(f"[branchbox] Stage: building {stack.mode} image {img_name}")
         effective_heal = heal_opts or BuildHealOptions()
@@ -1578,7 +1617,12 @@ class SessionOrchestrator:
                     telemetry_out=telemetry_out,
                     relaxed_node_install=effective_heal.relaxed_node_install,
                     node_max_old_space_mb=effective_heal.node_max_old_space_mb,
+                    allow_next_ts_fallback=effective_heal.allow_next_ts_fallback,
                     exclude_vcs_context=exclude_vcs_context,
+                    project_cache_id=project_cache_id,
+                    export_cache=export_cache,
+                    export_cache_mode=export_cache_mode,
+                    unify_workspace=unify_workspace,
                 ),
             )
         elif stack.mode == "standard":
@@ -1608,7 +1652,12 @@ class SessionOrchestrator:
                     telemetry_out=telemetry_out,
                     relaxed_node_install=effective_heal.relaxed_node_install,
                     node_max_old_space_mb=effective_heal.node_max_old_space_mb,
+                    allow_next_ts_fallback=effective_heal.allow_next_ts_fallback,
                     exclude_vcs_context=exclude_vcs_context,
+                    project_cache_id=project_cache_id,
+                    export_cache=export_cache,
+                    export_cache_mode=export_cache_mode,
+                    unify_workspace=unify_workspace,
                 ),
             )
         elif stack.mode == "static_html":
@@ -1672,6 +1721,10 @@ class SessionOrchestrator:
                     cache_key=cache_key,
                     telemetry_out=telemetry_out,
                     exclude_vcs_context=exclude_vcs_context,
+                    project_cache_id=project_cache_id,
+                    export_cache=export_cache,
+                    export_cache_mode=export_cache_mode,
+                    unify_workspace=unify_workspace,
                 ),
             )
         else:
@@ -1700,10 +1753,21 @@ class SessionOrchestrator:
         cache_registry: str = "",
         cache_key: str = "",
         telemetry_out: dict[str, Any] | None = None,
+        allow_next_ts_fallback: bool = True,
+        project_cache_id: str = "",
+        export_cache: bool = False,
+        export_cache_mode: str = "",
     ) -> None:
-        """Build an immutable production image strictly without fast-preview auto-heal bypasses."""
+        """Build an immutable production image, allowing Next.js TS/ESLint fallback only if strict build fails on type/lint."""
         if stack.preview_mode != "production" and stack.mode != "native_dockerfile":
             raise BuildError("Production deployments must use preview_mode='production'.")
+        prod_extra_kwargs: dict[str, Any] = {}
+        if project_cache_id:
+            prod_extra_kwargs["project_cache_id"] = project_cache_id
+        if export_cache:
+            prod_extra_kwargs["export_cache"] = True
+        if export_cache_mode:
+            prod_extra_kwargs["export_cache_mode"] = export_cache_mode
         await self._build_single_stack(
             clone_dir=clone_dir,
             img_name=img_name,
@@ -1714,8 +1778,9 @@ class SessionOrchestrator:
             cache_registry=cache_registry,
             cache_key=cache_key,
             telemetry_out=telemetry_out,
-            heal_opts=BuildHealOptions(),
+            heal_opts=BuildHealOptions(allow_next_ts_fallback=allow_next_ts_fallback),
             exclude_vcs_context=True,
+            **prod_extra_kwargs,
         )
 
     async def _build_with_fallbacks(
@@ -1742,6 +1807,10 @@ class SessionOrchestrator:
         attempt_logs: list[str] | None = None,
         secret_values: Sequence[str] = (),
         exclude_vcs_context: bool = True,
+        project_cache_id: str = "",
+        export_cache: bool = False,
+        export_cache_mode: str = "",
+        unify_workspace: bool = False,
     ) -> tuple[DetectedStack, dict[str, str], dict[str, str], str | None]:
         active_heal_state = heal_state or _BuildAutoHealState(
             enabled=self.settings.auto_heal_builds,
@@ -1771,6 +1840,16 @@ class SessionOrchestrator:
             for act in guard_actions:
                 await sys_log(f"[fast-preview] {act}")
 
+        extra_stack_kwargs: dict[str, Any] = {}
+        if project_cache_id:
+            extra_stack_kwargs["project_cache_id"] = project_cache_id
+        if export_cache:
+            extra_stack_kwargs["export_cache"] = True
+        if export_cache_mode:
+            extra_stack_kwargs["export_cache_mode"] = export_cache_mode
+        if unify_workspace:
+            extra_stack_kwargs["unify_workspace"] = True
+
         async def _run_primary_attempt(cur_stack: DetectedStack, h_opts: BuildHealOptions) -> None:
             if exclude_vcs_context:
                 await self._build_single_stack(
@@ -1784,6 +1863,7 @@ class SessionOrchestrator:
                     cache_key=cache_key,
                     telemetry_out=telemetry_out,
                     heal_opts=h_opts,
+                    **extra_stack_kwargs,
                 )
             else:
                 await self._build_single_stack(
@@ -1798,6 +1878,7 @@ class SessionOrchestrator:
                     telemetry_out=telemetry_out,
                     heal_opts=h_opts,
                     exclude_vcs_context=False,
+                    **extra_stack_kwargs,
                 )
 
         try:
@@ -1864,6 +1945,10 @@ class SessionOrchestrator:
                     attempt_logs=active_attempt_logs,
                     secret_values=secret_values,
                     exclude_vcs_context=exclude_vcs_context,
+                    project_cache_id=project_cache_id,
+                    export_cache=export_cache,
+                    export_cache_mode=export_cache_mode,
+                    unify_workspace=unify_workspace,
                 )
 
             # 2. If recipe or polyglot failed, try fast Node standard build before falling back to Nixpacks
@@ -1934,6 +2019,10 @@ class SessionOrchestrator:
                                         relaxed_node_install=h_opts.relaxed_node_install,
                                         node_max_old_space_mb=h_opts.node_max_old_space_mb,
                                         exclude_vcs_context=exclude_vcs_context,
+                                        project_cache_id=project_cache_id,
+                                        export_cache=export_cache,
+                                        export_cache_mode=export_cache_mode,
+                                        unify_workspace=unify_workspace,
                                     ),
                                 ),
                             )
@@ -1941,7 +2030,16 @@ class SessionOrchestrator:
                         except BuildError as fast_fb_exc:
                             primary_exc = fast_fb_exc
 
-            if stack.mode in {"standard", "recipe", "polyglot_supervisor"}:
+            skip_nixpacks = (
+                stack.mode in {"recipe", "standard"}
+                and _is_non_nixpacks_fixable_error(primary_exc)
+                and (stack.source != "heuristic" or stack.mode == "recipe" or bool(stack.services and stack.services[0].cmd))
+            )
+            if stack.mode in {"standard", "recipe", "polyglot_supervisor"} and skip_nixpacks:
+                await sys_log(
+                    f"[{stack.mode}] Skipping Nixpacks fallback because build failed with a concrete dependency, compile, or disk error."
+                )
+            elif stack.mode in {"standard", "recipe", "polyglot_supervisor"}:
                 await sys_log(
                     f"[{stack.mode}] Build failed ({primary_exc}); falling back to Nixpacks..."
                 )
@@ -1951,6 +2049,18 @@ class SessionOrchestrator:
                     cand_dir = clone_dir / stack.node_workdir
                     if cand_dir.is_dir():
                         nix_target = cand_dir
+                orig_primary_svc = stack.services[0] if stack.services else None
+                fb_start_cmd = (
+                    orig_primary_svc.cmd
+                    if (orig_primary_svc and orig_primary_svc.cmd and orig_primary_svc.cmd != "nixpacks-start")
+                    else None
+                )
+                fb_build_cmd = orig_primary_svc.build_cmd if orig_primary_svc else None
+                fb_pkgs = list(stack.apt_pkgs) if stack.apt_pkgs else None
+                if fb_start_cmd and any(
+                    tok in fb_start_cmd for tok in ("python", "uvicorn", "gunicorn", "streamlit", "flask", "fastapi")
+                ):
+                    fb_pkgs = list(dict.fromkeys([*(fb_pkgs or []), "python3"]))
                 nix_stack = stack.model_copy(
                     update={
                         "mode": "nixpacks",
@@ -1961,8 +2071,9 @@ class SessionOrchestrator:
                         "services": [
                             ServiceSpec(
                                 name="app",
-                                cmd="nixpacks-start",
+                                cmd=fb_start_cmd or "nixpacks-start",
                                 cwd="/app",
+                                build_cmd=fb_build_cmd,
                                 port=3000,
                                 priority=40,
                                 is_primary_web=True,
@@ -2004,6 +2115,9 @@ class SessionOrchestrator:
                             image_name=img_name,
                             docker_buildkit=self.settings.docker_buildkit,
                             log_cb=effective_build_log,
+                            start_cmd=fb_start_cmd,
+                            build_cmd=fb_build_cmd,
+                            pkgs=fb_pkgs,
                             timeout_seconds=self.settings.build_timeout_seconds,
                             build_worker_url=self.settings.build_worker_url,
                             build_worker_token=self.settings.build_worker_token,
@@ -2018,7 +2132,9 @@ class SessionOrchestrator:
                     )
                     return nix_stack, secondary_urls, public_env, ws_url
                 except BuildError as nix_exc:
-                    primary_exc = nix_exc
+                    nix_lower = str(nix_exc).lower()
+                    if "no start command could be found" not in nix_lower and "nixpacks plan generation failed" not in nix_lower:
+                        primary_exc = nix_exc
 
             # 3. Last-resort static HTML fallback if index.html exists
             if stack.mode != "static_html":
@@ -2282,6 +2398,9 @@ class SessionOrchestrator:
             build_public_env, _ = self.sandbox_manager.build_placeholder_public_env(public_env, stack)
             build_commit_ref = (upload_content_fp or commit_sha or "") if session.source_type == "upload" else (commit_sha or "")
             is_private_build = True if session.source_type == "upload" else bool(session_token.strip())
+            is_persistent_ws = bool(session.persistent_project_id)
+            is_persistent_git = bool(session.persistent_project_id and session.source_type == "git")
+            clean_proj_cache_id = _sanitize_project_cache_id(session.persistent_project_id)
             build_key = compute_build_key(
                 canonical_repo_url=session.repo_url,
                 commit_sha=build_commit_ref,
@@ -2289,13 +2408,19 @@ class SessionOrchestrator:
                 public_env=build_public_env,
                 owner_id=session.owner_id,
                 is_private=is_private_build,
+                include_vcs=is_persistent_git,
+                unify_workspace=is_persistent_ws,
             )
-            layer_cache_key = compute_shared_layer_cache_key(
-                canonical_repo_url=session.repo_url,
-                stack=stack,
-                owner_id=session.owner_id,
-                is_private=is_private_build,
-                lockfile_fingerprint=(upload_lock_fp or None) if session.source_type == "upload" else None,
+            layer_cache_key = (
+                clean_proj_cache_id
+                if clean_proj_cache_id
+                else compute_shared_layer_cache_key(
+                    canonical_repo_url=session.repo_url,
+                    stack=stack,
+                    owner_id=session.owner_id,
+                    is_private=is_private_build,
+                    lockfile_fingerprint=(upload_lock_fp or None) if session.source_type == "upload" else None,
+                )
             )
             timer.build_key = build_key
             initial_services = [
@@ -2358,7 +2483,6 @@ class SessionOrchestrator:
 
                 async def _build_once() -> None:
                     nonlocal stack, secondary_urls, public_env, ws_url
-                    is_persistent_git = bool(session.persistent_project_id and session.source_type == "git")
                     stack, secondary_urls, public_env, ws_url = await self._build_with_fallbacks(
                         session_id=session_id,
                         instance_id=instance_id,
@@ -2381,6 +2505,10 @@ class SessionOrchestrator:
                         attempt_logs=attempt_logs,
                         secret_values=self._instance_secrets.get(instance_id, ()),
                         exclude_vcs_context=not is_persistent_git,
+                        project_cache_id=clean_proj_cache_id,
+                        export_cache=bool(clean_proj_cache_id),
+                        export_cache_mode="max" if clean_proj_cache_id else "",
+                        unify_workspace=is_persistent_ws,
                     )
 
                 initial_build_mode = stack.mode
@@ -2403,6 +2531,8 @@ class SessionOrchestrator:
                         public_env=build_public_env,
                         owner_id=session.owner_id,
                         is_private=is_private_build,
+                        include_vcs=is_persistent_git,
+                        unify_workspace=is_persistent_ws,
                     )
                     fallback_tag = build_cache_tag(fallback_key)
                     if await asyncio.to_thread(self.build_coordinator._tag_cache_image, img_name, fallback_tag):

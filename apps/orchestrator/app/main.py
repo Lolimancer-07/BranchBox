@@ -160,7 +160,11 @@ async def lifespan(app: FastAPI):
 
     redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
     docker_url = settings.docker_host.strip()
-    docker_client = docker.DockerClient(base_url=docker_url) if docker_url else docker.from_env()
+    docker_client = (
+        docker.DockerClient(base_url=docker_url, max_pool_size=50)
+        if docker_url
+        else docker.from_env(max_pool_size=50)
+    )
     sandbox_manager = SandboxManager(settings=settings, docker_client=docker_client)
 
     # Fail closed on startup if gVisor ('runsc') is required by policy yet missing in Docker

@@ -1015,6 +1015,7 @@ class DeployService:
                 secret_vals = [v for v in runtime_env.values() if len(v) >= 4]
                 public_env: dict[str, str] = {}
 
+                clean_proj_cache_id = re.sub(r"[^a-zA-Z0-9._-]", "-", project.id).strip(".-")[:48]
                 build_started = time.perf_counter()
                 await self.orchestrator.build_production_image(
                     clone_dir=src_dir,
@@ -1024,7 +1025,10 @@ class DeployService:
                     build_log=_build_log,
                     sys_log=_build_log,
                     cache_registry=self.settings.build_cache_registry.strip(),
-                    cache_key=f"deploy-{project.id}",
+                    cache_key=clean_proj_cache_id or f"deploy-{project.id}",
+                    project_cache_id=clean_proj_cache_id,
+                    export_cache=True,
+                    export_cache_mode="max",
                 )
                 build_duration_ms = round((time.perf_counter() - build_started) * 1000.0, 2)
 
@@ -1039,7 +1043,7 @@ class DeployService:
                         proj_row.settings_json = json.dumps(cfg)
 
             except HTTPException as http_exc:
-                await self._mark_release_build_failed(
+                diag = await self._mark_release_build_failed(
                     dep_id=dep_snapshot.id,
                     release_id=rel_snapshot.id,
                     exc=http_exc,
@@ -1047,9 +1051,12 @@ class DeployService:
                     secret_values=secret_vals,
                     error_msg=str(http_exc.detail),
                 )
-                raise
+                raise HTTPException(
+                    status_code=http_exc.status_code,
+                    detail=diag.summary or str(http_exc.detail),
+                ) from http_exc
             except Exception as exc:
-                await self._mark_release_build_failed(
+                diag = await self._mark_release_build_failed(
                     dep_id=dep_snapshot.id,
                     release_id=rel_snapshot.id,
                     exc=exc,
@@ -1057,9 +1064,10 @@ class DeployService:
                     secret_values=secret_vals,
                     error_msg=str(exc),
                 )
+                detail_msg = diag.summary if diag.summary and "did not complete successfully" not in diag.summary.lower() else str(exc)
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=f"Production build failed: {exc}",
+                    detail=f"Production build failed: {detail_msg}",
                 ) from exc
             finally:
                 shutil.rmtree(staging_root, ignore_errors=True)
@@ -1084,13 +1092,28 @@ class DeployService:
         log_lines: list[str],
         secret_values: list[str],
         error_msg: str,
-    ) -> None:
+    ) -> DiagnosticDetail:
         diag = classify_failure(
             exc,
             failing_stage="build",
-            logs=log_lines[-120:],
+            logs=log_lines[-160:],
             secret_values=secret_values,
         )
+        effective_error = diag.summary or error_msg
+        if (
+            "did not complete successfully" in effective_error.lower()
+            or effective_error.startswith("buildctl failed with exit code")
+        ) and diag.log_tail:
+            for candidate in reversed(diag.log_tail):
+                low = candidate.lower()
+                if "did not complete successfully" in low or low.startswith("failed to solve:"):
+                    continue
+                if any(
+                    tok in low
+                    for tok in ("error", "failed", "module not found", "syntax", "cannot ", "enoent", "erofs", "prisma")
+                ):
+                    effective_error = f"{error_msg.split(':', 1)[0]}: {candidate[:300]}"
+                    break
         async with self.db.session() as db_session:
             async with db_session.begin():
                 rel_row = (
@@ -1099,15 +1122,16 @@ class DeployService:
                     )
                 ).scalar_one()
                 rel_row.status = "failed"
-                rel_row.error = error_msg
+                rel_row.error = effective_error
                 rel_row.diagnostic_json = diag.model_dump_json()
                 dep_row = (
                     await db_session.execute(select(Deployment).where(Deployment.id == dep_id))
                 ).scalar_one()
-                dep_row.last_error = error_msg
+                dep_row.last_error = effective_error
                 if not dep_row.active_release_id:
                     dep_row.status = "failed"
                 dep_row.updated_at = utcnow()
+        return diag
 
     async def get_project_deployments(
         self,

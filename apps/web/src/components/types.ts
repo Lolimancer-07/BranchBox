@@ -850,6 +850,7 @@ export interface DeploymentReleaseResponse {
   network_name?: string | null;
   port?: number | null;
   build_duration_ms?: number | null;
+  diagnostic?: DiagnosticDetail | null;
   error?: string | null;
   created_at: string;
   deployed_at?: string | null;

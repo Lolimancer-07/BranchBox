@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+{% set rm = render_mode | default("full") %}
 {% if stack.has_go %}
 FROM golang:1.23-alpine AS builder
 WORKDIR /app
@@ -44,6 +45,10 @@ RUN chmod +x /usr/local/bin/branchbox-entry.sh /usr/local/bin/bb-go-app \
 ENV PORT={{ primary_port }} \
     HOST=0.0.0.0 \
     BIND=0.0.0.0:{{ primary_port }}
+{% if unify_workspace %}
+RUN rm -rf /opt/branchbox-app && mv /app /opt/branchbox-app && ln -s /workspace /app && mkdir -p /workspace
+WORKDIR /workspace
+{% endif %}
 EXPOSE {{ primary_port }}
 LABEL branchbox.mode="recipe"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
@@ -104,6 +109,10 @@ ENV PORT={{ primary_port }} \
     BIND=0.0.0.0:{{ primary_port }} \
     ROCKET_ADDRESS=0.0.0.0 \
     ROCKET_PORT={{ primary_port }}
+{% if unify_workspace %}
+RUN rm -rf /opt/branchbox-app && mv /app /opt/branchbox-app && ln -s /workspace /app && mkdir -p /workspace
+WORKDIR /workspace
+{% endif %}
 EXPOSE {{ primary_port }}
 LABEL branchbox.mode="recipe"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
@@ -128,10 +137,15 @@ RUN chmod +x /usr/local/bin/branchbox-entry.sh \
     && mkdir -p /app/data /opt/branchbox-seed
 ENV PORT={{ primary_port }} \
     HOST=0.0.0.0
+{% if unify_workspace %}
+RUN rm -rf /opt/branchbox-app && mv /app /opt/branchbox-app && ln -s /workspace /app && mkdir -p /workspace
+WORKDIR /workspace
+{% endif %}
 EXPOSE {{ primary_port }}
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
 
 {% else %}
+{% if rm != "app_from_deps" %}
 FROM {{ prewarmed_base or python_base_image or "python:3.12-slim" }}
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -140,6 +154,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_CACHE_DIR=/root/.cache/pip \
     UV_CACHE_DIR=/root/.cache/uv \
     UV_LINK_MODE=copy \
+    BRANCHBOX_CPU_ONLY=1 \
     PORT={{ primary_port }} \
     HOST=0.0.0.0 \
     BIND=0.0.0.0:{{ primary_port }} \
@@ -201,7 +216,12 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
     done
     {% endif %}
 {% endif %}
+{% else %}
+FROM {{ deps_base_ref }}
+WORKDIR /app
+{% endif %}
 
+{% if rm != "deps_only" %}
 COPY . /app
 COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
 RUN chmod 0755 /usr/local/bin/git-credential-branchbox
@@ -266,7 +286,12 @@ RUN cd {{ "/app/" + svc_subdir if svc_subdir else "/app" }} && ({{ stack.setup_c
 {% if svc_subdir %}
 ENV BRANCHBOX_SUBDIR={{ svc_subdir }}
 {% endif %}
+{% if unify_workspace %}
+RUN rm -rf /opt/branchbox-app && mv /app /opt/branchbox-app && ln -s /workspace /app && mkdir -p /workspace
+WORKDIR /workspace
+{% endif %}
 EXPOSE {{ primary_port }}
 LABEL branchbox.mode="recipe"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
+{% endif %}
 {% endif %}

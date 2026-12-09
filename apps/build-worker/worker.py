@@ -223,6 +223,115 @@ def _build_registry_cache_export_spec(
     return ",".join(parts)
 
 
+def _strip_export_cache_args(cmd: list[str]) -> list[str]:
+    """Return a copy of a buildctl command without `--export-cache` flags."""
+    cleaned: list[str] = []
+    skip_next = False
+    for tok in cmd:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--export-cache":
+            skip_next = True
+            continue
+        if tok.startswith("--export-cache="):
+            continue
+        cleaned.append(tok)
+    return cleaned
+
+
+def _is_cache_export_error(err_lines: list[str], tail_lines: list[str]) -> bool:
+    combined = "\n".join([*err_lines, *tail_lines]).lower()
+    if any(tok in combined for tok in ("error ts", "modulenotfounderror", "syntaxerror", "did not complete successfully")):
+        return False
+    return any(
+        tok in combined
+        for tok in (
+            "export-cache",
+            "export cache",
+            "cache export",
+            "error writing layer blob",
+            "manifest invalid",
+            "400 bad request",
+            "405 method not allowed",
+        )
+    )
+
+
+def _is_registry_push_error(err_lines: list[str], tail_lines: list[str]) -> bool:
+    combined = "\n".join([*err_lines, *tail_lines]).lower()
+    if any(
+        tok in combined
+        for tok in (
+            "did not complete successfully",
+            "modulenotfounderror",
+            "err_pnpm_",
+            "npm error",
+            "no matching distribution",
+            "could not find a version",
+            "syntaxerror",
+        )
+    ):
+        return False
+    return any(
+        tok in combined
+        for tok in (
+            "failed to copy",
+            "failed to push",
+            "unexpected status from put request",
+            "connection refused",
+            "manifest invalid",
+            "500 internal server error",
+            "502 bad gateway",
+            "503 service unavailable",
+        )
+    )
+
+
+async def _run_buildctl_resilient(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    resp: web.StreamResponse,
+    timeout_seconds: int,
+    error_lines_out: list[str],
+    tail_lines_out: list[str],
+) -> int:
+    rc = await _run_cmd_stream(
+        cmd,
+        env=env,
+        resp=resp,
+        timeout_seconds=timeout_seconds,
+        error_lines_out=error_lines_out,
+        tail_lines_out=tail_lines_out,
+        max_tail_lines=40,
+    )
+    if rc != 0 and "--export-cache" in cmd and _is_cache_export_error(error_lines_out, tail_lines_out):
+        await resp.write(
+            (
+                json.dumps(
+                    {
+                        "type": "log",
+                        "line": "[build-worker] Registry cache export rejected; retrying build without --export-cache.",
+                    }
+                )
+                + "\n"
+            ).encode()
+        )
+        error_lines_out.clear()
+        tail_lines_out.clear()
+        rc = await _run_cmd_stream(
+            _strip_export_cache_args(cmd),
+            env=env,
+            resp=resp,
+            timeout_seconds=timeout_seconds,
+            error_lines_out=error_lines_out,
+            tail_lines_out=tail_lines_out,
+            max_tail_lines=40,
+        )
+    return rc
+
+
 async def _delete_ephemeral_registry_manifest(registry_host: str, image_path: str, tag: str) -> None:
     try:
         accept = (
@@ -341,6 +450,59 @@ def _optimize_nixpacks_dockerfile(
         dockerfile_path.write_text(updated, encoding="utf-8")
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BK_STAGE_HEADER_RE = re.compile(r"^#\d+\s+\[[^\]]+\]\s*(?:DONE\s+[\d.]+s)?\s*$")
+_BK_PURE_PROGRESS_RE = re.compile(
+    r"^#\d+\s+(?:\d+\.\d+\s+(?:DONE|CACHED|sha256:[0-9a-f]+|sending tarball)|DONE\s+[\d.]+s|transferring\s+|loading\s+)",
+    re.IGNORECASE,
+)
+_BK_LOG_TS_RE = re.compile(r"^#\d+\s+\d+\.\d+\s+")
+_BK_STEP_NUM_RE = re.compile(r"^#\d+\s+")
+
+
+def _clean_buildctl_line(raw_line: str) -> str:
+    """Strip ANSI codes and pure BuildKit progress chrome, keeping real error/compiler lines."""
+    clean = _ANSI_ESCAPE_RE.sub("", raw_line).strip()
+    if not clean or clean in {"------", "Dockerfile:", "--------------------"}:
+        return ""
+    if _BK_PURE_PROGRESS_RE.match(clean) or _BK_STAGE_HEADER_RE.match(clean):
+        return ""
+    clean = _BK_LOG_TS_RE.sub("", clean)
+    clean = _BK_STEP_NUM_RE.sub("", clean)
+    return clean.strip()
+
+
+def _pick_concise_error_detail(err_lines: list[str], tail_lines: list[str]) -> str:
+    """Prefer the actual compiler/runtime error over generic BuildKit wrapper failure text."""
+    for candidate in reversed(tail_lines):
+        low = candidate.lower()
+        if "did not complete successfully" in low or low.startswith("failed to solve:"):
+            continue
+        if any(
+            tok in low
+            for tok in (
+                "error ts",
+                "type error:",
+                "failed to compile",
+                "module not found",
+                "erofs:",
+                "syntaxerror",
+                "prisma",
+                "err_",
+                "error:",
+            )
+        ):
+            return candidate[:240]
+    for candidate in reversed(err_lines):
+        if "did not complete successfully" not in candidate.lower():
+            return candidate[:240]
+    if err_lines:
+        return err_lines[-1][:240]
+    if tail_lines:
+        return tail_lines[-1][:240]
+    return ""
+
+
 async def _run_cmd_stream(
     cmd: list[str],
     *,
@@ -348,6 +510,8 @@ async def _run_cmd_stream(
     resp: web.StreamResponse,
     timeout_seconds: int,
     error_lines_out: list[str] | None = None,
+    tail_lines_out: list[str] | None = None,
+    max_tail_lines: int = 40,
 ) -> int:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -364,17 +528,29 @@ async def _run_cmd_stream(
                 break
             line = line_b.decode("utf-8", errors="replace").rstrip("\r\n")
             if line:
+                if tail_lines_out is not None:
+                    cleaned_tail = _clean_buildctl_line(line)
+                    if cleaned_tail:
+                        tail_lines_out.append(cleaned_tail)
+                        if len(tail_lines_out) > max_tail_lines:
+                            del tail_lines_out[: len(tail_lines_out) - max_tail_lines]
                 if error_lines_out is not None:
                     low = line.lower()
                     if (
                         "error:" in low
+                        or "error ts" in low
+                        or "type error:" in low
+                        or "failed to compile" in low
                         or "failed to solve:" in low
                         or "did not complete successfully" in low
                         or "failed to resolve source metadata" in low
+                        or "module not found" in low
+                        or "erofs:" in low
                     ):
-                        error_lines_out.append(line.strip())
-                        if len(error_lines_out) > 8:
-                            del error_lines_out[: len(error_lines_out) - 8]
+                        cleaned_err = _clean_buildctl_line(line) or line.strip()
+                        error_lines_out.append(cleaned_err)
+                        if len(error_lines_out) > 12:
+                            del error_lines_out[: len(error_lines_out) - 12]
                 await resp.write((json.dumps({"type": "log", "line": line}) + "\n").encode("utf-8"))
         return await proc.wait()
 
@@ -443,6 +619,11 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
         cache_registry = str(meta.get("cache_registry") or BUILD_CACHE_REGISTRY).strip()
         cache_key = str(meta.get("cache_key") or "").strip()
         prewarmed_tag = str(meta.get("prewarmed_tag") or "").strip()
+        deps_tag = str(meta.get("deps_tag") or "").strip()
+        deps_dockerfile_rel = str(meta.get("deps_dockerfile_rel") or "").strip()
+        app_dockerfile_rel = str(meta.get("app_dockerfile_rel") or "").strip()
+        raw_cache_mode = str(meta.get("export_cache_mode") or "").strip()
+        export_cache_mode = raw_cache_mode or None
 
         resp = web.StreamResponse(
             status=200,
@@ -539,6 +720,157 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
 
         secret_files: list[Path] = []
         proxy_url = _resolve_egress_proxy_url(BUILD_EGRESS_PROXY_URL)
+        common_buildctl_flags: list[str] = [
+            "--opt",
+            f"build-arg:HTTP_PROXY={proxy_url}",
+            "--opt",
+            f"build-arg:HTTPS_PROXY={proxy_url}",
+            "--opt",
+            f"build-arg:http_proxy={proxy_url}",
+            "--opt",
+            f"build-arg:https_proxy={proxy_url}",
+            "--opt",
+            "build-arg:NO_PROXY=localhost,127.0.0.1",
+        ]
+        for k, v in sorted(build_args.items()):
+            common_buildctl_flags.extend(["--opt", f"build-arg:{k}={v}"])
+
+        for sec_id, sec_val in sorted(secrets_map.items()):
+            sec_path = tmp_dir / f"secret_{sec_id}"
+            sec_path.write_text(str(sec_val), encoding="utf-8")
+            os.chmod(sec_path, 0o600)
+            secret_files.append(sec_path)
+            common_buildctl_flags.extend(["--secret", f"id={sec_id},src={sec_path}"])
+
+        registry_cache_used = False
+        export_cache = BUILDKIT_EXPORT_CACHE or bool(meta.get("export_cache"))
+
+        if (
+            mode != "nixpacks"
+            and registry_ok
+            and deps_tag
+            and _SAFE_CACHE_KEY_RE.match(deps_tag)
+            and deps_dockerfile_rel
+            and app_dockerfile_rel
+        ):
+            deps_df_full = (context_dir / deps_dockerfile_rel).resolve()
+            app_df_full = (context_dir / app_dockerfile_rel).resolve()
+            ctx_root = context_dir.resolve()
+            if (
+                deps_df_full.is_relative_to(ctx_root)
+                and deps_df_full.is_file()
+                and app_df_full.is_relative_to(ctx_root)
+                and app_df_full.is_file()
+            ):
+                deps_cache_ref = f"{cache_registry}/branchbox/deps:{deps_tag}"
+                if await _registry_has_manifest(cache_registry, "branchbox/deps", deps_tag):
+                    await resp.write(
+                        (
+                            json.dumps(
+                                {
+                                    "type": "log",
+                                    "line": f"[build-worker] Reusing shared deps layer 'branchbox/deps:{deps_tag}'",
+                                }
+                            )
+                            + "\n"
+                        ).encode()
+                    )
+                    df_full = app_df_full
+                    dockerfile_dir = df_full.parent
+                    dockerfile_name = df_full.name
+                    registry_cache_used = True
+                else:
+                    await resp.write(
+                        (
+                            json.dumps(
+                                {
+                                    "type": "log",
+                                    "line": f"[build-worker] Building & caching shared deps layer 'branchbox/deps:{deps_tag}'...",
+                                }
+                            )
+                            + "\n"
+                        ).encode()
+                    )
+                    deps_cmd = [
+                        "buildctl",
+                        "--addr",
+                        BUILDKIT_ADDR,
+                        "build",
+                        "--progress=plain",
+                        "--frontend=dockerfile.v0",
+                        "--local",
+                        f"context={context_dir}",
+                        "--local",
+                        f"dockerfile={deps_df_full.parent}",
+                        "--opt",
+                        f"filename={deps_df_full.name}",
+                        *common_buildctl_flags,
+                        "--output",
+                        _build_registry_output_spec(deps_cache_ref, registry_insecure=True),
+                    ]
+                    deps_err_lines: list[str] = []
+                    deps_tail_lines: list[str] = []
+                    deps_rc = await _run_cmd_stream(
+                        deps_cmd,
+                        env=env,
+                        resp=resp,
+                        timeout_seconds=timeout_seconds,
+                        error_lines_out=deps_err_lines,
+                        tail_lines_out=deps_tail_lines,
+                        max_tail_lines=40,
+                    )
+                    if deps_rc == 0:
+                        await resp.write(
+                            (
+                                json.dumps(
+                                    {
+                                        "type": "log",
+                                        "line": f"[build-worker] Cached shared deps layer 'branchbox/deps:{deps_tag}'",
+                                    }
+                                )
+                                + "\n"
+                            ).encode()
+                        )
+                        df_full = app_df_full
+                        dockerfile_dir = df_full.parent
+                        dockerfile_name = df_full.name
+                        registry_cache_used = True
+                    elif _is_registry_push_error(deps_err_lines, deps_tail_lines):
+                        registry_fail_open = True
+                        await resp.write(
+                            (
+                                json.dumps(
+                                    {
+                                        "type": "log",
+                                        "line": "[build-worker] Shared deps layer push unavailable; falling back to single-stage build.",
+                                    }
+                                )
+                                + "\n"
+                            ).encode()
+                        )
+                    else:
+                        detail = _pick_concise_error_detail(deps_err_lines, deps_tail_lines)
+                        err_msg = (
+                            f"buildctl failed with exit code {deps_rc}: {detail}"
+                            if detail
+                            else f"buildctl failed with exit code {deps_rc}"
+                        )
+                        await resp.write(
+                            (
+                                json.dumps(
+                                    {
+                                        "type": "done",
+                                        "ok": False,
+                                        "error": err_msg,
+                                        "error_tail": deps_tail_lines,
+                                    }
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                        await resp.write_eof()
+                        return resp
+
         base_buildctl_cmd = [
             "buildctl",
             "--addr",
@@ -552,29 +884,8 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             f"dockerfile={dockerfile_dir}",
             "--opt",
             f"filename={dockerfile_name}",
-            "--opt",
-            f"build-arg:HTTP_PROXY={proxy_url}",
-            "--opt",
-            f"build-arg:HTTPS_PROXY={proxy_url}",
-            "--opt",
-            f"build-arg:http_proxy={proxy_url}",
-            "--opt",
-            f"build-arg:https_proxy={proxy_url}",
-            "--opt",
-            "build-arg:NO_PROXY=localhost,127.0.0.1",
+            *common_buildctl_flags,
         ]
-        for k, v in sorted(build_args.items()):
-            base_buildctl_cmd.extend(["--opt", f"build-arg:{k}={v}"])
-
-        for sec_id, sec_val in sorted(secrets_map.items()):
-            sec_path = tmp_dir / f"secret_{sec_id}"
-            sec_path.write_text(str(sec_val), encoding="utf-8")
-            os.chmod(sec_path, 0o600)
-            secret_files.append(sec_path)
-            base_buildctl_cmd.extend(["--secret", f"id={sec_id},src={sec_path}"])
-
-        registry_cache_used = False
-        export_cache = BUILDKIT_EXPORT_CACHE or bool(meta.get("export_cache"))
         if registry_ok and cache_key and _SAFE_CACHE_KEY_RE.match(cache_key):
             cache_ref = f"{cache_registry}/branchbox/cache:{cache_key}"
             if BUILDKIT_IMPORT_CACHE and await _registry_has_manifest(cache_registry, "branchbox/cache", cache_key):
@@ -589,7 +900,11 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
                 base_buildctl_cmd.extend(
                     [
                         "--export-cache",
-                        _build_registry_cache_export_spec(cache_ref, registry_insecure=True),
+                        _build_registry_cache_export_spec(
+                            cache_ref,
+                            mode=export_cache_mode,
+                            registry_insecure=True,
+                        ),
                     ]
                 )
                 registry_cache_used = True
@@ -631,17 +946,24 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
                 _build_registry_output_spec(reg_push_ref, registry_insecure=True),
             ]
             err_lines: list[str] = []
-            rc = await _run_cmd_stream(
+            tail_lines: list[str] = []
+            rc = await _run_buildctl_resilient(
                 push_cmd,
                 env=env,
                 resp=resp,
                 timeout_seconds=timeout_seconds,
                 error_lines_out=err_lines,
+                tail_lines_out=tail_lines,
             )
             if rc != 0:
-                detail = err_lines[-1][:240] if err_lines else ""
+                detail = _pick_concise_error_detail(err_lines, tail_lines)
                 err_msg = f"buildctl failed with exit code {rc}: {detail}" if detail else f"buildctl failed with exit code {rc}"
-                await resp.write((json.dumps({"type": "done", "ok": False, "error": err_msg}) + "\n").encode("utf-8"))
+                await resp.write(
+                    (
+                        json.dumps({"type": "done", "ok": False, "error": err_msg, "error_tail": tail_lines})
+                        + "\n"
+                    ).encode("utf-8")
+                )
                 await resp.write_eof()
                 return resp
 
@@ -688,17 +1010,24 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
                 f"type=docker,name={image_name},dest={out_tar}",
             ]
             tar_err_lines: list[str] = []
-            rc = await _run_cmd_stream(
+            tar_tail_lines: list[str] = []
+            rc = await _run_buildctl_resilient(
                 tar_cmd,
                 env=env,
                 resp=resp,
                 timeout_seconds=timeout_seconds,
                 error_lines_out=tar_err_lines,
+                tail_lines_out=tar_tail_lines,
             )
             if rc != 0 or not out_tar.is_file():
-                detail = tar_err_lines[-1][:240] if tar_err_lines else ""
+                detail = _pick_concise_error_detail(tar_err_lines, tar_tail_lines)
                 err_msg = f"buildctl failed with exit code {rc}: {detail}" if detail else f"buildctl failed with exit code {rc}"
-                await resp.write((json.dumps({"type": "done", "ok": False, "error": err_msg}) + "\n").encode("utf-8"))
+                await resp.write(
+                    (
+                        json.dumps({"type": "done", "ok": False, "error": err_msg, "error_tail": tar_tail_lines})
+                        + "\n"
+                    ).encode("utf-8")
+                )
                 await resp.write_eof()
                 return resp
 

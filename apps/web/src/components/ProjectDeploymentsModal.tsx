@@ -6,6 +6,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   CircleStop,
   Copy,
   ExternalLink,
@@ -144,6 +146,7 @@ export default function ProjectDeploymentsModal({
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
 
   const copyText = useCallback(async (key: string, val: string) => {
     const ok = await copyTextToClipboard(val);
@@ -252,7 +255,13 @@ export default function ProjectDeploymentsModal({
       setNotice(`Deployment is live at ${dep.url}`);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Deployment failed.");
+      const errMsg = err instanceof Error ? err.message : "Deployment failed.";
+      try {
+        await loadAll();
+      } catch {
+        // Keep primary deployment error banner even if refresh fails
+      }
+      setError(errMsg);
     } finally {
       setIsDeploying(false);
     }
@@ -741,57 +750,122 @@ export default function ProjectDeploymentsModal({
                 </div>
 
                 <div className="divide-y divide-[#E5E7EB] rounded-md border border-[#E5E7EB]">
-                  {deployment.releases.map((rel) => {
+                  {deployment.releases.map((rel, relIdx) => {
                     const isActive = rel.id === deployment.active_release_id;
                     const canRollback =
                       !isActive &&
                       (rel.status === "superseded" || rel.status === "stopped" || rel.status === "live");
+                    const logTail = rel.diagnostic?.log_tail ?? [];
+                    const hasLogs = logTail.length > 0;
+                    const defaultOpen = rel.status === "failed" && relIdx === 0 && hasLogs;
+                    const isLogsOpen = expandedLogIds[rel.id] ?? defaultOpen;
                     return (
                       <div
                         key={rel.id}
-                        className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                        className="space-y-2 px-3.5 py-2.5 text-xs"
                       >
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono font-semibold text-[#111827]">
-                              v{rel.version}
-                            </span>
-                            {isActive ? (
-                              <span className="rounded border border-[#BBF7D0] bg-[#F0FDF4] px-1.5 py-0.5 text-[10px] font-medium text-[#15803D]">
-                                Active
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono font-semibold text-[#111827]">
+                                v{rel.version}
                               </span>
-                            ) : (
-                              <span className="rounded border border-[#E5E7EB] bg-[#F8FAFC] px-1.5 py-0.5 text-[10px] text-[#64748B]">
-                                {rel.status}
-                              </span>
+                              {isActive ? (
+                                <span className="rounded border border-[#BBF7D0] bg-[#F0FDF4] px-1.5 py-0.5 text-[10px] font-medium text-[#15803D]">
+                                  Active
+                                </span>
+                              ) : (
+                                <span className="rounded border border-[#E5E7EB] bg-[#F8FAFC] px-1.5 py-0.5 text-[10px] text-[#64748B]">
+                                  {rel.status}
+                                </span>
+                              )}
+                              {rel.commit_sha && (
+                                <span className="font-mono text-[11px] text-[#64748B]">
+                                  @{rel.commit_sha.slice(0, 7)}
+                                </span>
+                              )}
+                              {typeof rel.build_duration_ms === "number" && (
+                                <span className="font-mono text-[11px] text-[#64748B]">
+                                  {(rel.build_duration_ms / 1000).toFixed(1)}s
+                                </span>
+                              )}
+                            </div>
+                            {rel.error && (
+                              <p className="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-[#DC2626]">
+                                {rel.error}
+                              </p>
                             )}
-                            {rel.commit_sha && (
-                              <span className="font-mono text-[11px] text-[#64748B]">
-                                @{rel.commit_sha.slice(0, 7)}
-                              </span>
+                            {rel.diagnostic?.suggested_action && rel.status === "failed" && (
+                              <p className="text-[11px] text-[#64748B]">
+                                {rel.diagnostic.suggested_action}
+                              </p>
                             )}
-                            {typeof rel.build_duration_ms === "number" && (
-                              <span className="font-mono text-[11px] text-[#64748B]">
-                                {(rel.build_duration_ms / 1000).toFixed(1)}s
-                              </span>
+                            {hasLogs && (
+                              <div className="pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedLogIds((prev) => ({
+                                      ...prev,
+                                      [rel.id]: !isLogsOpen,
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 rounded border border-[#E5E7EB] bg-[#F8FAFC] px-2 py-0.5 text-[11px] font-medium text-[#111827] hover:border-[#0891B2] hover:text-[#0E7490]"
+                                >
+                                  {isLogsOpen ? (
+                                    <ChevronDown className="h-3 w-3" />
+                                  ) : (
+                                    <ChevronRight className="h-3 w-3" />
+                                  )}
+                                  <span>
+                                    {isLogsOpen
+                                      ? "Hide build log excerpt"
+                                      : `View build log excerpt (${logTail.length} lines)`}
+                                  </span>
+                                </button>
+                              </div>
                             )}
                           </div>
-                          {rel.error && (
-                            <p className="truncate text-[11px] text-[#DC2626]">{rel.error}</p>
+                          {canRollback && (
+                            <button
+                              type="button"
+                              disabled={busyAction !== null || isDeploying}
+                              onClick={() => void handleRollback(rel.id, rel.version)}
+                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#111827] hover:border-[#0891B2] hover:text-[#0E7490] disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>
+                                {busyAction === `rollback-${rel.id}` ? "Rolling back..." : "Rollback"}
+                              </span>
+                            </button>
                           )}
                         </div>
-                        {canRollback && (
-                          <button
-                            type="button"
-                            disabled={busyAction !== null || isDeploying}
-                            onClick={() => void handleRollback(rel.id, rel.version)}
-                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#111827] hover:border-[#0891B2] hover:text-[#0E7490] disabled:opacity-50"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            <span>
-                              {busyAction === `rollback-${rel.id}` ? "Rolling back..." : "Rollback"}
-                            </span>
-                          </button>
+                        {hasLogs && isLogsOpen && (
+                          <div className="overflow-hidden rounded-md border border-[#FECACA] bg-[#FEF2F2]/60">
+                            <div className="flex items-center justify-between border-b border-[#FECACA] bg-[#FEF2F2] px-2.5 py-1 text-[10px] font-medium text-[#B91C1C]">
+                              <span>Compiler & Build Log Tail ({logTail.length} lines)</span>
+                              <button
+                                type="button"
+                                onClick={() => void copyText(`rel-log-${rel.id}`, logTail.join("\n"))}
+                                className="inline-flex items-center gap-1 rounded border border-[#FECACA] bg-white px-1.5 py-0.5 text-[10px] text-[#B91C1C] hover:bg-[#FEF2F2]"
+                              >
+                                {copiedKey === `rel-log-${rel.id}` ? (
+                                  <>
+                                    <Check className="h-2.5 w-2.5" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-2.5 w-2.5" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                            <pre className="max-h-56 overflow-auto p-2.5 font-mono text-[11px] leading-5 text-[#111827]">
+                              {logTail.join("\n")}
+                            </pre>
+                          </div>
                         )}
                       </div>
                     );

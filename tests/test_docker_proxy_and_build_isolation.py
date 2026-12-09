@@ -319,8 +319,10 @@ def test_build_worker_cache_specs_and_buildkit_gc_config(monkeypatch: pytest.Mon
     toml_data = tomllib.loads((REPO_ROOT / "infra" / "buildkitd.toml").read_text(encoding="utf-8"))
     oci = toml_data["worker"]["oci"]
     assert oci["gc"] is True
-    assert oci["gcKeepStorage"] >= 8192
+    assert 4096 <= oci["gcKeepStorage"] <= 6144
     assert len(oci["gcpolicy"]) >= 2
+    assert oci["gcpolicy"][0]["keepBytes"] <= 4 * 1024**3
+    assert oci["gcpolicy"][1]["keepBytes"] <= 6 * 1024**3
     assert "type==exec.cachemount" in oci["gcpolicy"][0]["filters"]
     assert toml_data["registry"]["registry:5000"]["insecure"] is True
 

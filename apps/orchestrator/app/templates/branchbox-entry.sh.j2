@@ -1,8 +1,8 @@
 #!/bin/sh
 set -e
 
-# Copy read-only seed directories into writable tmpfs mountpoints on boot
-if [ -d "/opt/branchbox-seed" ]; then
+# Copy read-only seed directories into writable tmpfs mountpoints on boot (non-unified containers)
+if [ -d "/opt/branchbox-seed" ] && [ ! -L "/app" ]; then
     for sub in data instance uploads storage media; do
         if [ -d "/opt/branchbox-seed/$sub" ] && [ -d "/app/$sub" ] && [ -w "/app/$sub" ]; then
             cp -an "/opt/branchbox-seed/$sub/." "/app/$sub/" 2>/dev/null || true
@@ -10,41 +10,50 @@ if [ -d "/opt/branchbox-seed" ]; then
     done
 fi
 
-if [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] && [ -d "/workspace" ] && [ -w "/workspace" ]; then
+if ( [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] || [ "${BRANCHBOX_PERSISTENT_WORKSPACE:-0}" = "1" ] || [ -d "/opt/branchbox-app" ] ) && [ -d "/workspace" ] && [ -w "/workspace" ]; then
     mkdir -p /workspace/.bb-meta /tmp/tmux 2>/dev/null || true
+    SEED_SRC="/app"
+    if [ -d "/opt/branchbox-app" ]; then
+        SEED_SRC="/opt/branchbox-app"
+    fi
     if [ ! -f "/workspace/.branchbox_ready" ]; then
-        GIT_EXCLUDE_FLAG=""
-        if [ "${BRANCHBOX_PERSISTENT_WORKSPACE:-0}" != "1" ]; then
-            GIT_EXCLUDE_FLAG="--exclude=./.git"
-        fi
         DOCKERIGNORE_EXCLUDE_FLAG=""
-        if [ -f "/app/.dockerignore" ] && head -n 1 /app/.dockerignore 2>/dev/null | grep -qx '# branchbox-synthetic-dockerignore'; then
+        if [ -f "${SEED_SRC}/.dockerignore" ] && head -n 1 "${SEED_SRC}/.dockerignore" 2>/dev/null | grep -qx '# branchbox-synthetic-dockerignore'; then
             DOCKERIGNORE_EXCLUDE_FLAG="--exclude=./.dockerignore"
         fi
-        (
-            cd /app && tar \
-                $GIT_EXCLUDE_FLAG \
-                $DOCKERIGNORE_EXCLUDE_FLAG \
-                --exclude='./.branchbox' \
-                --exclude='./node_modules' \
-                --exclude='./*/node_modules' \
-                --exclude='./*/*/node_modules' \
-                --exclude='./*/*/*/node_modules' \
-                --exclude='./.next/cache' \
-                --exclude='./*/.next/cache' \
-                --exclude='./*/*/.next/cache' \
-                --exclude='./.svelte-kit' \
-                --exclude='./*/.svelte-kit' \
-                --exclude='./.nuxt' \
-                --exclude='./*/.nuxt' \
-                --exclude='__pycache__' \
-                --exclude='./.venv' \
-                --exclude='./venv' \
-                --exclude='./target' \
-                --exclude='./out' \
-                --exclude='./target_bin' \
-                -cf - .
-        ) | (cd /workspace && tar -xf -)
+        if [ "${BRANCHBOX_PERSISTENT_WORKSPACE:-0}" = "1" ] || [ -d "/opt/branchbox-app" ]; then
+            (
+                cd "${SEED_SRC}" && tar \
+                    $DOCKERIGNORE_EXCLUDE_FLAG \
+                    --exclude='./.branchbox' \
+                    -cf - .
+            ) | (cd /workspace && tar -xf -)
+        else
+            (
+                cd "${SEED_SRC}" && tar \
+                    --exclude='./.git' \
+                    $DOCKERIGNORE_EXCLUDE_FLAG \
+                    --exclude='./.branchbox' \
+                    --exclude='./node_modules' \
+                    --exclude='./*/node_modules' \
+                    --exclude='./*/*/node_modules' \
+                    --exclude='./*/*/*/node_modules' \
+                    --exclude='./.next/cache' \
+                    --exclude='./*/.next/cache' \
+                    --exclude='./*/*/.next/cache' \
+                    --exclude='./.svelte-kit' \
+                    --exclude='./*/.svelte-kit' \
+                    --exclude='./.nuxt' \
+                    --exclude='./*/.nuxt' \
+                    --exclude='__pycache__' \
+                    --exclude='./.venv' \
+                    --exclude='./venv' \
+                    --exclude='./target' \
+                    --exclude='./out' \
+                    --exclude='./target_bin' \
+                    -cf - .
+            ) | (cd /workspace && tar -xf -)
+        fi
 
         if [ -d "/opt/branchbox-seed" ]; then
             for sub in data instance uploads storage media; do
@@ -68,15 +77,17 @@ if [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] && [ -d "/workspace" ] && [ -w "/w
                 && mv /tmp/.bb_ws_dockerignore /workspace/.dockerignore 2>/dev/null || true
         fi
     fi
-    for d in /app/node_modules /app/*/node_modules /app/*/*/node_modules /app/*/*/*/node_modules /app/.venv /app/*/venv; do
-        if [ -d "$d" ]; then
-            rel="${d#/app/}"
-            mkdir -p "/workspace/$(dirname "$rel")"
-            if [ ! -e "/workspace/$rel" ]; then
-                ln -s "$d" "/workspace/$rel"
+    if [ "${BRANCHBOX_PERSISTENT_WORKSPACE:-0}" != "1" ] && [ ! -d "/opt/branchbox-app" ]; then
+        for d in /app/node_modules /app/*/node_modules /app/*/*/node_modules /app/*/*/*/node_modules /app/.venv /app/*/venv; do
+            if [ -d "$d" ]; then
+                rel="${d#/app/}"
+                mkdir -p "/workspace/$(dirname "$rel")"
+                if [ ! -e "/workspace/$rel" ]; then
+                    ln -s "$d" "/workspace/$rel"
+                fi
             fi
-        fi
-    done
+        done
+    fi
     if [ -n "${BRANCHBOX_SUBDIR:-}" ] && [ -d "/workspace/${BRANCHBOX_SUBDIR}" ]; then
         cd "/workspace/${BRANCHBOX_SUBDIR}"
     else
@@ -163,6 +174,7 @@ EOF
 	excludesFile = ${bb_gitignore}
 [safe]
 	directory = /workspace
+	directory = /app
 [credential]
 	helper =
 	helper = /usr/local/bin/git-credential-branchbox

@@ -1,16 +1,16 @@
 [worker.oci]
   enabled = true
   gc = true
-  gcKeepStorage = 12288
+  gcKeepStorage = 5120
 
 [[worker.oci.gcpolicy]]
-  keepDuration = 604800
-  keepBytes = 8589934592
+  keepDuration = 259200
+  keepBytes = 4294967296
   filters = ["type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
 
 [[worker.oci.gcpolicy]]
   all = true
-  keepBytes = 12884901888
+  keepBytes = 6442450944
 
 [registry."registry:5000"]
   http = true

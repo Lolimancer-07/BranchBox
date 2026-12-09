@@ -88,6 +88,8 @@ def compute_build_key(
     owner_id: str,
     is_private: bool,
     prewarmed_base: str | None = None,
+    include_vcs: bool = False,
+    unify_workspace: bool = False,
 ) -> str:
     """Compute a deterministic build artifact key that NEVER includes hydrated secret values."""
     safe_services = []
@@ -137,6 +139,8 @@ def compute_build_key(
         "setup_cmd": stack.setup_cmd,
         "public_env": safe_public_env,
         "base": prewarmed_base or "",
+        "include_vcs": bool(include_vcs),
+        "unify_workspace": bool(unify_workspace),
         "services": safe_services,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()

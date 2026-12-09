@@ -171,6 +171,7 @@ async def clone_with_mirror_cache(
                 "--no-tags",
                 "--reference-if-able",
                 str(mirror_dir),
+                "--dissociate",
                 "--branch",
                 branch,
                 "--",

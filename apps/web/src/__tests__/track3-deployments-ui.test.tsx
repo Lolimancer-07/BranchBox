@@ -164,7 +164,6 @@ describe("Track 3 Phase 4 Deployments UI", () => {
     const onOpenDeployments = vi.fn();
     const project: ProjectResponse = {
       id: "proj-1",
-      user_id: "u1",
       name: "demo-app",
       slug: "demo-app",
       source_type: "git",
@@ -212,7 +211,7 @@ describe("Track 3 Phase 4 Deployments UI", () => {
         isStopping={false}
         isExiting={false}
         isRefreshing={false}
-        viewport="desktop"
+        viewport="full"
         onViewportChange={vi.fn()}
         project={project}
         onOpenDeployments={onOpenDeployments}
@@ -271,6 +270,85 @@ describe("Track 3 Phase 4 Deployments UI", () => {
       expect(screen.getByText("12.5%")).toBeTruthy();
       expect(screen.getByText(/128\.0 MB/i)).toBeTruthy();
       expect(screen.getByText(/Next\.js production server listening on :3000/i)).toBeTruthy();
+    });
+  });
+
+  it("refreshes failed releases on deploy error and shows collapsible build log excerpt", async () => {
+    const failedDeployment: DeploymentResponse = {
+      ...sampleDeployment,
+      status: "failed",
+      last_error: "Type error: Cannot find name 'BrokenProp' in src/app/page.tsx",
+      releases: [
+        {
+          id: "rel-fail-3",
+          deployment_id: "dep-1",
+          project_id: "proj-1",
+          version: 3,
+          commit_sha: "bad1234",
+          image_ref: "branchbox-registry:5000/deploy-proj-1:v3",
+          status: "failed",
+          error: "Type error: Cannot find name 'BrokenProp' in src/app/page.tsx",
+          diagnostic: {
+            error_code: "typescript_error",
+            failing_stage: "build",
+            category: "user_actionable",
+            summary: "Type error: Cannot find name 'BrokenProp' in src/app/page.tsx",
+            suggested_action: "Fix TypeScript error in src/app/page.tsx",
+            retryable_with_overrides: false,
+            log_tail: [
+              "#14 [build 1/1] RUN node /opt/branchbox/bb_node_build.mjs",
+              "#14 4.12 ./src/app/page.tsx:12:5",
+              "#14 4.12 Type error: Cannot find name 'BrokenProp'.",
+            ],
+          },
+          created_at: "2026-12-09T10:10:00Z",
+        },
+        ...sampleDeployment.releases,
+      ],
+    };
+
+    clientMocks.getProjectDeployment
+      .mockResolvedValueOnce({
+        project_id: "proj-1",
+        deploy_base_domain: "apps.branchbox.localtest.me",
+        deployment: sampleDeployment,
+      })
+      .mockResolvedValueOnce({
+        project_id: "proj-1",
+        deploy_base_domain: "apps.branchbox.localtest.me",
+        deployment: failedDeployment,
+      });
+    clientMocks.triggerProjectDeploy.mockRejectedValueOnce(
+      new Error("Type error: Cannot find name 'BrokenProp' in src/app/page.tsx")
+    );
+
+    render(
+      <ProjectDeploymentsModal
+        projectId="proj-1"
+        projectName="demo-app"
+        defaultBranch="main"
+        isOpen={true}
+        onClose={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/v2/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^redeploy$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/v3/i)).toBeTruthy();
+      expect(screen.getByText(/Fix TypeScript error in src\/app\/page\.tsx/i)).toBeTruthy();
+      expect(screen.getByText(/Hide build log excerpt/i)).toBeTruthy();
+      expect(screen.getByText(/Type error: Cannot find name 'BrokenProp'\./i)).toBeTruthy();
+    });
+
+    // Toggle collapse
+    fireEvent.click(screen.getByRole("button", { name: /hide build log excerpt/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/View build log excerpt \(3 lines\)/i)).toBeTruthy();
     });
   });
 });
