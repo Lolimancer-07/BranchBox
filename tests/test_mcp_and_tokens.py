@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from typing import Any
 
+from app.db import ensure_alembic_version_column_width
 from app.main import mcp_app
 from app.models import Deployment, DeploymentRelease, Project, User, UserApiToken
 from app.schemas import DiagnosticDetail
@@ -409,3 +410,47 @@ def test_mcp_streamable_http_auth_user_isolation_and_tools(isolated_app) -> None
             assert revoked_mcp.status_code == 401
     finally:
         app.router.lifespan_context = orig_lifespan
+
+
+def test_ensure_alembic_version_column_width_for_postgres() -> None:
+    class _ScalarResult:
+        def __init__(self, value: Any) -> None:
+            self._value = value
+
+        def scalar_one_or_none(self) -> Any:
+            return self._value
+
+    class _FakeDialect:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeConn:
+        def __init__(self, dialect_name: str, responses: list[Any]) -> None:
+            self.dialect = _FakeDialect(dialect_name)
+            self._responses = list(responses)
+            self.sqls: list[str] = []
+
+        def execute(self, stmt: Any) -> _ScalarResult:
+            self.sqls.append(str(stmt))
+            val = self._responses.pop(0) if self._responses else None
+            return _ScalarResult(val)
+
+    # SQLite does nothing
+    sqlite_conn = _FakeConn("sqlite", [])
+    ensure_alembic_version_column_width(sqlite_conn)  # type: ignore[arg-type]
+    assert sqlite_conn.sqls == []
+
+    # Fresh Postgres DB creates alembic_version with VARCHAR(128)
+    fresh_pg = _FakeConn("postgresql", [None])
+    ensure_alembic_version_column_width(fresh_pg)  # type: ignore[arg-type]
+    assert any("CREATE TABLE alembic_version" in s and "VARCHAR(128)" in s for s in fresh_pg.sqls)
+
+    # Existing Postgres DB with VARCHAR(32) widens to VARCHAR(128)
+    narrow_pg = _FakeConn("postgresql", [1, 32])
+    ensure_alembic_version_column_width(narrow_pg)  # type: ignore[arg-type]
+    assert any("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(128)" in s for s in narrow_pg.sqls)
+
+    # Already-widened Postgres DB skips ALTER
+    wide_pg = _FakeConn("postgresql", [1, 128])
+    ensure_alembic_version_column_width(wide_pg)  # type: ignore[arg-type]
+    assert not any("ALTER TABLE" in s for s in wide_pg.sqls)

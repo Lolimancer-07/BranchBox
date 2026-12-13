@@ -49,7 +49,42 @@ def _ensure_sqlite_parent_dir(async_url: str) -> None:
         db_file.parent.mkdir(parents=True, exist_ok=True)
 
 
+def ensure_alembic_version_column_width(sync_conn: Connection, min_width: int = 128) -> None:
+    """Widen PostgreSQL alembic_version.version_num beyond Alembic's 32-char default."""
+    if sync_conn.dialect.name != "postgresql":
+        return
+    table_exists = sync_conn.execute(
+        text(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_name = 'alembic_version'"
+        )
+    ).scalar_one_or_none()
+    if table_exists is None:
+        sync_conn.execute(
+            text(
+                f"CREATE TABLE alembic_version ("
+                f"version_num VARCHAR({min_width}) NOT NULL, "
+                f"CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+            )
+        )
+        return
+    max_len = sync_conn.execute(
+        text(
+            "SELECT character_maximum_length "
+            "FROM information_schema.columns "
+            "WHERE table_schema = current_schema() "
+            "AND table_name = 'alembic_version' "
+            "AND column_name = 'version_num'"
+        )
+    ).scalar_one_or_none()
+    if max_len is not None and int(max_len) < min_width:
+        sync_conn.execute(
+            text(f"ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR({min_width})")
+        )
+
+
 def _run_alembic_upgrade(sync_conn: Connection, database_url: str) -> None:
+    ensure_alembic_version_column_width(sync_conn)
     cfg = AlembicConfig(str(ALEMBIC_INI_PATH) if ALEMBIC_INI_PATH.exists() else None)
     cfg.set_main_option("path_separator", "os")
     cfg.set_main_option("script_location", str(ALEMBIC_SCRIPT_LOCATION))

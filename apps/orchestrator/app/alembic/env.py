@@ -6,7 +6,7 @@ from logging.config import fileConfig
 
 from alembic import context
 from app.config import settings
-from app.db import normalize_async_database_url
+from app.db import ensure_alembic_version_column_width, normalize_async_database_url
 from app.models import Base
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
@@ -41,6 +41,7 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
+    ensure_alembic_version_column_width(connection)
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
