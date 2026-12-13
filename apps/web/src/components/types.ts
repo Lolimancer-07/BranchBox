@@ -1167,3 +1167,21 @@ export interface GitHubInspectResponse {
   compose_detected?: boolean;
   services?: InspectedServiceItem[];
 }
+
+export interface ApiTokenItem {
+  id: string;
+  name: string;
+  prefix: string;
+  created_at: string;
+  last_used_at?: string | null;
+  is_revoked: boolean;
+}
+
+export interface ApiTokenCreateResponse {
+  token: string;
+  item: ApiTokenItem;
+}
+
+export interface ApiTokenListResponse {
+  items: ApiTokenItem[];
+}

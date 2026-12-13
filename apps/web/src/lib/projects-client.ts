@@ -2,6 +2,8 @@ import { apiFetch } from "./auth-client";
 import {
   getApiHttpBase,
   readApiJson,
+  type ApiTokenCreateResponse,
+  type ApiTokenListResponse,
   type AuthUserResponse,
   type CustomDomainListResponse,
   type CustomDomainResponse,
@@ -168,6 +170,31 @@ export async function getProjectGitStatus(
 ): Promise<GitStatusResponse> {
   const res = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/git-status`);
   return readApiJson<GitStatusResponse>(res, "Failed to read Git status.");
+}
+
+export async function listApiTokens(): Promise<ApiTokenListResponse> {
+  const res = await apiFetch("/api/tokens");
+  return readApiJson<ApiTokenListResponse>(res, "Failed to load API tokens.");
+}
+
+export async function createApiToken(
+  name: string
+): Promise<ApiTokenCreateResponse> {
+  const res = await apiFetch("/api/tokens", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  return readApiJson<ApiTokenCreateResponse>(res, "Failed to create API token.");
+}
+
+export async function revokeApiToken(
+  tokenId: string
+): Promise<ApiTokenListResponse> {
+  const res = await apiFetch(`/api/tokens/${encodeURIComponent(tokenId)}`, {
+    method: "DELETE",
+  });
+  return readApiJson<ApiTokenListResponse>(res, "Failed to revoke API token.");
 }
 
 export async function getProjectDeployment(

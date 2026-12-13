@@ -581,7 +581,7 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=branchbox-net"
-      - "traefik.http.routers.branchbox-api.rule=Host(`${BASE_DOMAIN}`) && (PathPrefix(`/api`) || PathPrefix(`/ws`) || Path(`/health`))"
+      - "traefik.http.routers.branchbox-api.rule=Host(`${BASE_DOMAIN}`) && (PathPrefix(`/api`) || PathPrefix(`/ws`) || Path(`/health`) || Path(`/mcp`) || PathPrefix(`/mcp/`))"
       - "traefik.http.routers.branchbox-api.entrypoints=websecure"
       - "traefik.http.routers.branchbox-api.tls=true"
       - "traefik.http.routers.branchbox-api.tls.certresolver=letsencrypt"

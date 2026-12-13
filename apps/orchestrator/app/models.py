@@ -65,6 +65,11 @@ class User(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    api_tokens: Mapped[list[UserApiToken]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
 
 class OAuthToken(Base):
@@ -406,3 +411,28 @@ class CustomDomain(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     project: Mapped[Project] = relationship(back_populates="custom_domains")
+
+
+class UserApiToken(Base):
+    __tablename__ = "user_api_tokens"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    prefix: Mapped[str] = mapped_column(String(8), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_revoked: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
+
+    user: Mapped[User] = relationship(back_populates="api_tokens")

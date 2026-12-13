@@ -536,7 +536,7 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=branchbox-net"
-      - "traefik.http.routers.branchbox-api.rule=(Host(`branchbox.localtest.me`) || Host(`localhost`) || Host(`127.0.0.1`)) && (PathPrefix(`/api`) || PathPrefix(`/ws`) || Path(`/health`))"
+      - "traefik.http.routers.branchbox-api.rule=(Host(`branchbox.localtest.me`) || Host(`localhost`) || Host(`127.0.0.1`)) && (PathPrefix(`/api`) || PathPrefix(`/ws`) || Path(`/health`) || Path(`/mcp`) || PathPrefix(`/mcp/`))"
       - "traefik.http.routers.branchbox-api.entrypoints=web"
       - "traefik.http.routers.branchbox-api.priority=100"
       - "traefik.http.services.branchbox-api.loadbalancer.server.port=8000"

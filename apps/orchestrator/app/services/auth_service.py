@@ -13,13 +13,19 @@ from urllib.parse import urlparse
 
 from fastapi import HTTPException, Request, Response, WebSocket, WebSocketException, status
 from redis.asyncio import Redis
+from sqlalchemy import select
 
 from app.config import Settings
 
 AUTH_COOKIE_NAME_PROD = "__Host-branchbox_auth"
 AUTH_COOKIE_NAME_DEV = "branchbox_auth"
+PAT_TOKEN_PREFIX = "bb_pat_"
 REVOKED_KEY_PREFIX = "branchbox:auth:revoked:"
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def hash_api_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -65,9 +71,10 @@ def _is_loopback_peer(client_host: str | None) -> bool:
 class AuthService:
     """Stateless HMAC-SHA256 signed cookies, Bearer tokens, and scoped WS capability tokens."""
 
-    def __init__(self, settings: Settings, redis_client: Redis | None = None) -> None:
+    def __init__(self, settings: Settings, redis_client: Redis | None = None, db: Any = None) -> None:
         self.settings = settings
         self.redis = redis_client
+        self.db = db
         self._secret_bytes = settings.effective_auth_secret.encode("utf-8")
 
     @property
@@ -267,11 +274,48 @@ class AuthService:
                 return True
         return False
 
+    async def _authenticate_pat(
+        self,
+        raw_token: str,
+        *,
+        db: Any = None,
+    ) -> AuthPrincipal | None:
+        if not raw_token.startswith(PAT_TOKEN_PREFIX) or len(raw_token) <= len(PAT_TOKEN_PREFIX):
+            return None
+        if db is None:
+            return None
+        from app.models import UserApiToken, utcnow
+
+        token_digest = hash_api_token(raw_token)
+        async with db.session() as db_session:
+            row = (
+                await db_session.execute(
+                    select(UserApiToken).where(
+                        UserApiToken.token_hash == token_digest,
+                        UserApiToken.is_revoked.is_(False),
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            row.last_used_at = utcnow()
+            await db_session.commit()
+            return AuthPrincipal(
+                user_id=row.user_id,
+                role="user",
+                scopes=("sessions", "terminal"),
+                csrf_token="",
+                auth_method="bearer",
+                jti=row.id,
+                exp=0,
+            )
+
     async def authenticate_http(
         self,
         request: Request,
         *,
         require_csrf: bool = True,
+        allow_cookie: bool = True,
     ) -> AuthPrincipal:
         admin_hdr = (request.headers.get("x-branchbox-admin-key") or "").strip()
         admin_tok = self.settings.admin_bypass_token.strip()
@@ -287,6 +331,18 @@ class AuthService:
         auth_hdr = (request.headers.get("authorization") or "").strip()
         if auth_hdr.lower().startswith("bearer "):
             bearer_token = auth_hdr[7:].strip()
+            if bearer_token.startswith(PAT_TOKEN_PREFIX):
+                db = self.db or getattr(getattr(request, "app", None), "state", None) and getattr(
+                    request.app.state, "db", None
+                )
+                pat_principal = await self._authenticate_pat(bearer_token, db=db)
+                if pat_principal is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid or revoked bearer token.",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                return pat_principal
             payload = self._verify(bearer_token, expected_kind="bearer")
             if payload is None:
                 raise HTTPException(
@@ -309,6 +365,13 @@ class AuthService:
                 auth_method="bearer",
                 jti=jti,
                 exp=int(payload.get("exp") or 0),
+            )
+
+        if not allow_cookie:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required.",
+                headers={"WWW-Authenticate": "Bearer"},
             )
 
         cookie_token = request.cookies.get(self.cookie_name) or request.cookies.get(AUTH_COOKIE_NAME_DEV)

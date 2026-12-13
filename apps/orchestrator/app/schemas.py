@@ -924,6 +924,38 @@ class AuthUserResponse(BaseModel):
     auth_provider: str | None = None
 
 
+class ApiTokenCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("Token name cannot be blank.")
+        return clean
+
+
+class ApiTokenItem(BaseModel):
+    id: str
+    name: str
+    prefix: str
+    created_at: str
+    last_used_at: str | None = None
+    is_revoked: bool = False
+
+
+class ApiTokenCreateResponse(BaseModel):
+    token: str
+    item: ApiTokenItem
+
+
+class ApiTokenListResponse(BaseModel):
+    items: list[ApiTokenItem] = Field(default_factory=list)
+
+
 def _default_ws_scopes() -> list[Literal["stream", "terminal"]]:
     return ["stream"]
 

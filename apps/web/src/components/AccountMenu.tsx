@@ -6,12 +6,14 @@ import {
   ChevronDown,
   FolderGit2,
   Github,
+  KeyRound,
   LogOut,
   ShieldCheck,
 } from "lucide-react";
 
 import type { AuthConfigResponse, AuthUserResponse } from "./types";
 import { getGitHubLoginUrl, isGitHubAccountUser } from "../lib/projects-client";
+import McpConnectModal from "./McpConnectModal";
 
 interface AccountMenuProps {
   user: AuthUserResponse | null;
@@ -33,6 +35,7 @@ export default function AccountMenu({
   showDashboardLink = true,
 }: AccountMenuProps) {
   const [open, setOpen] = useState(false);
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -242,13 +245,25 @@ export default function AccountMenu({
               <button
                 type="button"
                 role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  setMcpModalOpen(true);
+                }}
                 className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
               >
-                <span className="font-mono text-[10px]">Connect AI Agent (MCP)</span>
+                <KeyRound className="h-3.5 w-3.5 text-[#0891B2]" />
+                <span>Connect AI Agent (MCP)</span>
               </button>
             </>
           )}
         </div>
+      )}
+
+      {mcpModalOpen && (
+        <McpConnectModal
+          open={mcpModalOpen}
+          onClose={() => setMcpModalOpen(false)}
+        />
       )}
     </div>
   );

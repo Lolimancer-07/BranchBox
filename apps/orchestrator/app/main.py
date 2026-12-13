@@ -29,13 +29,19 @@ from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import ValidationError
 from redis.asyncio import Redis
+from sqlalchemy import func, select
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import settings
 from app.db import DatabaseManager
-from app.mcp_server import mcp  # type: ignore
+from app.mcp_server import mcp, reset_current_mcp_principal, set_current_mcp_principal
+from app.models import User, UserApiToken, utcnow
 from app.schemas import (
     AddCompareBranchRequest,
+    ApiTokenCreateRequest,
+    ApiTokenCreateResponse,
+    ApiTokenItem,
+    ApiTokenListResponse,
     AuthConfigResponse,
     AuthLoginRequest,
     AuthUserResponse,
@@ -114,7 +120,13 @@ from app.schemas import (
     sanitize_session_for_client,
     sanitize_snapshot_for_client,
 )
-from app.services.auth_service import AuthPrincipal, AuthService, enforce_resource_owner
+from app.services.auth_service import (
+    AuthPrincipal,
+    AuthService,
+    PAT_TOKEN_PREFIX,
+    enforce_resource_owner,
+    hash_api_token,
+)
 from app.services.builder import list_available_prewarmed_images
 from app.services.compat_inspector import inspect_repository
 from app.services.crypto_service import CryptoService
@@ -212,6 +224,7 @@ async def lifespan(app: FastAPI):
     crypto_service.validate_prod_configuration()
     db = DatabaseManager(settings.effective_database_url)
     await db.init_db()
+    auth_service.db = db
     github_auth = GitHubAuthService(
         settings=settings,
         db=db,
@@ -312,7 +325,107 @@ async def lifespan(app: FastAPI):
 
 
 # Build the MCP ASGI app
-mcp_app = mcp.http_app(path="/mcp")
+mcp_app = mcp.http_app(path="/mcp", stateless_http=True)
+
+
+def _sync_mcp_services_from_app(app_obj: FastAPI) -> None:
+    from app.mcp_server import _set_services
+
+    state = app_obj.state
+    db_mgr = getattr(state, "db", None)
+    cfg = getattr(state, "settings", settings)
+    if getattr(state, "tenant_infra_service", None) is None and db_mgr is not None:
+        state.tenant_infra_service = TenantInfraService(
+            settings=cfg,
+            db=db_mgr,
+            crypto=state.crypto_service,
+        )
+        if getattr(state, "project_service", None) is not None:
+            state.project_service.set_tenant_infra(state.tenant_infra_service)
+    if getattr(state, "deploy_service", None) is None and db_mgr is not None:
+        dep_svc = DeployService(
+            settings=cfg,
+            db=db_mgr,
+            project_service=state.project_service,
+            orchestrator=state.orchestrator,
+            sandbox_manager=state.sandbox_manager,
+            docker_client=state.docker,
+            redis_client=getattr(state, "redis", None),
+            tenant_infra=getattr(state, "tenant_infra_service", None),
+        )
+        state.project_service.set_deploy_service(dep_svc)
+        state.deploy_service = dep_svc
+    if getattr(state, "github_import_service", None) is None and db_mgr is not None:
+        state.github_import_service = GitHubImportService(
+            settings=cfg,
+            db=db_mgr,
+            github_auth=state.github_auth,
+            redis_client=getattr(state, "redis", None),
+        )
+    _set_services(
+        db=db_mgr,
+        auth_service=getattr(state, "auth_service", None),
+        crypto_service=getattr(state, "crypto_service", None),
+        deploy_service=getattr(state, "deploy_service", None),
+        project_service=getattr(state, "project_service", None),
+        github_import_service=getattr(state, "github_import_service", None),
+        settings=cfg,
+    )
+
+
+class McpAuthAndDispatchMiddleware:
+    """Authenticate Bearer/PAT/admin requests to /mcp without 307 redirects."""
+
+    def __init__(self, inner_app: Any) -> None:
+        self.inner_app = inner_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.inner_app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
+        if path != "/mcp" and not path.startswith("/mcp/"):
+            await self.inner_app(scope, receive, send)
+            return
+
+        app_obj = scope.get("app") or app
+        auth_svc: AuthService | None = getattr(app_obj.state, "auth_service", None)
+        if auth_svc is None:
+            resp = JSONResponse(status_code=503, content={"detail": "Auth service unavailable."})
+            await resp(scope, receive, send)
+            return
+
+        request = Request(scope)
+        try:
+            principal = await auth_svc.authenticate_http(
+                request,
+                require_csrf=False,
+                allow_cookie=False,
+            )
+            if not principal.has_scope("sessions"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Insufficient token scope for MCP access.",
+                )
+        except HTTPException as exc:
+            resp = JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+                headers=exc.headers or None,
+            )
+            await resp(scope, receive, send)
+            return
+
+        _sync_mcp_services_from_app(app_obj)
+        patched_scope = (
+            dict(scope, path="/mcp", raw_path=b"/mcp") if path == "/mcp/" else scope
+        )
+        token = set_current_mcp_principal(principal)
+        try:
+            await mcp_app(patched_scope, receive, send)
+        finally:
+            reset_current_mcp_principal(token)
 
 
 @asynccontextmanager
@@ -320,19 +433,7 @@ async def combined_lifespan(app: FastAPI):
     """Combine the existing FastAPI lifespan with the MCP server lifespan."""
     # First, run the existing lifespan to initialize all services
     async with lifespan(app):
-        # Now set the service references that MCP tools will use,
-        # reading from app.state which was populated by the existing lifespan
-        from app.mcp_server import _set_services
-
-        _set_services(
-            db=app.state.db,
-            auth_service=app.state.auth_service,
-            crypto_service=app.state.crypto_service,
-            deploy_service=app.state.deploy_service,
-            project_service=app.state.project_service,
-            github_import_service=app.state.github_import_service,
-            settings=app.state.settings,
-        )
+        _sync_mcp_services_from_app(app)
         # Then run the MCP lifespan (initializes session manager, etc.)
         async with mcp_app.lifespan(app):
             yield
@@ -347,6 +448,7 @@ app = FastAPI(
     openapi_url="/openapi.json" if settings.expose_openapi_docs else None,
 )
 
+app.add_middleware(McpAuthAndDispatchMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.parse_allowed_origins(),
@@ -364,9 +466,6 @@ app.add_middleware(
     ],
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.parse_allowed_hosts())
-
-# Mount the MCP server at /mcp for Streamable HTTP transport
-app.mount("/mcp", mcp_app)
 
 
 @app.middleware("http")
@@ -770,6 +869,124 @@ async def auth_issue_token(
         csrf_token=principal.csrf_token,
         token=api_token,
     )
+
+
+def _to_api_token_item(row: UserApiToken) -> ApiTokenItem:
+    return ApiTokenItem(
+        id=row.id,
+        name=row.name,
+        prefix=f"{PAT_TOKEN_PREFIX}{row.prefix}",
+        created_at=row.created_at.isoformat(),
+        last_used_at=row.last_used_at.isoformat() if row.last_used_at is not None else None,
+        is_revoked=bool(row.is_revoked),
+    )
+
+
+async def _list_user_api_tokens(
+    db: DatabaseManager,
+    *,
+    user_id: str,
+    include_revoked: bool = False,
+) -> ApiTokenListResponse:
+    async with db.session() as db_session:
+        stmt = (
+            select(UserApiToken)
+            .where(UserApiToken.user_id == user_id)
+            .order_by(UserApiToken.created_at.desc())
+        )
+        if not include_revoked:
+            stmt = stmt.where(UserApiToken.is_revoked.is_(False))
+        rows = (await db_session.execute(stmt)).scalars().all()
+    return ApiTokenListResponse(items=[_to_api_token_item(row) for row in rows])
+
+
+@app.get("/api/tokens", response_model=ApiTokenListResponse)
+async def list_api_tokens(
+    request: Request,
+    include_revoked: bool = Query(default=False),
+    principal: Annotated[AuthPrincipal, Depends(require_auth)] = ...,
+) -> ApiTokenListResponse:
+    db: DatabaseManager = request.app.state.db
+    return await _list_user_api_tokens(
+        db,
+        user_id=principal.user_id,
+        include_revoked=include_revoked,
+    )
+
+
+@app.post("/api/tokens", response_model=ApiTokenCreateResponse, status_code=status.HTTP_201_CREATED)
+async def create_api_token(
+    request: Request,
+    payload: ApiTokenCreateRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+) -> ApiTokenCreateResponse:
+    db: DatabaseManager = request.app.state.db
+    now = utcnow()
+    secret_body = secrets.token_urlsafe(32)
+    raw_token = f"{PAT_TOKEN_PREFIX}{secret_body}"
+    token_id = f"pat_{secrets.token_hex(8)}"
+
+    async with db.session() as db_session:
+        async with db_session.begin():
+            user_row = (
+                await db_session.execute(select(User).where(User.id == principal.user_id))
+            ).scalar_one_or_none()
+            if user_row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Personal access tokens require a signed-in GitHub account.",
+                )
+            active_count = (
+                await db_session.execute(
+                    select(func.count(UserApiToken.id)).where(
+                        UserApiToken.user_id == principal.user_id,
+                        UserApiToken.is_revoked.is_(False),
+                    )
+                )
+            ).scalar_one()
+            if int(active_count) >= 25:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="At most 25 active personal access tokens are allowed per user.",
+                )
+            row = UserApiToken(
+                id=token_id,
+                user_id=principal.user_id,
+                name=payload.name,
+                token_hash=hash_api_token(raw_token),
+                prefix=secret_body[:8],
+                created_at=now,
+                last_used_at=None,
+                is_revoked=False,
+            )
+            db_session.add(row)
+        await db_session.refresh(row)
+
+    return ApiTokenCreateResponse(token=raw_token, item=_to_api_token_item(row))
+
+
+@app.delete("/api/tokens/{token_id}", response_model=ApiTokenListResponse)
+async def revoke_api_token(
+    token_id: str,
+    request: Request,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+) -> ApiTokenListResponse:
+    db: DatabaseManager = request.app.state.db
+    owner_id = principal.user_id
+    async with db.session() as db_session:
+        async with db_session.begin():
+            row = (
+                await db_session.execute(select(UserApiToken).where(UserApiToken.id == token_id))
+            ).scalar_one_or_none()
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="API token not found.",
+                )
+            enforce_resource_owner(row.user_id, principal, resource_name="API token")
+            owner_id = row.user_id
+            row.is_revoked = True
+    return await _list_user_api_tokens(db, user_id=owner_id, include_revoked=False)
 
 
 @app.post("/api/sessions/{session_id}/ws-token", response_model=WsTokenResponse)

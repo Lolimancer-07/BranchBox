@@ -1,108 +1,113 @@
-"""FastMCP server mounted at /mcp for BranchBox AI agent integration."""
+"""FastMCP server exposing authenticated BranchBox project, inspection, deploy, diagnostic, and rollback tools."""
 
 from __future__ import annotations
 
-import hashlib
-import json
-import logging
-from datetime import UTC, datetime
+from contextvars import ContextVar, Token
 from typing import Any
 
 from fastmcp import FastMCP
 
-from app.config import settings
-from app.db import DatabaseManager
-from app.models import User
-from app.services.auth_service import AuthService, AuthPrincipal
-from app.services.crypto_service import CryptoService
-from app.services.deploy_service import DeployService
-from app.services.project_service import ProjectService
-from app.services.github_import_service import GitHubImportService
-from app.services.error_classifier import classify_build_error
+from app.schemas import DeployProjectRequest, DeploymentRollbackRequest
+from app.services.auth_service import AuthPrincipal
 
-from sqlalchemy import select
-
-logger = logging.getLogger("orchestrator.mcp_server")
-
-# Create MCP instance first - tools registered below will use it
 mcp = FastMCP("branchbox")
 
-# Store service references that will be set during FastAPI startup
-db: DatabaseManager | None = None
-auth_service: AuthService | None = None
-crypto_service: CryptoService | None = None
-deploy_service: DeployService | None = None
-project_service: ProjectService | None = None
-github_import_service: GitHubImportService | None = None
-settings_obj: Any = None
+_current_mcp_principal: ContextVar[AuthPrincipal | None] = ContextVar(
+    "branchbox_mcp_principal",
+    default=None,
+)
+
+# Service references populated cleanly from app.state
+_db: Any = None
+_auth_service: Any = None
+_crypto_service: Any = None
+_deploy_service: Any = None
+_project_service: Any = None
+_github_import_service: Any = None
+_settings: Any = None
 
 
 def _set_services(
-    _db: DatabaseManager,
-    _auth_service: AuthService,
-    _crypto_service: CryptoService,
-    _deploy_service: DeployService,
-    _project_service: ProjectService,
-    _github_import_service: GitHubImportService,
-    _settings: Any,
+    *,
+    db: Any,
+    auth_service: Any,
+    crypto_service: Any,
+    deploy_service: Any,
+    project_service: Any,
+    github_import_service: Any,
+    settings: Any,
 ) -> None:
-    """Set service references for MCP tools to use."""
-    global db, auth_service, crypto_service, deploy_service, project_service
-    global github_import_service, settings_obj
-    db = _db
-    auth_service = _auth_service
-    crypto_service = _crypto_service
-    deploy_service = _deploy_service
-    project_service = _project_service
-    github_import_service = _github_import_service
-    settings_obj = _settings
+    global _db, _auth_service, _crypto_service, _deploy_service
+    global _project_service, _github_import_service, _settings
+    _db = db
+    _auth_service = auth_service
+    _crypto_service = crypto_service
+    _deploy_service = deploy_service
+    _project_service = project_service
+    _github_import_service = github_import_service
+    _settings = settings
 
 
-# ---------------------------------------------------------------------------
-# 1. list_projects()
-# ---------------------------------------------------------------------------
+def set_current_mcp_principal(principal: AuthPrincipal) -> Token[AuthPrincipal | None]:
+    return _current_mcp_principal.set(principal)
+
+
+def reset_current_mcp_principal(token: Token[AuthPrincipal | None]) -> None:
+    _current_mcp_principal.reset(token)
+
+
+def _require_principal() -> AuthPrincipal:
+    principal = _current_mcp_principal.get()
+    if principal is None:
+        raise PermissionError("MCP authentication is required.")
+    return principal
+
 
 @mcp.tool
-async def list_projects() -> dict[str, Any]:
-    """List projects, domains, status, and active deploy IDs.
+async def list_projects() -> list[dict[str, Any]]:
+    """List persistent projects owned by the authenticated user along with latest deployment status."""
+    principal = _require_principal()
+    if _project_service is None:
+        raise RuntimeError("Project service is not initialized.")
 
-    Requires Bearer PAT with 'sessions' scope.
-    """
-    if db is None:
-        raise RuntimeError("MCP services not initialized. Call _set_services() first.")
-
-    async with db.session() as session:
-        stmt = select(User).options(selectinload(User.projects)).where(
-            User.id == auth_service.get_user_id()  # type: ignore[attr-defined]
+    projects = await _project_service.list_projects(principal=principal)
+    results: list[dict[str, Any]] = []
+    for proj in projects:
+        dep_info: dict[str, Any] = {
+            "deployment_id": None,
+            "deployment_status": None,
+            "deployment_url": None,
+            "last_error": proj.last_error,
+        }
+        if _deploy_service is not None:
+            try:
+                dep_resp = await _deploy_service.get_project_deployments(
+                    project_id=proj.id,
+                    principal=principal,
+                )
+                if dep_resp.deployment is not None:
+                    dep_info = {
+                        "deployment_id": dep_resp.deployment.id,
+                        "deployment_status": dep_resp.deployment.status,
+                        "deployment_url": dep_resp.deployment.url,
+                        "last_error": dep_resp.deployment.last_error,
+                    }
+            except Exception:
+                pass
+        results.append(
+            {
+                "id": proj.id,
+                "name": proj.name,
+                "slug": proj.slug,
+                "source_type": proj.source_type,
+                "repo_url": proj.repo_url,
+                "default_branch": proj.default_branch,
+                "workspace_status": proj.workspace_status,
+                **dep_info,
+            }
         )
-        user = (await session.execute(stmt)).scalar_one_or_none()
+    return results
 
-        if user is None:
-            return {"projects": []}
-
-        projects = user.projects  # type: ignore[attr-defined]
-        result = []
-        for p in projects:
-            result.append(
-                {
-                    "id": p.id,
-                    "name": p.name,
-                    "slug": p.slug,
-                    "domain": None,
-                    "status": "stopped",
-                    "active_deploy_id": None,
-                    "repo_url": p.repo_url,
-                    "default_branch": p.default_branch,
-                    "service_type": "web",
-                }
-            )
-
-        return {"projects": result}
-
-
-# ---------------------------------------------------------------------------
-# 2. inspect_repo(full_name, branch?, root_dir?)
-# ---------------------------------------------------------------------------
 
 @mcp.tool
 async def inspect_repo(
@@ -110,257 +115,195 @@ async def inspect_repo(
     branch: str | None = None,
     root_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Run the pre-clone detector and return services, framework, missing env vars, and warnings.
+    """Inspect a GitHub repository ('owner/repo') for framework, root directory, services, and preflight hints."""
+    principal = _require_principal()
+    if _github_import_service is None:
+        raise RuntimeError("GitHub import service is not initialized.")
 
-    Requires Bearer PAT with 'sessions' scope.
-    """
-    if github_import_service is None:
-        raise RuntimeError("GitHub import service not initialized.")
+    res = await _github_import_service.inspect_repo(
+        user_id=principal.user_id,
+        full_name=full_name,
+        branch=branch,
+        root_dir=root_dir,
+    )
+    return res.model_dump()
 
-    cleaned = full_name.strip().strip("/")
-    if cleaned.startswith("https://github.com/"):
-        cleaned = cleaned[len("https://github.com/"):].removesuffix(".git").strip("/")
-    if "/" not in cleaned or cleaned.count("/") != 1:
-        raise ValueError("Repository name must be in 'owner/repo' format.")
-    owner, repo = cleaned.split("/", 1)
-
-    requested_branch = branch.strip() if branch and branch.strip() else None
-
-    try:
-        result = await github_import_service.inspect_repo(
-            user_id=auth_service.get_user_id() if auth_service else "mcp-user",
-            full_name=f"{owner}/{repo}",
-            branch=requested_branch,
-            root_dir=root_dir,
-        )
-        if hasattr(result, "model_dump"):
-            return result.model_dump()
-        return dict(result) if isinstance(result, dict) else {"result": str(result)}
-    except Exception as exc:
-        logger.error(f"inspect_repo failed: {exc}")
-        raise
-
-
-# ---------------------------------------------------------------------------
-# 3. deploy_project(project_id, branch?, overrides?)
-# ---------------------------------------------------------------------------
 
 @mcp.tool
 async def deploy_project(
     project_id: str,
     branch: str | None = None,
-    overrides: dict[str, str] | None = None,
+    async_mode: bool = False,
 ) -> dict[str, Any]:
-    """Trigger a production deploy and return deploy_id + status URL.
+    """Trigger a production deployment for a persistent project."""
+    principal = _require_principal()
+    if _deploy_service is None:
+        raise RuntimeError("Deploy service is not initialized.")
 
-    Requires Bearer PAT with 'sessions' scope.
-    """
-    if deploy_service is None:
-        raise RuntimeError("Deploy service not initialized.")
-
-    from app.services.auth_service import AuthPrincipal
-
-    principal = AuthPrincipal(
-        user_id="mcp-user",
-        role="user",
-        scopes=("sessions", "terminal"),
-        csrf_token="",
-        auth_method="bearer",
+    req = DeployProjectRequest(
+        branch=branch.strip() if isinstance(branch, str) and branch.strip() else None,
+        async_mode=bool(async_mode),
     )
+    dep = await _deploy_service.deploy_project(
+        project_id=project_id,
+        principal=principal,
+        payload=req,
+    )
+    latest_release = dep.releases[0] if dep.releases else None
+    return {
+        "deployment_id": dep.id,
+        "project_id": dep.project_id,
+        "status": dep.status,
+        "url": dep.url,
+        "active_release_id": dep.active_release_id,
+        "latest_release_id": latest_release.id if latest_release else None,
+        "latest_release_status": latest_release.status if latest_release else None,
+        "last_error": dep.last_error,
+    }
 
-    try:
-        result = await deploy_service.deploy_project(
-            project_id=project_id,
-            principal=principal,
-            payload=None,
-        )
-        return {
-            "deploy_id": result.id,
-            "status_url": result.url or f"/projects/{project_id}/deployments/{result.id}",
-        }
-    except Exception as exc:
-        logger.error(f"deploy_project failed: {exc}")
-        raise
-
-
-# ---------------------------------------------------------------------------
-# 4. get_deploy_diagnosis(deploy_id)
-# ---------------------------------------------------------------------------
 
 @mcp.tool
-async def get_deploy_diagnosis(deploy_id: str) -> dict[str, Any]:
-    """Return current stage, structured Error Classifier output, and last 40 log lines.
+async def get_deploy_diagnosis(
+    project_id: str,
+    deploy_id: str | None = None,
+) -> dict[str, Any]:
+    """Retrieve structured failure diagnostics, source file/line pointers, and build log tails."""
+    principal = _require_principal()
+    if _deploy_service is None:
+        raise RuntimeError("Deploy service is not initialized.")
 
-    Requires Bearer PAT with 'sessions' scope.
-    """
-    if deploy_service is None:
-        raise RuntimeError("Deploy service not initialized.")
-
-    try:
-        from app.services.auth_service import AuthPrincipal
-
-        principal = AuthPrincipal(
-            user_id="mcp-user",
-            role="user",
-            scopes=("sessions", "terminal"),
-            csrf_token="",
-            auth_method="bearer",
-        )
-
-        diagnosis = await deploy_service.get_deployment_detail(
+    if deploy_id:
+        detail = await _deploy_service.get_deployment_detail(
             deploy_id=deploy_id,
             principal=principal,
         )
+        if detail.deployment.project_id != project_id:
+            raise PermissionError("Deployment release does not belong to the specified project.")
+        dep = detail.deployment
+        release = detail.release
+    else:
+        proj_deps = await _deploy_service.get_project_deployments(
+            project_id=project_id,
+            principal=principal,
+        )
+        dep = proj_deps.deployment
+        if dep is None:
+            return {
+                "project_id": project_id,
+                "status": "not_deployed",
+                "message": "No deployment exists yet for this project.",
+            }
+        release = next((r for r in dep.releases if r.id == dep.active_release_id), None)
+        if release is None and dep.releases:
+            release = dep.releases[0]
 
-        release = diagnosis.release
-        return {
-            "stage": release.build_stage or "queued",
-            "error_code": release.diagnostic.code if release.diagnostic else None
-            or (release.error_code or ""),
-            "cause": release.diagnostic.cause if release.diagnostic else None
-            or (release.cause or ""),
-            "file": release.diagnostic.file if release.diagnostic else None,
-            "line": release.diagnostic.line if release.diagnostic else None,
-            "fix": release.diagnostic.fix if release.diagnostic else None
-            or (release.fix or ""),
-            "log_tail": release.logs_tail if release.logs_tail else [],
-        }
-    except Exception as exc:
-        logger.error(f"get_deploy_diagnosis failed: {exc}")
-        raise
+    diag = release.diagnostic if release is not None else None
+    return {
+        "project_id": project_id,
+        "deployment_id": dep.id,
+        "release_id": release.id if release else None,
+        "version": release.version if release else None,
+        "status": release.status if release else dep.status,
+        "error": (release.error if release else None) or dep.last_error,
+        "diagnostic": (
+            {
+                "error_code": diag.error_code,
+                "code": diag.code or diag.error_code,
+                "failing_stage": diag.failing_stage,
+                "category": diag.category,
+                "title": diag.title or diag.error_code,
+                "cause": diag.cause or diag.summary,
+                "file": diag.file,
+                "line": diag.line,
+                "fix": diag.fix or diag.suggested_action,
+                "log_tail": diag.log_tail,
+            }
+            if diag is not None
+            else None
+        ),
+        "logs_tail": release.logs_tail if release else [],
+    }
 
-
-# ---------------------------------------------------------------------------
-# 5. set_env_vars(project_id, env_vars)
-# ---------------------------------------------------------------------------
 
 @mcp.tool
 async def set_env_vars(
     project_id: str,
     env_vars: dict[str, str],
 ) -> dict[str, Any]:
-    """Upsert encrypted env vars (confirming keys set, never echoing secret values back).
+    """Create or update encrypted environment secrets on a persistent project (values are never returned)."""
+    principal = _require_principal()
+    if _project_service is None:
+        raise RuntimeError("Project service is not initialized.")
 
-    Requires Bearer PAT with 'sessions' scope.
-    """
-    if project_service is None:
-        raise RuntimeError("Project service not initialized.")
+    res = await _project_service.upsert_secrets(
+        project_id=project_id,
+        principal=principal,
+        secrets_map=env_vars,
+    )
+    return {
+        "project_id": res.project_id,
+        "updated_count": len(env_vars),
+        "secret_keys": [item.key for item in res.items],
+    }
 
-    try:
-        from app.services.auth_service import AuthPrincipal
-
-        principal = AuthPrincipal(
-            user_id="mcp-user",
-            role="user",
-            scopes=("sessions", "terminal"),
-            csrf_token="",
-            auth_method="bearer",
-        )
-
-        result = await project_service.upsert_secrets(
-            project_id=project_id,
-            principal=principal,
-            secrets_map=env_vars,
-        )
-
-        updated = []
-        skipped = []
-        for item in result.items:
-            if item.key not in env_vars:
-                skipped.append(item.key)
-            else:
-                updated.append(item.key)
-
-        return {"updated": updated, "skipped": skipped}
-    except Exception as exc:
-        logger.error(f"set_env_vars failed: {exc}")
-        raise
-
-
-# ---------------------------------------------------------------------------
-# 6. get_runtime_logs(project_id, service_name?, tail?)
-# ---------------------------------------------------------------------------
 
 @mcp.tool
 async def get_runtime_logs(
     project_id: str,
+    tail: int = 100,
     service_name: str | None = None,
-    tail: int = 50,
 ) -> dict[str, Any]:
-    """Fetch recent runtime container logs for debugging live crashes.
+    """Fetch recent container runtime logs for a project's live deployment."""
+    principal = _require_principal()
+    if _deploy_service is None:
+        raise RuntimeError("Deploy service is not initialized.")
 
-    Requires Bearer PAT with 'sessions' scope.
-    """
-    if deploy_service is None:
-        raise RuntimeError("Deploy service not initialized.")
+    clamped_tail = max(1, min(int(tail), 2000))
+    logs_resp = await _deploy_service.get_deployment_logs(
+        project_id=project_id,
+        principal=principal,
+        tail=clamped_tail,
+    )
+    lines = logs_resp.lines
+    if service_name and service_name.strip():
+        needle = f"[{service_name.strip()}]"
+        filtered = [ln for ln in lines if needle in ln]
+        if filtered:
+            lines = filtered
+    return {
+        "project_id": logs_resp.project_id,
+        "deployment_id": logs_resp.deployment_id,
+        "release_id": logs_resp.release_id,
+        "container_name": logs_resp.container_name,
+        "status": logs_resp.status,
+        "lines": lines,
+    }
 
-    try:
-        from app.services.auth_service import AuthPrincipal
-
-        principal = AuthPrincipal(
-            user_id="mcp-user",
-            role="user",
-            scopes=("sessions", "terminal"),
-            csrf_token="",
-            auth_method="bearer",
-        )
-
-        result = await deploy_service.get_deployment_logs(
-            project_id=project_id,
-            principal=principal,
-            tail=tail,
-        )
-
-        return {
-            "project_id": result.project_id,
-            "deployment_id": result.deployment_id,
-            "release_id": result.release_id,
-            "container_name": result.container_name,
-            "status": result.status,
-            "lines": result.lines,
-        }
-    except Exception as exc:
-        logger.error(f"get_runtime_logs failed: {exc}")
-        raise
-
-
-# ---------------------------------------------------------------------------
-# 7. rollback_project(project_id, target_deploy_id?)
-# ---------------------------------------------------------------------------
 
 @mcp.tool
 async def rollback_project(
     project_id: str,
     target_deploy_id: str | None = None,
 ) -> dict[str, Any]:
-    """Instantly promote the previous healthy deployment.
+    """Roll back a project's production deployment to the prior healthy release or a specific release_id."""
+    principal = _require_principal()
+    if _deploy_service is None:
+        raise RuntimeError("Deploy service is not initialized.")
 
-    Requires Bearer PAT with 'sessions' scope.
-    """
-    if deploy_service is None:
-        raise RuntimeError("Deploy service not initialized.")
-
-    try:
-        from app.services.auth_service import AuthPrincipal
-
-        principal = AuthPrincipal(
-            user_id="mcp-user",
-            role="user",
-            scopes=("sessions", "terminal"),
-            csrf_token="",
-            auth_method="bearer",
-        )
-
-        result = await deploy_service.rollback_deployment(
-            project_id=project_id,
-            principal=principal,
-            payload=None,
-        )
-
-        return {
-            "promoted_deploy_id": result.id,
-            "message": f"Rolled back to deployment {result.id}",
-        }
-    except Exception as exc:
-        logger.error(f"rollback_project failed: {exc}")
-        raise
+    payload = (
+        DeploymentRollbackRequest(release_id=target_deploy_id.strip())
+        if isinstance(target_deploy_id, str) and target_deploy_id.strip()
+        else None
+    )
+    dep = await _deploy_service.rollback_deployment(
+        project_id=project_id,
+        principal=principal,
+        payload=payload,
+    )
+    return {
+        "deployment_id": dep.id,
+        "project_id": dep.project_id,
+        "status": dep.status,
+        "active_release_id": dep.active_release_id,
+        "url": dep.url,
+    }
