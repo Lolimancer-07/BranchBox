@@ -245,6 +245,8 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
     python3 /tmp/bb_pip_install.py --editable "/app/{{ pkg }}"
 {% endfor %}
 
+{% set c_svcs = stack.services | selectattr("kind", "equalto", "c_binary") | list %}
+{% set non_c_runnable_count = (stack.services | rejectattr("kind", "equalto", "c_binary") | rejectattr("kind", "equalto", "broker") | list | length) %}
 {% for svc in stack.services %}
 {% if svc.build_cmd %}
 {% if svc.kind == "rust_web" %}
@@ -258,8 +260,14 @@ RUN --mount=type=cache,id=bb-cargo-registry,target=/usr/local/cargo/registry \
 RUN --mount=type=cache,id=bb-go-mod,target=/go/pkg/mod \
     --mount=type=cache,id=bb-go-build,target=/root/.cache/go-build \
     cd {{ svc.cwd }} && ({{ svc.build_cmd }})
+{% elif svc.kind == "c_binary" %}
+{% if (non_c_runnable_count > 0 or (c_svcs | length) > 1) and not svc.is_primary_web %}
+RUN cd {{ svc.cwd }} && (({{ svc.build_cmd }}) || { echo "[branchbox] WARN: optional C binary build failed for {{ svc.name }}"; printf '%s\n' "{{ svc.name }}" >> /tmp/.bb_failed_c_services; })
 {% else %}
-RUN cd {{ svc.cwd }} && ({{ svc.build_cmd }}{% if svc.kind == "c_binary" and (stack.services | length) > 1 and not svc.is_primary_web %} || echo "[branchbox] WARN: optional C binary build failed for {{ svc.name }}"{% endif %})
+RUN cd {{ svc.cwd }} && (({{ svc.build_cmd }}) || { echo "[branchbox] ERROR: C/C++ library or CLI repo detected\u2014no runnable web server found" >&2; exit 1; })
+{% endif %}
+{% else %}
+RUN cd {{ svc.cwd }} && ({{ svc.build_cmd }})
 {% endif %}
 {% endif %}
 {% endfor %}
@@ -302,6 +310,10 @@ RUN printf '%s\n' \
 COPY .branchbox/mosquitto.conf /etc/mosquitto/branchbox.conf
 {% endif %}
 COPY .branchbox/branchbox.conf /etc/supervisor/conf.d/branchbox.conf
+{% if c_svcs %}
+COPY .branchbox/bb_prune_supervisor.py /tmp/bb_prune_supervisor.py
+RUN python3 /tmp/bb_prune_supervisor.py --conf /etc/supervisor/conf.d/branchbox.conf --failed /tmp/.bb_failed_c_services --non-c-runnable {{ non_c_runnable_count }}{% for c_svc in c_svcs %} --c-service "{{ c_svc.name }}"{% endfor %} && rm -f /tmp/bb_prune_supervisor.py
+{% endif %}
 
 {% if stack.has_node %}
 {% set node_dir = "/app" if stack.node_workdir == "." else "/app/" + stack.node_workdir %}

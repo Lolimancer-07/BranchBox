@@ -31,6 +31,7 @@ ERROR_CODES: tuple[str, ...] = (
     "egress_blocked",
     "build_timeout",
     "startup_failed",
+    "missing_compiled_binary",
     "port_not_found",
     "health_timeout",
     "loopback_bind",
@@ -75,6 +76,21 @@ _URI_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^@\s]+@)")
 _OOM_PATTERN = re.compile(
     r"\b(?:oom(?:[- _]?kill(?:ed)?)?|out of memory|exit(?:ed)?(?:\s+with)?(?:\s+status|\s+code)?\s*:?\s*137|sigkill)\b"
 )
+_EXIT_127_RE = re.compile(
+    r"exit(?:ed)?(?:\s+with)?(?:\s+status|\s+code)?\s*[:=]?\s*127\b",
+    re.IGNORECASE,
+)
+_APP_BIN_RE = re.compile(r"/app/bin/[^\s:'\"]+")
+
+
+def _has_missing_compiled_binary(text: str) -> bool:
+    lower = text.lower()
+    has_app_bin = bool(_APP_BIN_RE.search(text))
+    has_exit_127 = bool(_EXIT_127_RE.search(text))
+    has_missing_file = ("no such file or directory" in lower) or ("not found" in lower)
+    return (has_app_bin and (has_missing_file or has_exit_127 or "cannot execute" in lower)) or (
+        has_exit_127 and "no such file or directory" in lower
+    )
 _BUILDKIT_STEP_PREFIX_RE = re.compile(r"^#\d+\s+(?:\d+\.\d+\s+|DONE\s+|ERROR\s+)?")
 _TS_CODE_RE = re.compile(r"\berror\s+TS\d+\s*:\s*.+", re.IGNORECASE)
 _TS_FILE_LOC_RE = re.compile(
@@ -204,6 +220,10 @@ _SUGGESTIONS: dict[str, tuple[str, str]] = {
     "startup_failed": (
         "repo_config",
         "Container exited during startup. Check logs and verify start_cmd, port, and required environment variables.",
+    ),
+    "missing_compiled_binary": (
+        "repo_config",
+        "Compiled binary in /app/bin failed to build or is missing at runtime (exit status 127). Verify compilation or add build_cmd/start_cmd overrides.",
     ),
     "port_not_found": (
         "user_actionable",
@@ -570,14 +590,19 @@ def analyze_failure(
             stage = "migrate"
         elif "BuildError" in exc_name:
             stage = "build"
-            code, summary, offending_file, offending_line, focus_idx = _classify_build_failure(
-                safe_msg, safe_scan
-            )
-            if focus_idx is not None and focus_idx < len(safe_scan):
-                safe_tail = _slice_relevant_tail(safe_scan, focus_idx)
+            if any(tok in lower for tok in ("c/c++ library or cli repo detected", "no runnable web server found")):
+                code = "unsupported_stack"
+            else:
+                code, summary, offending_file, offending_line, focus_idx = _classify_build_failure(
+                    safe_msg, safe_scan
+                )
+                if focus_idx is not None and focus_idx < len(safe_scan):
+                    safe_tail = _slice_relevant_tail(safe_scan, focus_idx)
         elif "PolyglotStartupError" in exc_name or "SandboxStartupError" in exc_name:
             stage = "health_probe"
-            if "crashed repeatedly" in safe_msg.lower() or "entered fatal state" in safe_msg.lower():
+            if _has_missing_compiled_binary(haystack):
+                code = "missing_compiled_binary"
+            elif "crashed repeatedly" in safe_msg.lower() or "entered fatal state" in safe_msg.lower():
                 code = "startup_failed"
             elif any(k in lower for k in ("only listening on 127.0.0.1", "must listen on 0.0.0.0", "bound to localhost")):
                 code = "loopback_bind"

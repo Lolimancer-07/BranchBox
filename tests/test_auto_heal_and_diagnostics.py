@@ -9,16 +9,23 @@ from typing import Any
 import pytest
 
 from app.schemas import BranchInstance, DetectedStack, ServiceSpec
+from app.services import builder as builder_mod
 from app.services.builder import (
     BRANCHBOX_FAST_PREVIEW_MARKER,
     BuildError,
     apply_fast_preview_node_guards,
+    build_polyglot_image,
     compute_capped_node_heap_mb,
     inject_nextjs_fast_preview_guard,
     patch_nixpacks_dockerfile_for_heal,
+    prepare_polyglot_artifacts,
     strip_tsc_build_prefix,
 )
+from app.services.detector import detect_stack
 from app.services.diagnostics import analyze_failure, classify_failure
+from app.services.error_classifier import classify_build_error
+from app.services.health_prober import PolyglotStartupError
+from app.templates.bb_prune_supervisor import prune_supervisor_conf
 
 
 def test_diagnostics_classifies_typescript_error_before_dependency_failed() -> None:
@@ -619,3 +626,163 @@ async def test_cache_coordinator_rejects_mismatched_mode_and_health_prober_accep
     assert len(health_res) == 1
     assert health_res[0].state == "RUNNING"
     assert health_res[0].http_ok is True
+
+
+def test_polyglot_prunes_failed_optional_c_binary_and_fails_when_c_only(tmp_path: Path) -> None:
+    # 1. Mixed polyglot: optional C binary fails -> removed from supervisord.conf while web service stays
+    mixed_dir = tmp_path / "mixed_polyglot"
+    mixed_dir.mkdir()
+    (mixed_dir / "package.json").write_text(
+        json.dumps({"name": "web", "scripts": {"start": "node server.js"}}),
+        encoding="utf-8",
+    )
+    mixed_stack = DetectedStack(
+        mode="polyglot_supervisor",
+        has_node=True,
+        has_c=True,
+        services=[
+            ServiceSpec(
+                name="telemetry",
+                cmd="/app/bin/telemetry",
+                build_cmd="mkdir -p /app/bin && gcc -O2 telemetry.c -o /app/bin/telemetry",
+                cwd="/app",
+                priority=20,
+                kind="c_binary",
+            ),
+            ServiceSpec(
+                name="web",
+                cmd="npm start",
+                cwd="/app",
+                port=3000,
+                priority=40,
+                is_primary_web=True,
+                kind="node_web",
+            ),
+        ],
+    )
+    prepare_polyglot_artifacts(mixed_dir, mixed_stack)
+    df_text = (mixed_dir / ".branchbox" / "Dockerfile").read_text(encoding="utf-8")
+    assert "/tmp/.bb_failed_c_services" in df_text
+    assert "bb_prune_supervisor.py" in df_text
+    assert (mixed_dir / ".branchbox" / "bb_prune_supervisor.py").is_file()
+
+    conf_copy = tmp_path / "branchbox.conf"
+    conf_copy.write_text((mixed_dir / ".branchbox" / "branchbox.conf").read_text(encoding="utf-8"), encoding="utf-8")
+    kept, removed = prune_supervisor_conf(
+        conf_copy,
+        failed_services={"telemetry"},
+        c_service_names={"telemetry"},
+        non_c_runnable_count=1,
+        root_fs=tmp_path / "empty_rootfs",
+    )
+    assert kept == ["web"]
+    assert removed == ["telemetry"]
+    pruned_text = conf_copy.read_text(encoding="utf-8")
+    assert "[program:web]" in pruned_text
+    assert "[program:telemetry]" not in pruned_text
+
+    # 2. C-only repo: missing /app/bin binaries or all C services failed -> fail fast in build
+    c_only_dir = tmp_path / "c_only"
+    c_only_dir.mkdir()
+    c_only_stack = DetectedStack(
+        mode="polyglot_supervisor",
+        has_c=True,
+        services=[
+            ServiceSpec(
+                name="magick",
+                cmd="/app/bin/magick",
+                build_cmd="mkdir -p /app/bin && gcc -O2 magick.c -o /app/bin/magick",
+                cwd="/app",
+                priority=20,
+                kind="c_binary",
+            ),
+            ServiceSpec(
+                name="validate",
+                cmd="/app/bin/validate",
+                build_cmd="mkdir -p /app/bin && gcc -O2 validate.c -o /app/bin/validate",
+                cwd="/app",
+                priority=20,
+                kind="c_binary",
+            ),
+        ],
+    )
+    prepare_polyglot_artifacts(c_only_dir, c_only_stack)
+    c_only_conf = tmp_path / "c_only_branchbox.conf"
+    c_only_conf.write_text(
+        (c_only_dir / ".branchbox" / "branchbox.conf").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="no runnable web server found"):
+        prune_supervisor_conf(
+            c_only_conf,
+            failed_services={"magick", "validate"},
+            c_service_names={"magick", "validate"},
+            non_c_runnable_count=0,
+            root_fs=tmp_path / "empty_rootfs",
+        )
+
+
+@pytest.mark.asyncio
+async def test_autotools_and_cmake_c_library_repos_fail_fast_at_build_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = False
+
+    async def _fail_if_called(**_kwargs: Any) -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(builder_mod, "_build_with_buildx", _fail_if_called)
+
+    # Simulated ImageMagick Autotools C library repo with a C main CLI tool, no web framework/Dockerfile/compose
+    im_dir = tmp_path / "ImageMagick"
+    (im_dir / "utilities").mkdir(parents=True)
+    (im_dir / "configure.ac").write_text("AC_INIT([ImageMagick],[7.1])\n", encoding="utf-8")
+    (im_dir / "Makefile.am").write_text("bin_PROGRAMS = magick\n", encoding="utf-8")
+    (im_dir / "utilities" / "magick.c").write_text("int main(int argc, char **argv) { return 0; }\n", encoding="utf-8")
+
+    stack = detect_stack(im_dir)
+    assert stack.mode == "polyglot_supervisor"
+
+    async def _noop_cb(_msg: str) -> None:
+        return None
+
+    with pytest.raises(BuildError, match="C/C\\+\\+ library or CLI repo detected") as exc_info:
+        await build_polyglot_image(
+            clone_dir=im_dir,
+            image_name="img-magick:test",
+            stack=stack,
+            build_args={},
+            docker_buildkit=True,
+            log_cb=_noop_cb,
+        )
+    assert called is False
+    assert exc_info.value.error_code == "unsupported_stack"
+
+    diag = classify_failure(exc_info.value, failing_stage="build")
+    assert diag.error_code == "unsupported_stack"
+    assert diag.failing_stage == "build"
+    assert diag.code == "c_library_unsupported"
+
+
+def test_error_classifier_and_diagnostics_handle_missing_app_bin_exit_127() -> None:
+    logs = [
+        "[magick] /bin/bash: line 1: /app/bin/magick: No such file or directory",
+        "2026-12-13 15:30:01,210 INFO exited: magick (exit status 127; not expected)",
+        "health check timed out after 120s waiting on container",
+    ]
+    cls = classify_build_error("\n".join(logs))
+    assert cls["code"] == "missing_compiled_binary"
+    assert "healthcheck" not in cls["fix"].lower()
+
+    detail = classify_failure(
+        PolyglotStartupError("Timed out after 120s waiting for polyglot service to listen on port 3000"),
+        failing_stage="health_probe",
+        logs=logs,
+    )
+    assert detail.error_code == "missing_compiled_binary"
+    assert detail.code == "missing_compiled_binary"
+    assert detail.retryable_with_overrides is False
+    assert "healthcheck" not in detail.suggested_action.lower()
+    assert "timeout" not in detail.suggested_action.lower()

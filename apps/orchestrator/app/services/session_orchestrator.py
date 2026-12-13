@@ -183,6 +183,8 @@ def _is_non_nixpacks_fixable_error(exc: BaseException) -> bool:
             "modulenotfounderror",
             "cannot find package",
             "failed to compile",
+            "c/c++ library or cli repo detected",
+            "no runnable web server found",
         )
     )
 
@@ -1593,6 +1595,10 @@ class SessionOrchestrator:
     ) -> None:
         await sys_log(f"[branchbox] Stage: building {stack.mode} image {img_name}")
         effective_heal = heal_opts or BuildHealOptions()
+        if stack.mode in {"polyglot_supervisor", "nixpacks", "recipe"}:
+            from app.services.builder import validate_polyglot_runnable_target
+
+            validate_polyglot_runnable_target(clone_dir, stack)
 
         if stack.mode == "polyglot_supervisor":
             await self._run_with_prewarmed_fallback(
@@ -1879,7 +1885,11 @@ class SessionOrchestrator:
                     return stack
                 except BuildError as exc:
                     primary_error = exc
-            failure = BuildError(str(primary_error), error_tail=attempt_tail or primary_error.error_tail)
+            failure = BuildError(
+                str(primary_error),
+                error_tail=attempt_tail or primary_error.error_tail,
+                error_code=getattr(primary_error, "error_code", None),
+            )
             if _is_non_nixpacks_fixable_error(failure):
                 raise failure
             if stack.mode not in {"standard", "recipe", "polyglot_supervisor"}:
@@ -2142,9 +2152,16 @@ class SessionOrchestrator:
                             primary_exc = fast_fb_exc
 
             skip_nixpacks = (
-                stack.mode in {"recipe", "standard"}
-                and _is_non_nixpacks_fixable_error(primary_exc)
-                and (stack.source != "heuristic" or stack.mode == "recipe" or bool(stack.services and stack.services[0].cmd))
+                (
+                    stack.mode in {"recipe", "standard"}
+                    and _is_non_nixpacks_fixable_error(primary_exc)
+                    and (stack.source != "heuristic" or stack.mode == "recipe" or bool(stack.services and stack.services[0].cmd))
+                )
+                or (
+                    stack.mode == "polyglot_supervisor"
+                    and getattr(primary_exc, "error_code", None) == "unsupported_stack"
+                    and _is_non_nixpacks_fixable_error(primary_exc)
+                )
             )
             if stack.mode in {"standard", "recipe", "polyglot_supervisor"} and skip_nixpacks:
                 await sys_log(f"[{stack.mode}] Build failed with a concrete dependency, compile, or disk error.")

@@ -64,9 +64,86 @@ _JINJA_ENV = Environment(
 class BuildError(RuntimeError):
     """Raised when git clone, Railpack, or recipe Docker build fails."""
 
-    def __init__(self, message: str, *, error_tail: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_tail: Sequence[str] = (),
+        error_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_tail = tuple(str(line) for line in error_tail if str(line).strip())
+        self.error_code = error_code
+
+
+C_LIBRARY_UNSUPPORTED_ERROR = "C/C++ library or CLI repo detected\u2014no runnable web server found"
+_AUTOTOOLS_CMAKE_MARKERS = ("configure.ac", "configure.in", "CMakeLists.txt", "Makefile.am", "meson.build")
+_COMPOSE_MARKERS = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+_C_CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp"}
+
+
+def _has_c_or_cpp_sources(repo_dir: Path, max_depth: int = 2) -> bool:
+    base_parts = len(repo_dir.parts)
+    for root, dirs, filenames in os.walk(repo_dir):
+        rel_depth = len(Path(root).parts) - base_parts
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in {"node_modules", "dist", "build"}]
+        if rel_depth > max_depth:
+            dirs[:] = []
+            continue
+        for fname in filenames:
+            if Path(fname).suffix.lower() in _C_CPP_SUFFIXES:
+                return True
+    return False
+
+
+def _has_autotools_or_cmake_marker(repo_dir: Path, max_depth: int = 2) -> bool:
+    base_parts = len(repo_dir.parts)
+    for root, dirs, filenames in os.walk(repo_dir):
+        rel_depth = len(Path(root).parts) - base_parts
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in {"node_modules", "dist", "build"}]
+        if rel_depth > max_depth:
+            dirs[:] = []
+            continue
+        if any(marker in filenames for marker in _AUTOTOOLS_CMAKE_MARKERS):
+            return True
+    return False
+
+
+def is_unrunnable_c_library_repo(clone_dir: Path, stack: DetectedStack) -> bool:
+    """Return True for Autotools/CMake C/C++ libraries lacking any web server, Dockerfile, or compose file."""
+    if stack.source in {"branchbox_yml", "compose", "dockerfile", "static_html"} or stack.has_compose_file:
+        return False
+    if any((clone_dir / f).is_file() for f in ("Dockerfile", "dockerfile", ".branchbox.yml", ".branchbox.yaml")):
+        return False
+    if any((clone_dir / f).is_file() for f in _COMPOSE_MARKERS):
+        return False
+    if (
+        stack.has_node
+        or stack.has_python
+        or stack.has_go
+        or stack.has_rust
+        or stack.has_mosquitto
+    ):
+        return False
+    if any(
+        lang.strip().lower() in {"node", "node.js", "python", "go", "rust", "ruby", "php", "java", "c#", "elixir", "deno", "bun", "scala", "dart"}
+        for lang in stack.languages
+    ):
+        return False
+    if any(
+        s.kind != "c_binary" or (s.port is not None and s.is_primary_web)
+        for s in stack.services
+    ):
+        return False
+    if not _has_autotools_or_cmake_marker(clone_dir):
+        return False
+    return bool(stack.has_c or _has_c_or_cpp_sources(clone_dir))
+
+
+def validate_polyglot_runnable_target(clone_dir: Path, stack: DetectedStack) -> None:
+    """Fail fast during build stage for non-web C/C++ libraries instead of booting an empty /app/bin container."""
+    if is_unrunnable_c_library_repo(clone_dir, stack):
+        raise BuildError(C_LIBRARY_UNSUPPORTED_ERROR, error_code="unsupported_stack")
 
 
 @dataclass
@@ -748,6 +825,11 @@ def _write_entrypoint_script(meta_dir: Path) -> Path:
         cred_dst = meta_dir / "git-credential-branchbox"
         cred_dst.write_text(cred_src.read_text(encoding="utf-8"), encoding="utf-8")
         os.chmod(cred_dst, 0o755)  # noqa: S103 - executable by non-root sandbox UIDs
+    prune_src = TEMPLATES_DIR / "bb_prune_supervisor.py"
+    if prune_src.is_file():
+        prune_dst = meta_dir / "bb_prune_supervisor.py"
+        prune_dst.write_text(prune_src.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(prune_dst, 0o644)
     return entry_path
 
 
@@ -1896,6 +1978,7 @@ async def build_fast_standard_image(
     static_export_only: bool = False,
     static_dest_dir: Path | None = None,
 ) -> None:
+    validate_polyglot_runnable_target(clone_dir, stack)
     clean_cache_id = _sanitize_project_cache_id(project_cache_id)
     prewarmed_base = await _resolve_worker_prewarmed_base(
         stack=stack,
@@ -2153,6 +2236,7 @@ async def build_polyglot_image(
     static_export_only: bool = False,
     static_dest_dir: Path | None = None,
 ) -> None:
+    validate_polyglot_runnable_target(clone_dir, stack)
     clean_cache_id = _sanitize_project_cache_id(project_cache_id)
     prewarmed_base = await _resolve_worker_prewarmed_base(
         stack=stack,
@@ -2415,6 +2499,7 @@ async def build_recipe_image(
     static_export_only: bool = False,
     static_dest_dir: Path | None = None,
 ) -> None:
+    validate_polyglot_runnable_target(clone_dir, stack)
     clean_cache_id = _sanitize_project_cache_id(project_cache_id)
     is_python_recipe = stack.has_python and not stack.has_go and not stack.has_rust and "Dart" not in stack.languages
     prewarmed_base: str | None = None
