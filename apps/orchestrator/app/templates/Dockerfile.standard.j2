@@ -28,6 +28,12 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
     (command -v uv >/dev/null 2>&1 || pip install uv)
 COPY .branchbox/bb_pip_install.py /tmp/bb_pip_install.py
 
+{% if stack.install_cmd %}
+COPY . /app
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
+    cd {{ "/app" if stack.root_subdir == "." else "/app/" + stack.root_subdir }} && ({{ stack.install_cmd }})
+{% else %}
 {% for req_file in stack.python_requirements_files %}
 COPY {{ req_file }} /app/{{ req_file }}
 RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
@@ -52,6 +58,7 @@ RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
 RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
     --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
     python3 /tmp/bb_pip_install.py --pkgs {{ stack.inferred_python_packages | join(" ") }}
+{% endif %}
 {% endif %}
 {% endif %}
 
@@ -92,7 +99,7 @@ ENV BRANCHBOX_SUBDIR={{ stack.root_subdir }}
 WORKDIR /app/{{ stack.root_subdir }}
 {% endif %}
 {% if unify_workspace %}
-RUN mkdir -p /workspace && rm -rf /opt/branchbox-app && if [ -d /app ] && [ ! -L /app ]; then mv /app /opt/branchbox-app && ln -s /workspace /app; fi
+RUN mkdir -p /workspace && rm -rf /opt/branchbox-app && if [ -d /app ] && [ ! -L /app ]; then mv /app /opt/branchbox-app && ln -s /workspace /app; fi && ln -s /opt/branchbox-app /seed
 {% endif %}
 EXPOSE {{ primary_port }}
 LABEL branchbox.mode="standard"
@@ -103,10 +110,10 @@ CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/bash", "-c", {{ start_cmd_json }
 {% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
 {% set node_prefix = "" if stack.node_workdir == "." else stack.node_workdir + "/" %}
 {% if render_mode == "app_from_deps" and deps_base_ref %}
-FROM {{ deps_base_ref }}
+FROM {{ deps_base_ref }}{% if stack.static_spa_output_dir and not unify_workspace %} AS bb-builder{% endif %}
 WORKDIR /app
 {% else %}
-FROM {{ prewarmed_base or "node:22-bookworm-slim" }}
+FROM {{ prewarmed_base or "node:22-bookworm-slim" }}{% if stack.static_spa_output_dir and render_mode != "deps_only" and not unify_workspace %} AS bb-builder{% endif %}
 
 ENV NEXT_TELEMETRY_DISABLED=1 \
     NPM_CONFIG_AUDIT=false \
@@ -147,7 +154,13 @@ COPY {{ node_prefix }}package.json {{ node_prefix }}package-lock.json* {{ node_p
 COPY {{ node_prefix }}package.json {{ install_dir }}/
 {% endif %}
 
-{% if stack.node_package_manager == "pnpm" %}
+{% if stack.install_cmd %}
+COPY . /app
+RUN --mount=type=cache,id=bb-pnpm,target=/root/.local/share/pnpm/store \
+    --mount=type=cache,id=bb-yarn,target=/usr/local/share/.cache/yarn \
+    --mount=type=cache,id=bb-npm,target=/root/.npm \
+    mkdir -p {{ install_dir }} && cd {{ install_dir }} && ({{ stack.install_cmd }})
+{% elif stack.node_package_manager == "pnpm" %}
 RUN --mount=type=cache,id=bb-pnpm,target=/root/.local/share/pnpm/store \
     mkdir -p {{ install_dir }} && cd {{ install_dir }} && if [ -f package.json ]; then \
         {% if relaxed_node_install %}
@@ -210,10 +223,11 @@ RUN if [ -f /tmp/.bb_node_ignored_scripts ]; then \
 RUN cd {{ node_dir }} && ({{ stack.setup_cmd }})
 {% endif %}
 {% if build_cmd %}
+COPY .branchbox/bb_node_build.mjs /opt/branchbox/bb_node_build.mjs
 RUN --mount=type=cache,id=bb-next-{{ project_cache_id or "cache" }},target={{ node_dir }}/.next/cache \
     --mount=type=cache,id=bb-turbo-{{ project_cache_id or "cache" }},target={{ install_dir }}/.turbo \
-    --mount=type=cache,id=bb-vite-{{ project_cache_id or "cache" }},target={{ node_dir }}/node_modules/.vite \
-    cd {{ node_dir }} && ({{ build_cmd }})
+    node /opt/branchbox/bb_node_build.mjs --dir "{{ node_dir }}" --cmd {{ build_cmd | tojson }}{% if stack.preview_mode == "production" %} --strict{% endif %}{% if allow_next_ts_fallback %} --allow-ts-fallback{% endif %}
+
 {% elif stack.preview_mode != "fast" and (stack.node_has_build_script or (stack.node_is_monorepo and stack.node_root_has_build_script)) %}
 {% set node_build_cmd = "pnpm run build" if stack.node_package_manager == "pnpm" else ("yarn build" if stack.node_package_manager == "yarn" else "npm run build") %}
 COPY .branchbox/bb_node_build.mjs /opt/branchbox/bb_node_build.mjs
@@ -252,11 +266,80 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     pnpm_config_manage_package_manager_versions=false \
     npm_config_manage_package_manager_versions=false
 {% if unify_workspace %}
-RUN mkdir -p /workspace && rm -rf /opt/branchbox-app && if [ -d /app ] && [ ! -L /app ]; then mv /app /opt/branchbox-app && ln -s /workspace /app; fi
+RUN mkdir -p /workspace && rm -rf /opt/branchbox-app && if [ -d /app ] && [ ! -L /app ]; then mv /app /opt/branchbox-app && ln -s /workspace /app; fi && ln -s /opt/branchbox-app /seed
 {% endif %}
 WORKDIR {{ node_dir }}
 EXPOSE {{ primary_port }}
+{% if stack.static_spa_output_dir and not unify_workspace %}
+RUN rm -rf /tmp/bb-spa-dist && mkdir -p /tmp/bb-spa-dist \
+    && SPA_SRC="" \
+    && for cand in "{{ node_dir }}/{{ stack.static_spa_output_dir }}"; do \
+         if [ -d "$cand" ] && [ -n "$(ls -A "$cand" 2>/dev/null)" ]; then SPA_SRC="$cand"; break; fi; \
+       done \
+    && if [ -z "$SPA_SRC" ]; then echo "Static SPA build output directory '{{ stack.static_spa_output_dir }}' not found." >&2; exit 1; fi \
+    && cp -a "$SPA_SRC/." /tmp/bb-spa-dist/
+
+{% if static_export_only %}
+FROM scratch
+COPY --from=bb-builder /tmp/bb-spa-dist/ /
+{% else %}
+FROM nginx:1.27-alpine
+
+RUN rm -f /etc/nginx/conf.d/*.conf \
+    && mkdir -p /tmp/nginx_client_temp /tmp/nginx_proxy_temp /tmp/nginx_fastcgi_temp /tmp/nginx_uwsgi_temp /tmp/nginx_scgi_temp /usr/share/nginx/html \
+    && chown -R nginx:nginx /tmp /usr/share/nginx/html /var/cache/nginx /var/log/nginx
+
+COPY --from=bb-builder /tmp/bb-spa-dist /usr/share/nginx/html
+
+RUN cat <<'EOF' > /etc/nginx/nginx.conf
+worker_processes auto;
+pid /tmp/nginx.pid;
+error_log /dev/stderr notice;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    access_log /dev/stdout;
+    sendfile on;
+    keepalive_timeout 65;
+
+    client_body_temp_path /tmp/nginx_client_temp;
+    proxy_temp_path /tmp/nginx_proxy_temp;
+    fastcgi_temp_path /tmp/nginx_fastcgi_temp;
+    uwsgi_temp_path /tmp/nginx_uwsgi_temp;
+    scgi_temp_path /tmp/nginx_scgi_temp;
+
+    server {
+        listen {{ primary_port }};
+        server_name _;
+        root /usr/share/nginx/html;
+        index index.html;
+
+        location /assets/ {
+            expires 1y;
+            add_header Cache-Control "public, immutable";
+            try_files $uri =404;
+        }
+
+        location / {
+            try_files $uri $uri/ /index.html;
+        }
+    }
+}
+EOF
+
+USER nginx
+EXPOSE {{ primary_port }}
+LABEL branchbox.mode="static-spa"
+CMD ["nginx", "-g", "daemon off;"]
+{% endif %}
+{% else %}
 LABEL branchbox.mode="standard"
 CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/sh", "-c", {{ start_cmd_json }}]
+{% endif %}
 {% endif %}
 {% endif %}

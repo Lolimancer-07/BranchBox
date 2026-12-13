@@ -137,6 +137,8 @@ function SessionWorkspaceView({
   const router = useRouter();
   const sessionId = params.id;
   const projectQueryId = searchParams.get("project");
+  const ideFile = searchParams.get("file") || undefined;
+  const ideLine = searchParams.get("line") ? parseInt(searchParams.get("line") || "0", 10) : undefined;
 
   const {
     session,
@@ -212,7 +214,10 @@ function SessionWorkspaceView({
     handleWakeProject,
     handleSleepProject,
     handleSaveAsPersistentProject,
-  } = useSessionWorkspace(sessionId, { projectId: projectQueryId });
+  } = useSessionWorkspace(
+    sessionId,
+    { projectId: projectQueryId, ideFile, ideLine }
+  );
 
   useEffect(() => {
     mark("workspace-mount");
@@ -593,6 +598,8 @@ function SessionWorkspaceView({
               onFileSaved={() => void refreshGitStatus()}
               onWakeProject={handleWakeProject}
               isWakingProject={isWakingProject}
+              ideFile={ideFile}
+              ideLine={ideLine}
             />
           ) : activeProjectId && session.instances.length === 1 && ideMode === "split" ? (
             <ResizableSplit
@@ -607,6 +614,8 @@ function SessionWorkspaceView({
                   onFileSaved={() => void refreshGitStatus()}
                   onWakeProject={handleWakeProject}
                   isWakingProject={isWakingProject}
+                  ideFile={ideFile}
+                  ideLine={ideLine}
                 />
               }
               second={

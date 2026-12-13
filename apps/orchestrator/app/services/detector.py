@@ -36,6 +36,7 @@ from app.services.detectors.capabilities import (
     SKIP_PYTHON_PREFIXES,
     SKIP_PYTHON_SUFFIXES,
     _build_language_badges,
+    _read_package_json_safe,
     _read_text_safe,
     _RepoCapabilities,
     _scan_repo_capabilities,
@@ -323,6 +324,32 @@ def _finalize_stack(
         elif caps.has_pyproject:
             effective_source = "pyproject"
 
+    static_spa_out: str | None = None
+    if effective_preview_mode == "production" and mode == "standard" and caps.node_spa_output_dir:
+        static_spa_out = caps.node_spa_output_dir
+
+    detected_fw = "static" if mode == "static_html" else (
+        "nextjs" if "next" in caps.node_deps
+        else "vite" if "vite" in caps.node_deps
+        else "react-scripts" if "react-scripts" in caps.node_deps
+        else "astro" if "astro" in caps.node_deps
+        else "node" if caps.has_node
+        else "python" if caps.has_python
+        else "dockerfile" if mode == "native_dockerfile"
+        else "generic"
+    )
+    from app.services.preflight_scanner import classify_service_type
+    inferred_service_type = classify_service_type(
+        framework=detected_fw,
+        has_dockerfile=(mode == "native_dockerfile"),
+        node_deps=caps.node_deps,
+        python_deps=caps.python_deps,
+        next_config_text=caps.next_config_text,
+        has_astro_ssr=caps.has_astro_ssr,
+    )
+    if mode == "static_html":
+        inferred_service_type = "static"
+
     return DetectedStack(
         mode=mode,
         resource_profile=resource_profile,
@@ -341,6 +368,10 @@ def _finalize_stack(
         node_is_monorepo=caps.node_is_monorepo,
         node_has_build_script=caps.node_has_build,
         node_root_has_build_script=caps.node_root_has_build,
+        output_dir=static_spa_out,
+        static_spa_output_dir=static_spa_out,
+        service_type=inferred_service_type,
+        uses_sqlite=caps.uses_sqlite,
         preview_mode=effective_preview_mode,
         python_tool=caps.python_tool,
         python_version_hint=caps.python_version_hint,
@@ -1011,6 +1042,8 @@ def _detect_primary_node_service(
     bin_path = 'PATH="./node_modules/.bin:../node_modules/.bin:../../node_modules/.bin:$PATH"; '
 
     if "next" in deps and (not start_script or "next" in start_script):
+        if caps.next_config_text and re.search(r"""output\s*:\s*["']export["']""", caps.next_config_text):
+            caps.node_spa_output_dir = "out"
         next_bin = (
             f"{bin_path}"
             'NEXT_CMD=$(command -v next || true); '
@@ -1035,6 +1068,9 @@ def _detect_primary_node_service(
             "HOSTNAME": "0.0.0.0",
         }
     elif "vite" in deps and (not start_script or "vite" in start_script):
+        if not any(ssr in deps for ssr in ("express", "fastify", "hono", "koa", "@nestjs/core")):
+            build_script_str = str(scripts.get("build") or "")
+            caps.node_spa_output_dir = "build" if "--outDir build" in build_script_str else "dist"
         cmd = (
             f"{bin_path}"
             'VITE_CMD=$(command -v vite || true); '
@@ -1088,6 +1124,9 @@ def _detect_primary_node_service(
             "HOSTNAME": "0.0.0.0",
         }
     elif "astro" in deps and (not start_script or "astro" in start_script):
+        ssr_adapters = ("@astrojs/node", "@astrojs/vercel", "@astrojs/cloudflare", "@astrojs/netlify")
+        if not any(ad in deps for ad in ssr_adapters):
+            caps.node_spa_output_dir = "dist"
         cmd = (
             f"{bin_path}"
             'ASTRO_CMD=$(command -v astro || true); '
@@ -1104,6 +1143,15 @@ def _detect_primary_node_service(
             "HOST": "0.0.0.0",
             "HOSTNAME": "0.0.0.0",
         }
+    elif "react-scripts" in deps:
+        caps.node_spa_output_dir = "build"
+        cmd = f"{bin_path}BROWSER=none HOST=0.0.0.0 PORT=3000 {exec_prefix}react-scripts start"
+        node_env = {
+            "PORT": "3000",
+            "HOST": "0.0.0.0",
+            "HOSTNAME": "0.0.0.0",
+            "BROWSER": "none",
+        }
     elif "start" in scripts:
         if caps.node_pm == "pnpm":
             cmd = "pnpm start"
@@ -1119,13 +1167,17 @@ def _detect_primary_node_service(
         }
     else:
         dev_script = str(scripts.get("dev") or "")
-        uses_host_port_cli = "vite" in deps or "astro" in deps or "vite" in dev_script or "astro" in dev_script
-        if caps.node_pm == "pnpm":
-            cmd = "pnpm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "pnpm run dev"
-        elif caps.node_pm == "yarn":
-            cmd = "yarn dev --host 0.0.0.0 --port 3000" if uses_host_port_cli else "yarn dev"
+        main_entry = pkg_data.get("main") if isinstance(pkg_data.get("main"), str) else ""
+        if "dev" not in scripts and main_entry.strip():
+            cmd = f"node {main_entry.strip()}"
         else:
-            cmd = "npm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "npm run dev"
+            uses_host_port_cli = "vite" in deps or "astro" in deps or "vite" in dev_script or "astro" in dev_script
+            if caps.node_pm == "pnpm":
+                cmd = "pnpm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "pnpm run dev"
+            elif caps.node_pm == "yarn":
+                cmd = "yarn dev --host 0.0.0.0 --port 3000" if uses_host_port_cli else "yarn dev"
+            else:
+                cmd = "npm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "npm run dev"
         node_env = {
             "PORT": "3000",
             "HOST": "0.0.0.0",
@@ -1295,6 +1347,11 @@ def _detect_heuristic(
                 "web.run_app(",
                 "IOLoop",
                 "execute_from_command_line",
+                "bot.run(",
+                "client.run(",
+                "run_polling(",
+                "start_polling(",
+                "Celery(",
             )
         )
         known_daemon_name = f.stem in {
@@ -1305,6 +1362,7 @@ def _detect_heuristic(
             "main",
             "server",
             "worker",
+            "bot",
             "api",
             "wsgi",
             "asgi",
@@ -1851,6 +1909,28 @@ def _apply_session_overrides(
         use_workspace = compute_repo_source_size_mb(repo_dir) < 64.0
 
     primary_port_resolved = next((s.port for s in services if s.is_primary_web and s.port), primary_web_port)
+    static_spa_out: str | None = None
+    eff_service_type = overrides.service_type or stack.service_type
+    if effective_preview_mode == "production" and mode == "standard" and not overrides.start_cmd:
+        preset = (overrides.framework_preset or "").strip().lower()
+        if eff_service_type == "static":
+            default_out = "out" if preset == "nextjs" else ("build" if preset == "cra" else ("." if preset == "static" else "dist"))
+            static_spa_out = overrides.output_dir or stack.static_spa_output_dir or stack.output_dir or default_out
+        elif overrides.service_type == "web":
+            static_spa_out = None
+        elif preset in {"vite", "cra", "astro", "static"}:
+            static_spa_out = overrides.output_dir or ("build" if preset == "cra" else "dist")
+        elif preset in {"nextjs", "sveltekit", "nuxt", "node", "fastapi", "flask", "django", "streamlit", "python", "dockerfile"}:
+            static_spa_out = None
+        elif overrides.output_dir and overrides.output_dir not in {".next", ".output"} and stack.has_node:
+            static_spa_out = overrides.output_dir
+        else:
+            static_spa_out = stack.static_spa_output_dir or (
+                overrides.output_dir if overrides.output_dir and stack.static_spa_output_dir else stack.static_spa_output_dir
+            )
+            if overrides.output_dir and static_spa_out is not None:
+                static_spa_out = overrides.output_dir
+
     return stack.model_copy(
         update={
             "mode": mode,
@@ -1865,8 +1945,17 @@ def _apply_session_overrides(
             "primary_web_port": primary_port_resolved,
             "apt_pkgs": merged_apt,
             "setup_cmd": overrides.setup_cmd or stack.setup_cmd,
+            "install_cmd": overrides.install_cmd or stack.install_cmd,
             "migrate_cmd": overrides.migrate_cmd or stack.migrate_cmd,
             "seed_cmd": overrides.seed_cmd or stack.seed_cmd,
+            "output_dir": overrides.output_dir or stack.output_dir,
+            "static_spa_output_dir": static_spa_out,
+            "service_type": eff_service_type,
+            "strip_amd64_platform": (
+                overrides.strip_amd64_platform
+                if overrides.strip_amd64_platform is not None
+                else stack.strip_amd64_platform
+            ),
             "declared_backing_services": merged_backing,
             "healthcheck": overrides.healthcheck or stack.healthcheck,
             "startup_timeout_seconds": overrides.startup_timeout_seconds or stack.startup_timeout_seconds,
@@ -2099,13 +2188,19 @@ def detect_stack(
             if stack.static_root == "."
             else f"{norm_subdir}/{stack.static_root}"
         )
+        root_pkg = _read_package_json_safe(repo_dir / "package.json")
+        workspace_root = (repo_dir / "pnpm-workspace.yaml").is_file() or bool(root_pkg.get("workspaces"))
         stack = stack.model_copy(
             update={
+                "python_requirements_files": [f"{norm_subdir}/{p}" for p in stack.python_requirements_files],
+                "python_editable_packages": [f"{norm_subdir}/{p}" for p in stack.python_editable_packages],
                 "root_subdir": norm_subdir,
                 "dockerfile_path": df_rel,
                 "static_root": st_root,
                 "node_workdir": norm_subdir if stack.node_workdir == "." else f"{norm_subdir}/{stack.node_workdir}",
-                "node_install_dir": norm_subdir if stack.node_install_dir == "." else f"{norm_subdir}/{stack.node_install_dir}",
+                "node_install_dir": "." if workspace_root and stack.has_node else (norm_subdir if stack.node_install_dir == "." else f"{norm_subdir}/{stack.node_install_dir}"),
+                "node_is_monorepo": workspace_root or stack.node_is_monorepo,
+                "node_package_manager": "pnpm" if workspace_root and (repo_dir / "pnpm-lock.yaml").exists() else ("yarn" if workspace_root and (repo_dir / "yarn.lock").exists() else stack.node_package_manager),
                 "services": rewritten_svcs,
             }
         )

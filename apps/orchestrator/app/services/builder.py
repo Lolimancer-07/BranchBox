@@ -21,6 +21,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from app.schemas import DetectedStack
 from app.services.git_provider import git_auth_header_args
+from app.services.preflight_scanner import strip_dockerfile_amd64_platform
 from app.services.security_policy import kill_process_group
 
 PREWARMED_BASE_POLYGLOT = "branchbox-base-polyglot:latest"
@@ -61,7 +62,7 @@ _JINJA_ENV = Environment(
 
 
 class BuildError(RuntimeError):
-    """Raised when git clone, Nixpacks, or polyglot Docker build fails."""
+    """Raised when git clone, Railpack, or recipe Docker build fails."""
 
     def __init__(self, message: str, *, error_tail: Sequence[str] = ()) -> None:
         super().__init__(message)
@@ -534,25 +535,11 @@ async def shallow_clone_repo(
 
 
 async def inspect_nixpacks_plan(clone_dir: Path) -> dict:
-    """Return parsed JSON output of `nixpacks plan <clone_dir>`, or {} on failure."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "nixpacks",
-            "plan",
-            str(clone_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
-        if proc.returncode != 0:
-            return {}
-        parsed = json.loads(stdout_bytes.decode("utf-8", errors="replace") or "{}")
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
+    # Legacy API retained for stored preview plans; planning now runs in the worker.
+    return {}
 
 
-async def build_with_nixpacks(
+async def build_with_railpack(
     clone_dir: Path,
     image_name: str,
     docker_buildkit: bool,
@@ -573,143 +560,32 @@ async def build_with_nixpacks(
     node_max_old_space_mb: int | None = None,
     exclude_vcs_context: bool = True,
 ) -> None:
+    """Plan and build through the isolated Railpack worker; secrets never become build args."""
+    if not build_worker_url.strip():
+        raise BuildError("Railpack requires BUILD_WORKER_URL; configure the isolated build worker.")
     if not exclude_vcs_context:
         await asyncio.to_thread(scrub_git_config_credentials, clone_dir)
-    dockerignore_state = await asyncio.to_thread(_snapshot_dockerignore_state, clone_dir)
+    state = await asyncio.to_thread(_snapshot_dockerignore_state, clone_dir)
     await asyncio.to_thread(_ensure_fast_dockerignore, clone_dir, exclude_vcs=exclude_vcs_context)
     await asyncio.to_thread(_scrub_env_files, clone_dir)
-
     try:
-        if build_worker_url.strip():
-            await log_cb(f"[nixpacks] Delegating isolated build '{image_name}' to build-worker")
-            await _build_via_worker(
-                clone_dir=clone_dir,
-                dockerfile_path=clone_dir / "Dockerfile",
-                image_name=image_name,
-                mode="nixpacks",
-                build_worker_url=build_worker_url,
-                build_worker_token=build_worker_token,
-                log_cb=log_cb,
-                timeout_seconds=timeout_seconds,
-                nix_start_cmd=start_cmd,
-                nix_build_cmd=build_cmd,
-                nix_pkgs=pkgs,
-                build_secrets=build_secrets,
-                cache_registry=cache_registry,
-                cache_key=cache_key,
-                telemetry_out=telemetry_out,
-                relaxed_node_install=relaxed_node_install,
-                node_max_old_space_mb=node_max_old_space_mb,
-                include_vcs=not exclude_vcs_context,
-            )
-            await log_cb(f"[nixpacks] Image '{image_name}' built successfully")
-            return
-    finally:
-        if build_worker_url.strip():
-            await asyncio.to_thread(_restore_dockerignore_state, clone_dir, dockerignore_state)
-
-    try:
-        if require_build_worker:
-            raise BuildError(
-                "Isolated build worker is required by security policy (REQUIRE_BUILD_WORKER=true) "
-                "but BUILD_WORKER_URL is not configured."
-            )
-
-        env = os.environ.copy()
-        env["DOCKER_BUILDKIT"] = "1" if docker_buildkit else "0"
-        env["BUILDKIT_PROGRESS"] = "plain"
-
-        if relaxed_node_install or node_max_old_space_mb is not None:
-            out_cmd = [
-                "nixpacks",
-                "build",
-                str(clone_dir),
-                "--out",
-                str(clone_dir),
-                "--env",
-                "PORT=3000",
-                "--env",
-                "PYTHONDONTWRITEBYTECODE=1",
-            ]
-            if node_max_old_space_mb is not None:
-                out_cmd.extend(
-                    [
-                        "--env",
-                        f"NODE_OPTIONS=--max-old-space-size={int(node_max_old_space_mb)}",
-                        "--env",
-                        "NEXT_TELEMETRY_DISABLED=1",
-                    ]
-                )
-            if pkgs:
-                for pkg in pkgs:
-                    out_cmd.extend(["--pkgs", pkg])
-            if build_cmd:
-                out_cmd.extend(["--build-cmd", build_cmd])
-            if start_cmd:
-                out_cmd.extend(["--start-cmd", start_cmd])
-
-            rc_plan = await _run_streaming_command(
-                out_cmd,
-                env=env,
-                log_cb=log_cb,
-                timeout_seconds=120,
-                step_label=f"nixpacks plan ({image_name})",
-            )
-            if rc_plan != 0:
-                raise BuildError(f"nixpacks build failed with exit code {rc_plan}.")
-            nix_df = clone_dir / ".nixpacks" / "Dockerfile"
-            await asyncio.to_thread(
-                patch_nixpacks_dockerfile_for_heal,
-                nix_df,
-                relaxed_node_install=relaxed_node_install,
-                node_max_old_space_mb=node_max_old_space_mb,
-            )
-            await _build_with_buildx(
-                clone_dir=clone_dir,
-                dockerfile_path=nix_df,
-                image_name=image_name,
-                docker_buildkit=docker_buildkit,
-                log_cb=log_cb,
-                timeout_seconds=timeout_seconds,
-                step_label=f"nixpacks build ({image_name})",
-                build_secrets=build_secrets,
-            )
-            await log_cb(f"[nixpacks] Image '{image_name}' built successfully")
-            return
-
-        cmd = [
-            "nixpacks",
-            "build",
-            str(clone_dir),
-            "--name",
-            image_name,
-            "--env",
-            "PORT=3000",
-            "--env",
-            "PYTHONDONTWRITEBYTECODE=1",
-        ]
-        if pkgs:
-            for pkg in pkgs:
-                cmd.extend(["--pkgs", pkg])
-        if build_cmd:
-            cmd.extend(["--build-cmd", build_cmd])
-        if start_cmd:
-            cmd.extend(["--start-cmd", start_cmd])
-
-        await log_cb(f"[nixpacks] Building image '{image_name}' with DOCKER_BUILDKIT={env['DOCKER_BUILDKIT']}")
-        rc = await _run_streaming_command(
-            cmd,
-            env=env,
-            log_cb=log_cb,
-            timeout_seconds=timeout_seconds,
-            step_label=f"nixpacks build ({image_name})",
+        await log_cb("[railpack] Preparing build plan in isolated worker")
+        await _build_via_worker(
+            clone_dir=clone_dir, dockerfile_path=clone_dir / "railpack-plan.json",
+            image_name=image_name, mode="railpack", build_worker_url=build_worker_url,
+            build_worker_token=build_worker_token, log_cb=log_cb,
+            timeout_seconds=timeout_seconds, nix_start_cmd=start_cmd,
+            nix_build_cmd=build_cmd, nix_pkgs=pkgs, build_secrets=build_secrets,
+            cache_registry=cache_registry, cache_key=cache_key,
+            telemetry_out=telemetry_out, include_vcs=not exclude_vcs_context,
+            export_cache=True, export_cache_mode="max", project_cache_id=cache_key,
         )
-        if rc != 0:
-            raise BuildError(f"nixpacks build failed with exit code {rc}.")
-
-        await log_cb(f"[nixpacks] Image '{image_name}' built successfully")
     finally:
-        await asyncio.to_thread(_restore_dockerignore_state, clone_dir, dockerignore_state)
+        await asyncio.to_thread(_restore_dockerignore_state, clone_dir, state)
+
+
+# Compatibility for saved preview modes and integrations; no Nixpacks binary is used.
+build_with_nixpacks = build_with_railpack
 
 
 def can_use_fast_standard(clone_dir: Path, stack: DetectedStack) -> bool:
@@ -1123,7 +999,8 @@ def compute_deps_layer_hash(
         manifest_hashes.append([rel, hashlib.sha256(data).hexdigest()])
 
     payload = {
-        "v": "deps-v1",
+        "v": "deps-v2",
+        "install_cmd": stack.install_cmd,
         "mode": mode,
         "prewarmed_base": prewarmed_base or "",
         "base_digest": base_digest,
@@ -1138,6 +1015,7 @@ def compute_deps_layer_hash(
         "node_package_manager": stack.node_package_manager,
         "node_workdir": stack.node_workdir,
         "node_install_dir": stack.node_install_dir,
+        "install_cmd": stack.install_cmd or "",
         "has_go": bool(stack.has_go),
         "has_rust": bool(stack.has_rust),
         "has_c": bool(stack.has_c),
@@ -1574,6 +1452,68 @@ def _create_sanitized_context_tar(
                 tf.add(full, arcname=arcname, recursive=False)
 
 
+def safe_extract_static_bundle(tar_path: Path, dest_dir: Path) -> int:
+    """Extract a built static SPA archive cleanly with path-traversal guards and world-readable perms."""
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_root, 0o755)
+    file_count = 0
+    with tarfile.open(tar_path, "r:*") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                continue
+            parts = [p for p in Path(member.name.replace("\\", "/")).parts if p not in {"", "."}]
+            if not parts or any(p == ".." or ":" in p for p in parts):
+                continue
+            if any(p == ".git" for p in parts) or parts[-1] == ".env" or parts[-1].startswith(".env."):
+                continue
+            target = (dest_root / Path(*parts)).resolve()
+            if not target.is_relative_to(dest_root) or target == dest_root:
+                continue
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                os.chmod(target, 0o755)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(target.parent, 0o755)
+                src_fh = tf.extractfile(member)
+                if src_fh is not None:
+                    with src_fh, target.open("wb") as out_fh:
+                        shutil.copyfileobj(src_fh, out_fh)
+                    os.chmod(target, 0o644)
+                    file_count += 1
+    return file_count
+
+
+def copy_static_tree(src_dir: Path, dest_dir: Path) -> int:
+    """Copy a pure static site folder into dest_dir safely without secret files or symlinks."""
+    src_root = src_dir.resolve()
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_root, 0o755)
+    if not src_root.is_dir():
+        return 0
+    file_count = 0
+    for walk_root, dirs, filenames in os.walk(src_root):
+        rel_root = Path(walk_root).relative_to(src_root)
+        dirs[:] = sorted(d for d in dirs if d not in {".git", "node_modules", ".branchbox", ".bb-meta"})
+        for fname in sorted(filenames):
+            if fname == ".env" or (fname.startswith(".env.") and fname not in {".env.example", ".env.sample"}):
+                continue
+            src_f = Path(walk_root) / fname
+            if src_f.is_symlink() or not src_f.is_file():
+                continue
+            target = (dest_root / rel_root / fname).resolve()
+            if not target.is_relative_to(dest_root):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(target.parent, 0o755)
+            shutil.copy2(src_f, target)
+            os.chmod(target, 0o644)
+            file_count += 1
+    return file_count
+
+
 async def _build_via_worker(
     *,
     clone_dir: Path,
@@ -1602,6 +1542,8 @@ async def _build_via_worker(
     export_cache: bool = False,
     export_cache_mode: str = "",
     project_cache_id: str = "",
+    export_static: bool = False,
+    static_dest_dir: Path | None = None,
 ) -> None:
     tmp_tar = Path(tempfile.mkstemp(prefix="bb-ctx-", suffix=".tar.gz")[1])
     try:
@@ -1632,6 +1574,7 @@ async def _build_via_worker(
             "export_cache": bool(export_cache),
             "export_cache_mode": export_cache_mode,
             "project_cache_id": _sanitize_project_cache_id(project_cache_id),
+            "export_static": bool(export_static),
         }
         headers: dict[str, str] = {}
         if build_worker_token.strip():
@@ -1656,6 +1599,7 @@ async def _build_via_worker(
                     done_ok = False
                     done_err = ""
                     done_tail: list[str] = []
+                    done_artifact_id = ""
                     streamed_tail: list[str] = []
                     async for line in resp.aiter_lines():
                         if not line.strip():
@@ -1678,6 +1622,7 @@ async def _build_via_worker(
                         elif ev.get("type") == "done":
                             done_ok = bool(ev.get("ok"))
                             done_err = str(ev.get("error") or "")
+                            done_artifact_id = str(ev.get("artifact_id") or "").strip()
                             raw_tail = ev.get("error_tail")
                             if isinstance(raw_tail, list):
                                 done_tail = [str(x).strip() for x in raw_tail if str(x).strip()][-40:]
@@ -1691,6 +1636,32 @@ async def _build_via_worker(
                             done_err or f"Isolated build failed for '{image_name}'.",
                             error_tail=final_tail,
                         )
+                    if export_static and static_dest_dir is not None:
+                        if not done_artifact_id:
+                            raise BuildError("Static export build finished without artifact_id.")
+                        art_tmp = Path(tempfile.mkstemp(prefix="bb-static-", suffix=".tar.gz")[1])
+                        try:
+                            async with client.stream(
+                                "GET",
+                                f"{build_worker_url.rstrip('/')}/artifacts/{done_artifact_id}",
+                                headers=headers,
+                            ) as art_resp:
+                                if art_resp.status_code >= 400:
+                                    raise BuildError(
+                                        f"Failed to download static export artifact ({art_resp.status_code})."
+                                    )
+                                with art_tmp.open("wb") as art_fh:
+                                    async for chunk in art_resp.aiter_bytes():
+                                        art_fh.write(chunk)
+                            extracted_count = await asyncio.to_thread(
+                                safe_extract_static_bundle,
+                                art_tmp,
+                                static_dest_dir,
+                            )
+                            if extracted_count == 0:
+                                raise BuildError("Static export produced no output files.")
+                        finally:
+                            art_tmp.unlink(missing_ok=True)
     finally:
         tmp_tar.unlink(missing_ok=True)
 
@@ -1720,6 +1691,8 @@ async def _build_with_buildx(
     export_cache: bool = False,
     export_cache_mode: str = "",
     project_cache_id: str = "",
+    export_static: bool = False,
+    static_dest_dir: Path | None = None,
 ) -> None:
     if not exclude_vcs_context:
         await asyncio.to_thread(scrub_git_config_credentials, clone_dir)
@@ -1752,6 +1725,8 @@ async def _build_with_buildx(
                 export_cache=export_cache,
                 export_cache_mode=export_cache_mode,
                 project_cache_id=project_cache_id,
+                export_static=export_static,
+                static_dest_dir=static_dest_dir,
             )
             return
 
@@ -1765,18 +1740,31 @@ async def _build_with_buildx(
         env["DOCKER_BUILDKIT"] = "1" if docker_buildkit else "0"
         env["BUILDKIT_PROGRESS"] = "plain"
 
-        cmd = [
-            "docker",
-            "buildx",
-            "build",
-            "--load",
-            "--provenance=false",
-            "--progress=plain",
-            "-f",
-            str(dockerfile_path),
-            "-t",
-            image_name,
-        ]
+        if export_static and static_dest_dir is not None:
+            static_dest_dir.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                "docker",
+                "buildx",
+                "build",
+                "--output",
+                f"type=local,dest={static_dest_dir}",
+                "--progress=plain",
+                "-f",
+                str(dockerfile_path),
+            ]
+        else:
+            cmd = [
+                "docker",
+                "buildx",
+                "build",
+                "--load",
+                "--provenance=false",
+                "--progress=plain",
+                "-f",
+                str(dockerfile_path),
+                "-t",
+                image_name,
+            ]
         if build_args:
             for k, v in sorted(build_args.items()):
                 cmd.extend(["--build-arg", f"{k}={v}"])
@@ -1836,6 +1824,7 @@ def prepare_fast_standard_artifacts(
     deps_base_ref: str = "",
     project_cache_id: str = "",
     unify_workspace: bool = False,
+    static_export_only: bool = False,
     out_filename: str = "Dockerfile.standard",
 ) -> Path:
     meta_dir = clone_dir / ".branchbox"
@@ -1871,6 +1860,7 @@ def prepare_fast_standard_artifacts(
         deps_base_ref=deps_base_ref,
         project_cache_id=_sanitize_project_cache_id(project_cache_id),
         unify_workspace=unify_workspace,
+        static_export_only=static_export_only,
     )
     df_path = meta_dir / out_filename
     df_path.write_text(content, encoding="utf-8")
@@ -1902,6 +1892,9 @@ async def build_fast_standard_image(
     export_cache: bool = False,
     export_cache_mode: str = "",
     unify_workspace: bool = False,
+    build_secrets: dict[str, str] | None = None,
+    static_export_only: bool = False,
+    static_dest_dir: Path | None = None,
 ) -> None:
     clean_cache_id = _sanitize_project_cache_id(project_cache_id)
     prewarmed_base = await _resolve_worker_prewarmed_base(
@@ -1923,6 +1916,7 @@ async def build_fast_standard_image(
         allow_next_ts_fallback=allow_next_ts_fallback,
         project_cache_id=clean_cache_id,
         unify_workspace=unify_workspace,
+        static_export_only=static_export_only,
     )
     if prewarmed_base and build_worker_url.strip():
         await asyncio.to_thread(_rewrite_dockerfile_worker_base, df_path, prewarmed_base, cache_registry)
@@ -1930,7 +1924,7 @@ async def build_fast_standard_image(
     deps_tag = ""
     deps_dockerfile_rel = ""
     app_dockerfile_rel = ""
-    if build_worker_url.strip() and cache_registry.strip() and not force_cold and (stack.has_node or stack.has_python):
+    if build_worker_url.strip() and cache_registry.strip() and not force_cold and not build_secrets and not stack.install_cmd and (stack.has_node or stack.has_python):
         deps_tag = await asyncio.to_thread(
             compute_deps_layer_hash,
             clone_dir,
@@ -1969,6 +1963,7 @@ async def build_fast_standard_image(
             deps_base_ref=deps_base_ref,
             project_cache_id=clean_cache_id,
             unify_workspace=unify_workspace,
+            static_export_only=static_export_only,
             out_filename="Dockerfile.standard.app",
         )
         deps_dockerfile_rel = ".branchbox/Dockerfile.standard.deps"
@@ -1978,6 +1973,7 @@ async def build_fast_standard_image(
     runtime_label = prewarmed_base or (f"python:{py_ver}-slim" if stack.has_python else "node:22-bookworm-slim")
     await log_cb(f"[fast-build] Building '{image_name}' from {runtime_label} (cmd: {start_cmd})")
     await _build_with_buildx(
+        build_secrets=build_secrets,
         clone_dir=clone_dir,
         dockerfile_path=df_path,
         image_name=image_name,
@@ -1999,6 +1995,8 @@ async def build_fast_standard_image(
         export_cache=export_cache,
         export_cache_mode=export_cache_mode,
         project_cache_id=clean_cache_id,
+        export_static=static_export_only,
+        static_dest_dir=static_dest_dir,
     )
     await log_cb(f"[fast-build] Image '{image_name}' built successfully")
 
@@ -2149,6 +2147,9 @@ async def build_polyglot_image(
     export_cache: bool = False,
     export_cache_mode: str = "",
     unify_workspace: bool = False,
+    build_secrets: dict[str, str] | None = None,
+    static_export_only: bool = False,
+    static_dest_dir: Path | None = None,
 ) -> None:
     clean_cache_id = _sanitize_project_cache_id(project_cache_id)
     prewarmed_base = await _resolve_worker_prewarmed_base(
@@ -2169,6 +2170,7 @@ async def build_polyglot_image(
         allow_next_ts_fallback=allow_next_ts_fallback,
         project_cache_id=clean_cache_id,
         unify_workspace=unify_workspace,
+        static_export_only=static_export_only,
     )
     if prewarmed_base and build_worker_url.strip():
         await asyncio.to_thread(
@@ -2181,7 +2183,7 @@ async def build_polyglot_image(
     deps_tag = ""
     deps_dockerfile_rel = ""
     app_dockerfile_rel = ""
-    if build_worker_url.strip() and cache_registry.strip() and not force_cold:
+    if build_worker_url.strip() and cache_registry.strip() and not force_cold and not build_secrets and not stack.install_cmd:
         deps_tag = await asyncio.to_thread(
             compute_deps_layer_hash,
             clone_dir,
@@ -2235,6 +2237,7 @@ async def build_polyglot_image(
         f"({base_info}, profile={stack.resource_profile}, services={len(stack.services)})"
     )
     await _build_with_buildx(
+        build_secrets=build_secrets,
         clone_dir=clone_dir,
         dockerfile_path=clone_dir / ".branchbox" / "Dockerfile",
         image_name=image_name,
@@ -2257,6 +2260,8 @@ async def build_polyglot_image(
         export_cache=export_cache,
         export_cache_mode=export_cache_mode,
         project_cache_id=clean_cache_id,
+        export_static=static_export_only,
+        static_dest_dir=static_dest_dir,
     )
     await log_cb(f"[polyglot] Image '{image_name}' built successfully")
 
@@ -2326,11 +2331,30 @@ async def build_native_dockerfile_image(
     cache_registry: str = "",
     cache_key: str = "",
     telemetry_out: dict[str, Any] | None = None,
+    exclude_vcs_context: bool = True,
+    export_cache: bool = False,
+    export_cache_mode: str = "",
 ) -> None:
     df_name = stack.dockerfile_path or "Dockerfile"
     df_path = clone_dir / df_name
     if not df_path.is_file():
         raise BuildError(f"Expected root {df_name} was not found.")
+
+    if stack.strip_amd64_platform:
+        try:
+            raw_df = df_path.read_text(encoding="utf-8", errors="replace")
+            stripped_df, stripped_any = strip_dockerfile_amd64_platform(raw_df)
+            if stripped_any:
+                meta_dir = clone_dir / ".branchbox"
+                meta_dir.mkdir(parents=True, exist_ok=True)
+                patched_df = meta_dir / "Dockerfile.native"
+                patched_df.write_text(stripped_df, encoding="utf-8")
+                df_path = patched_df
+                await log_cb(
+                    f"[dockerfile] Stripped --platform=linux/amd64 from {df_name} for native multi-arch build"
+                )
+        except OSError:
+            pass
 
     expose_hint = (
         ",".join(str(p) for p in stack.dockerfile_exposed_ports)
@@ -2341,16 +2365,18 @@ async def build_native_dockerfile_image(
         f"[dockerfile] Building native {df_name} -> '{image_name}' (EXPOSE hint={expose_hint})"
     )
     await _build_with_buildx(
-        clone_dir=clone_dir,
+        clone_dir=clone_dir / stack.root_subdir,
         dockerfile_path=df_path,
         image_name=image_name,
         docker_buildkit=docker_buildkit,
         log_cb=log_cb,
         timeout_seconds=timeout_seconds,
         step_label=f"dockerfile build ({image_name})",
-        build_args=build_args,
+        build_args={"PORT": str(stack.primary_web_port or 3000), **build_args},
         build_secrets=build_secrets,
-        exclude_vcs_context=False,
+        exclude_vcs_context=exclude_vcs_context,
+        export_cache=export_cache,
+        export_cache_mode=export_cache_mode,
         build_worker_url=build_worker_url,
         build_worker_token=build_worker_token,
         require_build_worker=require_build_worker,
@@ -2382,6 +2408,9 @@ async def build_recipe_image(
     export_cache: bool = False,
     export_cache_mode: str = "",
     unify_workspace: bool = False,
+    build_secrets: dict[str, str] | None = None,
+    static_export_only: bool = False,
+    static_dest_dir: Path | None = None,
 ) -> None:
     clean_cache_id = _sanitize_project_cache_id(project_cache_id)
     is_python_recipe = stack.has_python and not stack.has_go and not stack.has_rust and "Dart" not in stack.languages
@@ -2459,7 +2488,7 @@ async def build_recipe_image(
     deps_tag = ""
     deps_dockerfile_rel = ""
     app_dockerfile_rel = ""
-    if build_worker_url.strip() and cache_registry.strip() and not force_cold and is_python_recipe:
+    if build_worker_url.strip() and cache_registry.strip() and not force_cold and not build_secrets and not stack.install_cmd and is_python_recipe:
         deps_tag = await asyncio.to_thread(
             compute_deps_layer_hash,
             clone_dir,
@@ -2484,6 +2513,7 @@ async def build_recipe_image(
         f"[recipe] Building {lang_label} image '{image_name}' (port hint={port_hint}, cmd={start_cmd})"
     )
     await _build_with_buildx(
+        build_secrets=build_secrets,
         clone_dir=clone_dir,
         dockerfile_path=df_path,
         image_name=image_name,
@@ -2505,5 +2535,7 @@ async def build_recipe_image(
         export_cache=export_cache,
         export_cache_mode=export_cache_mode,
         project_cache_id=clean_cache_id,
+        export_static=static_export_only,
+        static_dest_dir=static_dest_dir,
     )
     await log_cb(f"[recipe] Image '{image_name}' built successfully")

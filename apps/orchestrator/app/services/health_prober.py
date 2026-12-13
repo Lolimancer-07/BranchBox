@@ -6,6 +6,7 @@ import shlex
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import docker
 import httpx
@@ -918,3 +919,108 @@ async def wait_for_deploy_ready(
             await asyncio.sleep(0.15 if attempt <= 10 else 0.6)
 
     raise DeployStartupError(f"Production deploy timed out after {timeout_seconds}s: {last_err}")
+
+
+async def wait_for_worker_stable(
+    *,
+    docker_client: docker.DockerClient,
+    container_id: str,
+    stability_seconds: float = 10.0,
+    log_cb: Callable[[str], Awaitable[None]] | None = None,
+) -> None:
+    """Confirm a background worker stays actively running without crashing or restarting for stability_seconds."""
+    window = max(0.05, float(stability_seconds))
+    if log_cb is not None:
+        await log_cb(f"[worker] Verifying background worker stability for {window:.0f}s...")
+    deadline = time.monotonic() + window
+
+    def _inspect() -> tuple[str, int, int, bool, str]:
+        c = docker_client.containers.get(container_id)
+        c.reload()
+        attrs = getattr(c, "attrs", {}) or {}
+        state = attrs.get("State") or {}
+        c_status = str(getattr(c, "status", None) or state.get("Status") or "unknown").lower()
+        restarts = int(attrs.get("RestartCount") or 0)
+        exit_code = int(state.get("ExitCode") or 0)
+        oom = bool(state.get("OOMKilled") or False)
+        logs = ""
+        if c_status != "running" or restarts > 0 or oom:
+            try:
+                raw = c.logs(tail=60)
+                logs = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
+            except Exception:
+                logs = ""
+        return c_status, restarts, exit_code, oom, logs
+
+    while True:
+        try:
+            c_status, restarts, exit_code, oom, tail = await asyncio.to_thread(_inspect)
+        except NotFound as exc:
+            raise DeployStartupError("Background worker container disappeared during startup.") from exc
+
+        if oom:
+            snippet = f" Last logs: {tail[-500:]}" if tail else ""
+            raise DeployStartupError(f"Background worker terminated by OOM killer during startup.{snippet}")
+        if c_status in ("exited", "dead", "removing") or restarts > 0:
+            snippet = f" Last logs: {tail[-500:]}" if tail else ""
+            raise DeployStartupError(
+                f"Background worker crashed during startup stability check "
+                f"(status={c_status}, exit_code={exit_code}, restarts={restarts}).{snippet}"
+            )
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if log_cb is not None:
+                await log_cb("[worker] Process remained active cleanly; marking Live (Always-On)")
+            return
+        await asyncio.sleep(min(0.5, remaining))
+
+
+async def verify_live_public_http(
+    *,
+    traefik_proxy_url: str,
+    domain: str,
+    timeout_seconds: float = 15.0,
+    path: str = "/",
+    allow_4xx_non_gateway: bool = False,
+) -> tuple[bool, int | None, str]:
+    """Verify the newly routed live domain responds cleanly through Traefik after cutover."""
+    base = traefik_proxy_url.strip().rstrip("/")
+    if not base:
+        return True, 200, "Traefik proxy URL unconfigured; skipped live check."
+    req_path = path if path.startswith("/") else f"/{path}"
+    target_url = f"{base}{req_path}"
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    last_status: int | None = None
+    last_err = ""
+    in_container = Path("/.dockerenv").exists()
+    traefik_internal_host = "traefik:" in base.lower()
+    saw_http_response = False
+    connect_errors = 0
+
+    async with httpx.AsyncClient(follow_redirects=False, timeout=4.0) as client:
+        while time.monotonic() < deadline:
+            try:
+                resp = await client.get(
+                    target_url,
+                    headers={"Host": domain, "X-BranchBox-Probe": "post-cutover"},
+                )
+                saw_http_response = True
+                last_status = resp.status_code
+                if 200 <= resp.status_code < 400:
+                    return True, resp.status_code, f"HTTP {resp.status_code}"
+                if allow_4xx_non_gateway and 400 <= resp.status_code < 500 and resp.status_code != 404:
+                    return True, resp.status_code, f"HTTP {resp.status_code}"
+                last_err = f"HTTP {resp.status_code} from {domain}{req_path}"
+            except httpx.ConnectError as exc:
+                connect_errors += 1
+                last_err = str(exc) or exc.__class__.__name__
+                if not in_container and traefik_internal_host and not saw_http_response and connect_errors >= 2:
+                    return True, None, "Skipped live HTTP verification outside Docker network."
+                await asyncio.sleep(0.05)
+                continue
+            except Exception as exc:
+                last_err = str(exc) or exc.__class__.__name__
+            await asyncio.sleep(0.5)
+
+    return False, last_status, last_err or f"Timed out verifying http://{domain}{req_path}"

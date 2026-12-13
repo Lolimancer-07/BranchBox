@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import hashlib
+from contextvars import ContextVar
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import socket
 import tarfile
@@ -21,6 +24,37 @@ _SAFE_CACHE_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
 _ALLOWED_EXPORT_COMPRESSIONS = frozenset({"uncompressed", "gzip", "estargz", "zstd"})
 _ALLOWED_CACHE_MODES = frozenset({"min", "max"})
 _logger = logging.getLogger("branchbox.build_worker")
+_secret_values: ContextVar[tuple[str, ...]] = ContextVar("build_secret_values", default=())
+
+
+def redact_build_line(line: str) -> str:
+    for value in sorted(_secret_values.get(), key=len, reverse=True):
+        if value:
+            line = line.replace(value, "[REDACTED]")
+    return line
+
+
+def railpack_prepare_command(context: Path, plan_dir: Path, meta: dict, secret_names: list[str]) -> list[str]:
+    cmd = ["railpack", "prepare", str(context), "--plan-out", str(plan_dir / "railpack-plan.json"),
+           "--info-out", str(plan_dir / "railpack-info.json"), "--error-missing-start"]
+    for name in sorted(secret_names):
+        cmd.extend(["--env", name])
+    for key, flag in (("nix_build_cmd", "--build-cmd"), ("nix_start_cmd", "--start-cmd")):
+        if meta.get(key):
+            cmd.extend([flag, str(meta[key])])
+    return cmd
+
+
+def mount_recipe_secrets(context: Path, secret_names: list[str], digest: str) -> None:
+    """Only BranchBox templates are rewritten. User Dockerfiles opt into mounts themselves."""
+    mounts = " ".join(f"--mount=type=secret,id={key},env={key}" for key in sorted(secret_names))
+    for df in (context / ".branchbox").glob("Dockerfile*"):
+        source = df.read_text()
+        # ARG is scoped to each stage and invalidates RUN cache when credentials rotate.
+        source = re.sub(r"^(FROM .+)$", r"\1\nARG BB_SECRETS_HASH", source, flags=re.M)
+        source = re.sub(r"^RUN ", f"RUN {mounts} ", source, flags=re.M)
+        df.write_text(source)
+
 
 
 def _normalize_export_compression(raw: str | None) -> str:
@@ -62,6 +96,20 @@ BUILD_EGRESS_PROXY_URL = os.environ.get("BUILD_EGRESS_PROXY_URL", "http://build-
 BUILD_WORKER_TOKEN = os.environ.get("BUILD_WORKER_TOKEN", "").strip()
 BUILD_WORKER_HOST = os.environ.get("BUILD_WORKER_HOST", "0.0.0.0")
 BUILD_WORKER_PORT = int(os.environ.get("BUILD_WORKER_PORT", "8090"))
+_STATIC_ARTIFACTS_DIR = Path("/tmp/bb-static-artifacts")
+_SAFE_ARTIFACT_ID_RE = re.compile(r"^[a-f0-9]{16,40}$")
+
+
+def _cleanup_expired_static_artifacts(max_age_seconds: float = 300.0) -> None:
+    if not _STATIC_ARTIFACTS_DIR.is_dir():
+        return
+    cutoff = time.time() - max_age_seconds
+    for item in _STATIC_ARTIFACTS_DIR.iterdir():
+        try:
+            if item.is_file() and item.stat().st_mtime < cutoff:
+                item.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 REQUIRED_IGNORE_ENTRIES = (
     ".git",
@@ -526,7 +574,7 @@ async def _run_cmd_stream(
             line_b = await proc.stdout.readline()
             if not line_b:
                 break
-            line = line_b.decode("utf-8", errors="replace").rstrip("\r\n")
+            line = redact_build_line(line_b.decode("utf-8", errors="replace").rstrip("\r\n"))
             if line:
                 if tail_lines_out is not None:
                     cleaned_tail = _clean_buildctl_line(line)
@@ -664,51 +712,26 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
         dockerfile_dir = context_dir
         dockerfile_name = dockerfile_rel
 
-        if mode == "nixpacks":
-            raw_heap_mb = meta.get("node_max_old_space_mb")
-            heap_mb = int(raw_heap_mb) if isinstance(raw_heap_mb, (int, float)) else None
-            relaxed_node_install = bool(meta.get("relaxed_node_install"))
-            nix_cmd = [
-                "nixpacks",
-                "build",
-                str(context_dir),
-                "--out",
-                str(context_dir),
-                "--env",
-                "PORT=3000",
-                "--env",
-                "PYTHONDONTWRITEBYTECODE=1",
-                "--env",
-                "NIXPACKS_NODE_VERSION=22",
-            ]
-            if heap_mb is not None:
-                nix_cmd.extend(
-                    [
-                        "--env",
-                        f"NODE_OPTIONS=--max-old-space-size={heap_mb}",
-                        "--env",
-                        "NEXT_TELEMETRY_DISABLED=1",
-                    ]
-                )
-            if meta.get("nix_build_cmd"):
-                nix_cmd.extend(["--build-cmd", str(meta["nix_build_cmd"])])
-            if meta.get("nix_start_cmd"):
-                nix_cmd.extend(["--start-cmd", str(meta["nix_start_cmd"])])
-            for pkg in meta.get("nix_pkgs") or []:  # type: ignore[attr-defined]
-                nix_cmd.extend(["--pkgs", str(pkg)])
-            rc = await _run_cmd_stream(nix_cmd, env=env, resp=resp, timeout_seconds=120)
+        is_railpack = mode in {"railpack", "nixpacks"}
+        if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in secrets_map):
+            raise ValueError("Invalid build secret name")
+        _secret_values.set(tuple(str(v) for v in secrets_map.values() if v))
+        secret_digest = hashlib.sha256(json.dumps(secrets_map, sort_keys=True).encode()).hexdigest()
+        if is_railpack:
+            dockerfile_dir = tmp_dir / "plan"
+            dockerfile_dir.mkdir()
+            dockerfile_name = "railpack-plan.json"
+            # Secret values are in child environment, never argv or the source tree.
+            prepare_env = {**env, **secrets_map}
+            prepare_env.setdefault("PORT", "3000")
+            cmd = railpack_prepare_command(context_dir, dockerfile_dir, meta, [*secrets_map, "PORT"])
+            rc = await _run_cmd_stream(cmd, env=prepare_env, resp=resp, timeout_seconds=120)
+            if rc == 75:
+                rc = await _run_cmd_stream(cmd, env=prepare_env, resp=resp, timeout_seconds=120)
             if rc != 0:
-                await resp.write((json.dumps({"type": "done", "ok": False, "error": f"nixpacks plan generation failed ({rc})"}) + "\n").encode("utf-8"))
+                await resp.write((json.dumps({"type": "done", "ok": False, "error": f"Railpack prepare failed ({rc})"}) + "\n").encode())
                 await resp.write_eof()
                 return resp
-            dockerfile_dir = context_dir / ".nixpacks"
-            dockerfile_name = "Dockerfile"
-            await asyncio.to_thread(
-                _optimize_nixpacks_dockerfile,
-                dockerfile_dir / dockerfile_name,
-                relaxed_node_install=relaxed_node_install,
-                node_max_old_space_mb=heap_mb,
-            )
         else:
             df_full = (context_dir / dockerfile_rel).resolve()
             if not df_full.is_relative_to(context_dir.resolve()) or not df_full.is_file():
@@ -718,7 +741,10 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             dockerfile_dir = df_full.parent
             dockerfile_name = df_full.name
 
-        secret_files: list[Path] = []
+        if secrets_map and not is_railpack:
+            mount_recipe_secrets(context_dir, list(secrets_map), secret_digest)
+            build_args["BB_SECRETS_HASH"] = secret_digest
+
         proxy_url = _resolve_egress_proxy_url(BUILD_EGRESS_PROXY_URL)
         common_buildctl_flags: list[str] = [
             "--opt",
@@ -736,17 +762,90 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             common_buildctl_flags.extend(["--opt", f"build-arg:{k}={v}"])
 
         for sec_id, sec_val in sorted(secrets_map.items()):
-            sec_path = tmp_dir / f"secret_{sec_id}"
-            sec_path.write_text(str(sec_val), encoding="utf-8")
-            os.chmod(sec_path, 0o600)
-            secret_files.append(sec_path)
-            common_buildctl_flags.extend(["--secret", f"id={sec_id},src={sec_path}"])
+            # Namespaced source variables prevent user PATH/HOME from altering the buildctl process.
+            source_var = f"BB_BUILD_SECRET_{sec_id}"
+            env[source_var] = str(sec_val)
+            common_buildctl_flags.extend(["--secret", f"id={sec_id},env={source_var}"])
+        if is_railpack:
+            env["BB_BUILD_SECRET_PORT"] = str(secrets_map.get("PORT", "3000"))
+            if "PORT" not in secrets_map:
+                common_buildctl_flags.extend(["--secret", "id=PORT,env=BB_BUILD_SECRET_PORT"])
+            common_buildctl_flags.extend([
+                "--opt", "source=ghcr.io/railwayapp/railpack-frontend:latest",
+                "--opt", f"build-arg:cache-key={cache_key}",
+                "--opt", f"build-arg:secrets-hash={secret_digest}",
+            ])
 
+        export_static = bool(meta.get("export_static"))
         registry_cache_used = False
         export_cache = BUILDKIT_EXPORT_CACHE or bool(meta.get("export_cache"))
 
+        if export_static:
+            static_out_dir = tmp_dir / "static_out"
+            static_out_dir.mkdir(parents=True, exist_ok=True)
+            local_cmd = [
+                *base_buildctl_cmd,
+                "--output",
+                f"type=local,dest={static_out_dir}",
+            ]
+            err_lines = []
+            tail_lines = []
+            rc = await _run_buildctl_resilient(
+                local_cmd,
+                env=env,
+                resp=resp,
+                timeout_seconds=timeout_seconds,
+                error_lines_out=err_lines,
+                tail_lines_out=tail_lines,
+            )
+            if rc != 0:
+                detail = _pick_concise_error_detail(err_lines, tail_lines)
+                err_msg = f"buildctl failed with exit code {rc}: {detail}" if detail else f"buildctl failed with exit code {rc}"
+                await resp.write(
+                    (
+                        json.dumps({"type": "done", "ok": False, "error": err_msg, "error_tail": tail_lines})
+                        + "\n"
+                    ).encode("utf-8")
+                )
+                await resp.write_eof()
+                return resp
+
+            def _pack_static_dir() -> tuple[str, int]:
+                _cleanup_expired_static_artifacts()
+                _STATIC_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+                art_id = secrets.token_hex(12)
+                dest_tar = _STATIC_ARTIFACTS_DIR / f"{art_id}.tar.gz"
+                with tarfile.open(dest_tar, "w:gz") as tf:
+                    for item in sorted(static_out_dir.rglob("*")):
+                        if item.is_symlink():
+                            continue
+                        rel_name = item.relative_to(static_out_dir).as_posix()
+                        if item.is_file() or item.is_dir():
+                            tf.add(item, arcname=rel_name, recursive=False)
+                return art_id, dest_tar.stat().st_size
+
+            artifact_id, artifact_bytes = await asyncio.to_thread(_pack_static_dir)
+            await resp.write(
+                (
+                    json.dumps(
+                        {
+                            "type": "done",
+                            "ok": True,
+                            "artifact_id": artifact_id,
+                            "image_bytes": artifact_bytes,
+                            "image_load_ms": 0.0,
+                            "registry_cache_used": registry_cache_used,
+                            "registry_fail_open": registry_fail_open,
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            )
+            await resp.write_eof()
+            return resp
+
         if (
-            mode != "nixpacks"
+            not is_railpack
             and registry_ok
             and deps_tag
             and _SAFE_CACHE_KEY_RE.match(deps_tag)
@@ -877,7 +976,7 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             BUILDKIT_ADDR,
             "build",
             "--progress=plain",
-            "--frontend=dockerfile.v0",
+            "--frontend=gateway.v0" if is_railpack else "--frontend=dockerfile.v0",
             "--local",
             f"context={context_dir}",
             "--local",
@@ -910,7 +1009,7 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
                 registry_cache_used = True
 
         has_registry_base = False
-        if mode != "nixpacks":
+        if not is_railpack:
             try:
                 df_preview = df_full.read_text(encoding="utf-8", errors="replace")
                 has_registry_base = bool(cache_registry and f"{cache_registry}/branchbox/" in df_preview)
@@ -921,7 +1020,7 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
         image_bytes = 0
         image_load_ms = 0.0
         deploy_tag_match = re.match(
-            r"^(?:branchbox-registry|registry|127\.0\.0\.1):5000/(deploy-[a-z0-9][a-z0-9_.-]*):([A-Za-z0-9_.-]+)$",
+            r"^(?:branchbox-registry|registry|127\.0\.0\.1):5000/(branchbox/prod|deploy-[a-z0-9][a-z0-9_.-]*):([A-Za-z0-9_.-]+)$",
             image_name,
         )
         use_registry_delivery = bool(
@@ -1089,10 +1188,39 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+async def handle_download_artifact(request: web.Request) -> web.StreamResponse:
+    if not _is_authorized(request):
+        return web.json_response({"detail": "Unauthorized build-worker request"}, status=401)
+    artifact_id = str(request.match_info.get("artifact_id") or "").strip()
+    if not _SAFE_ARTIFACT_ID_RE.match(artifact_id):
+        return web.json_response({"detail": "Invalid artifact id"}, status=400)
+    art_path = (_STATIC_ARTIFACTS_DIR / f"{artifact_id}.tar.gz").resolve()
+    if not art_path.is_relative_to(_STATIC_ARTIFACTS_DIR.resolve()) or not art_path.is_file():
+        return web.json_response({"detail": "Static artifact not found"}, status=404)
+
+    resp = web.StreamResponse(
+        status=200,
+        headers={"Content-Type": "application/gzip"},
+    )
+    await resp.prepare(request)
+    try:
+        with art_path.open("rb") as fh:
+            while True:
+                chunk = await asyncio.to_thread(fh.read, 1024 * 1024)
+                if not chunk:
+                    break
+                await resp.write(chunk)
+        await resp.write_eof()
+    finally:
+        art_path.unlink(missing_ok=True)
+    return resp
+
+
 def create_app() -> web.Application:
     app = web.Application(client_max_size=256 * 1024 * 1024)
     app.router.add_get("/health", handle_health)
     app.router.add_post("/builds", handle_build)
+    app.router.add_get("/artifacts/{artifact_id}", handle_download_artifact)
     return app
 
 

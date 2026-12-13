@@ -12,10 +12,18 @@ from docker.errors import ImageNotFound
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 from sqlalchemy import func, select
+from sqlalchemy.orm import selectinload
 
 from app.config import Settings
 from app.db import DatabaseManager
-from app.models import Project, ProjectSecret, User, ensure_utc, utcnow
+from app.models import (
+    Project,
+    ProjectSecret,
+    ProjectService as ProjectServiceModel,
+    User,
+    ensure_utc,
+    utcnow,
+)
 from app.schemas import (
     BranchInstance,
     DeleteProjectResponse,
@@ -25,7 +33,10 @@ from app.schemas import (
     ProjectResponse,
     ProjectSecretInfo,
     ProjectSecretsResponse,
+    ProjectServiceInput,
+    ProjectServiceResponse,
     SandboxSession,
+    ServiceType,
     SessionOverrides,
     WorkspaceStatus,
     validate_env_mapping,
@@ -36,6 +47,7 @@ from app.services.git_credentials import WorkspaceCredentialService
 from app.services.github_auth import GitHubAuthService, GitHubTokenExpiredError
 from app.services.sandbox_manager import SandboxManager
 from app.services.session_orchestrator import SessionOrchestrator
+from app.services.tenant_infra_service import TenantInfraService
 
 logger = logging.getLogger("branchbox.projects")
 
@@ -138,6 +150,7 @@ class ProjectService:
         sandbox_manager: SandboxManager,
         redis_client: Redis,
         cred_service: WorkspaceCredentialService | None = None,
+        tenant_infra: TenantInfraService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -149,12 +162,16 @@ class ProjectService:
         self.cred_service = cred_service
         if cred_service is not None and self.orchestrator.cred_service is None:
             self.orchestrator.set_credential_service(cred_service)
+        self.tenant_infra = tenant_infra
         self.deploy_service: Any | None = None
         self._last_activity_flush: dict[str, float] = {}
         self.orchestrator.set_project_state_hook(self.on_session_state_change)
 
     def set_deploy_service(self, deploy_service: Any | None) -> None:
         self.deploy_service = deploy_service
+
+    def set_tenant_infra(self, tenant_infra: TenantInfraService | None) -> None:
+        self.tenant_infra = tenant_infra
 
     @staticmethod
     def _parse_iso_dt(raw: str | None) -> datetime | None:
@@ -190,7 +207,93 @@ class ProjectService:
             return f"Workspace disk usage ({disk_mb:.1f} MB) is approaching the {quota} MB quota."
         return None
 
-    def _to_response(self, project: Project, *, secret_count: int = 0) -> ProjectResponse:
+    @staticmethod
+    def _service_to_response(svc: ProjectServiceModel) -> ProjectServiceResponse:
+        stype: ServiceType = (
+            svc.service_type  # type: ignore[assignment]
+            if svc.service_type in {"web", "static", "worker"}
+            else "web"
+        )
+        return ProjectServiceResponse(
+            id=svc.id,
+            project_id=svc.project_id,
+            name=svc.name,
+            root_dir=svc.root_dir or ".",
+            service_type=stype,
+            route_prefix=svc.route_prefix,
+            framework_preset=svc.framework_preset,
+            install_cmd=svc.install_cmd,
+            build_cmd=svc.build_cmd,
+            start_cmd=svc.start_cmd,
+            output_dir=svc.output_dir,
+            release_command=svc.release_command,
+            detected_port=svc.detected_port,
+            sort_order=svc.sort_order,
+        )
+
+    async def sync_project_services(
+        self,
+        project_id: str,
+        services: list[ProjectServiceInput],
+    ) -> list[ProjectServiceResponse]:
+        """Replace configured services for a project cleanly while validating unique names."""
+        seen_names: set[str] = set()
+        now = utcnow()
+        rows_out: list[ProjectServiceResponse] = []
+        async with self.db.session() as db_session:
+            async with db_session.begin():
+                existing = (
+                    await db_session.execute(
+                        select(ProjectServiceModel).where(ProjectServiceModel.project_id == project_id)
+                    )
+                ).scalars().all()
+                by_name = {row.name: row for row in existing}
+                kept_names: set[str] = set()
+                for idx, item in enumerate(services):
+                    if item.name in seen_names:
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail=f"Duplicate service name '{item.name}'.",
+                        )
+                    seen_names.add(item.name)
+                    kept_names.add(item.name)
+                    eff_order = item.sort_order if item.sort_order > 0 else idx
+                    row = by_name.get(item.name)
+                    if row is None:
+                        row = ProjectServiceModel(
+                            id=f"psvc_{secrets.token_hex(6)}",
+                            project_id=project_id,
+                            name=item.name,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                        db_session.add(row)
+                    row.root_dir = item.root_dir or "."
+                    row.service_type = item.service_type
+                    row.route_prefix = None if item.service_type == "worker" else item.route_prefix
+                    row.framework_preset = item.framework_preset
+                    row.install_cmd = item.install_cmd
+                    row.build_cmd = item.build_cmd
+                    row.start_cmd = item.start_cmd
+                    row.output_dir = item.output_dir
+                    row.release_command = item.release_command
+                    row.detected_port = item.detected_port
+                    row.sort_order = eff_order
+                    row.updated_at = now
+                    rows_out.append(self._service_to_response(row))
+                for old_name, old_row in by_name.items():
+                    if old_name not in kept_names:
+                        await db_session.delete(old_row)
+        rows_out.sort(key=lambda s: s.sort_order)
+        return rows_out
+
+    def _to_response(
+        self,
+        project: Project,
+        *,
+        secret_count: int = 0,
+        services: list[ProjectServiceResponse] | None = None,
+    ) -> ProjectResponse:
         parsed_settings = self._parse_settings(project.settings_json)
         public_settings: dict[str, Any] = {}
         if "overrides" in parsed_settings and isinstance(parsed_settings["overrides"], dict):
@@ -205,6 +308,14 @@ class ProjectService:
             if project.workspace_status in {"stopped", "starting", "running", "sleeping", "error"}
             else "stopped"
         )
+        if services is not None:
+            svc_list = services
+        else:
+            raw_svcs = list(getattr(project, "services", None) or [])
+            svc_list = [
+                self._service_to_response(s)
+                for s in sorted(raw_svcs, key=lambda item: item.sort_order)
+            ]
         return ProjectResponse(
             id=project.id,
             name=project.name,
@@ -224,6 +335,12 @@ class ProjectService:
             created_at=created.isoformat(),
             settings=public_settings,
             secret_count=secret_count,
+            managed_pg_enabled=bool(getattr(project, "managed_pg_enabled", False)),
+            managed_pg_role=getattr(project, "managed_pg_role", None),
+            managed_pg_db=getattr(project, "managed_pg_db", None),
+            managed_redis_enabled=bool(getattr(project, "managed_redis_enabled", False)),
+            managed_redis_user=getattr(project, "managed_redis_user", None),
+            services=svc_list,
         )
 
     async def _require_account_user(self, principal: AuthPrincipal) -> User:
@@ -245,11 +362,30 @@ class ProjectService:
     ) -> tuple[Project, int]:
         async with self.db.session() as db_session:
             project = (
-                await db_session.execute(select(Project).where(Project.id == project_id))
+                await db_session.execute(
+                    select(Project)
+                    .options(selectinload(Project.services))
+                    .where(Project.id == project_id)
+                )
             ).scalar_one_or_none()
             if project is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
             enforce_resource_owner(project.user_id, principal, resource_name="Project")
+            count_row = await db_session.execute(
+                select(func.count(ProjectSecret.id)).where(ProjectSecret.project_id == project.id)
+            )
+            secret_count = int(count_row.scalar() or 0)
+            return project, secret_count
+
+    async def _load_project_internal(self, project_id: str) -> tuple[Project, int]:
+        async with self.db.session() as db_session:
+            project = (
+                await db_session.execute(
+                    select(Project)
+                    .options(selectinload(Project.services))
+                    .where(Project.id == project_id)
+                )
+            ).scalar_one()
             count_row = await db_session.execute(
                 select(func.count(ProjectSecret.id)).where(ProjectSecret.project_id == project.id)
             )
@@ -383,8 +519,24 @@ class ProjectService:
             user_id=user.id,
         )
 
+        if payload.services:
+            await self.sync_project_services(project_id, payload.services)
+
+        if self.tenant_infra is not None:
+            if payload.attach_managed_pg:
+                await self.tenant_infra.ensure_project_postgres(project_id)
+            if payload.attach_managed_redis:
+                await self.tenant_infra.ensure_project_redis(project_id)
+
         if not payload.auto_start:
-            return self._to_response(proj, secret_count=len(validated_secrets))
+            loaded_proj, secret_count = await self._load_project_internal(project_id)
+            return self._to_response(loaded_proj, secret_count=secret_count)
+
+        effective_secrets = (
+            await self._decrypt_project_secrets(project_id)
+            if (payload.attach_managed_pg or payload.attach_managed_redis)
+            else validated_secrets
+        )
 
         gh_token = override_github_token or await self._resolve_user_github_token(user.id)
         try:
@@ -396,7 +548,7 @@ class ProjectService:
                 overrides=payload.overrides,
                 persistent_project_id=project_id,
                 workspace_volume_name=volume_name,
-                extra_env_vars=validated_secrets,
+                extra_env_vars=effective_secrets,
             )
         except Exception:
             await self._rollback_failed_project_creation(project_id, volume_name)
@@ -405,13 +557,17 @@ class ProjectService:
         async with self.db.session() as db_session:
             async with db_session.begin():
                 row = (
-                    await db_session.execute(select(Project).where(Project.id == project_id))
+                    await db_session.execute(
+                        select(Project)
+                        .options(selectinload(Project.services))
+                        .where(Project.id == project_id)
+                    )
                 ).scalar_one()
                 row.workspace_status = "starting"
                 row.active_session_id = session.session_id
                 row.preview_url = session.preview_url
                 row.last_active_at = utcnow()
-                return self._to_response(row, secret_count=len(validated_secrets))
+                return self._to_response(row, secret_count=len(effective_secrets))
 
     async def create_upload_project(
         self,
@@ -504,7 +660,11 @@ class ProjectService:
         async with self.db.session() as db_session:
             async with db_session.begin():
                 row = (
-                    await db_session.execute(select(Project).where(Project.id == project_id))
+                    await db_session.execute(
+                        select(Project)
+                        .options(selectinload(Project.services))
+                        .where(Project.id == project_id)
+                    )
                 ).scalar_one()
                 row.active_session_id = session.session_id
                 row.preview_url = session.preview_url
@@ -525,7 +685,7 @@ class ProjectService:
 
     async def list_projects(self, *, principal: AuthPrincipal) -> list[ProjectResponse]:
         async with self.db.session() as db_session:
-            stmt = select(Project).order_by(Project.last_active_at.desc())
+            stmt = select(Project).options(selectinload(Project.services)).order_by(Project.last_active_at.desc())
             if not principal.is_admin:
                 stmt = stmt.where(Project.user_id == principal.user_id)
             projects = (await db_session.execute(stmt)).scalars().all()
@@ -635,7 +795,11 @@ class ProjectService:
         async with self.db.session() as db_session:
             async with db_session.begin():
                 row = (
-                    await db_session.execute(select(Project).where(Project.id == project.id))
+                    await db_session.execute(
+                        select(Project)
+                        .options(selectinload(Project.services))
+                        .where(Project.id == project.id)
+                    )
                 ).scalar_one()
                 row.workspace_status = "starting"
                 row.active_session_id = session.session_id
@@ -656,7 +820,11 @@ class ProjectService:
         else:
             async with self.db.session() as db_session:
                 found_project = (
-                    await db_session.execute(select(Project).where(Project.id == project_id))
+                    await db_session.execute(
+                        select(Project)
+                        .options(selectinload(Project.services))
+                        .where(Project.id == project_id)
+                    )
                 ).scalar_one_or_none()
                 if found_project is None:
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
@@ -682,7 +850,11 @@ class ProjectService:
         async with self.db.session() as db_session:
             async with db_session.begin():
                 row = (
-                    await db_session.execute(select(Project).where(Project.id == project.id))
+                    await db_session.execute(
+                        select(Project)
+                        .options(selectinload(Project.services))
+                        .where(Project.id == project.id)
+                    )
                 ).scalar_one()
                 row.workspace_status = "sleeping"
                 row.active_session_id = None
@@ -704,6 +876,8 @@ class ProjectService:
                 project.active_session_id,
                 reason="Persistent project deleted by user.",
             )
+        if self.tenant_infra is not None:
+            await self.tenant_infra.deprovision_project_resources(project)
         active_cred = self.cred_service or self.orchestrator.cred_service
         if active_cred is not None:
             await active_cred.revoke_for_project(project.id)

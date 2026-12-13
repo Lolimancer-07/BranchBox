@@ -9,6 +9,7 @@ from docker.errors import APIError
 
 from app.schemas import DiagnosticDetail
 from app.services.env_hydrator import mask_secrets
+from app.services.error_classifier import classify_build_error
 
 ERROR_CODES: tuple[str, ...] = (
     "repo_not_found",
@@ -610,6 +611,7 @@ def analyze_failure(
         suggested_action=hint,
         retryable_with_overrides=code in RETRYABLE_WITH_OVERRIDES_CODES,
         log_tail=safe_tail,
+        **classify_build_error(haystack),
     )
     return BuildFailureAnalysis(
         detail=detail,

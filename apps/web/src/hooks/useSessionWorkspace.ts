@@ -41,6 +41,8 @@ export type ViewMode = "split" | "diff" | "runtime" | "split_runtime" | "both" |
 
 export interface UseSessionWorkspaceOptions {
   projectId?: string | null;
+  ideFile?: string | null;
+  ideLine?: number | null;
 }
 
 export function useSessionWorkspace(

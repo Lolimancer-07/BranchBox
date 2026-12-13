@@ -25,13 +25,15 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import ValidationError
 from redis.asyncio import Redis
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import settings
 from app.db import DatabaseManager
+from app.mcp_server import mcp  # type: ignore
 from app.schemas import (
     AddCompareBranchRequest,
     AuthConfigResponse,
@@ -53,6 +55,7 @@ from app.schemas import (
     DeleteSessionResponse,
     DeleteSnapshotResponse,
     DemoPreset,
+    DeploymentDetailResponse,
     DeploymentLogsResponse,
     DeploymentMetricsResponse,
     DeploymentResponse,
@@ -64,6 +67,11 @@ from app.schemas import (
     ExtendSessionResponse,
     GitCredentialRequest,
     GitCredentialResponse,
+    GitHubInspectRequest,
+    GitHubInspectResponse,
+    GitHubInstallUrlResponse,
+    GitHubRepoListResponse,
+    GitHubWebhookResponse,
     GitStatusResponse,
     HealthResponse,
     IgnoreKeysRequest,
@@ -87,6 +95,7 @@ from app.schemas import (
     SessionOverrides,
     SessionServicesResponse,
     SnapshotRecord,
+    SubdomainCheckResponse,
     SystemHealthResponse,
     WorkspaceDiffResponse,
     WorkspaceFileContentResponse,
@@ -118,6 +127,7 @@ from app.services.github_auth import (
     GitHubAuthError,
     GitHubAuthService,
 )
+from app.services.github_import_service import GitHubImportService
 from app.services.github_service import GitHubAPIError, GitHubValidationError, fetch_branches
 from app.services.logging_utils import configure_structured_logging, request_id_var, session_id_var
 from app.services.project_service import ProjectService
@@ -143,6 +153,7 @@ from app.services.upload_service import (
 )
 from app.services.warm_pool import WarmPoolManager
 from app.services.workspace_files_service import WorkspaceFilesService
+from app.services.tenant_infra_service import TenantInfraService
 
 configure_structured_logging(settings.log_level)
 logger = logging.getLogger("branchbox.orchestrator")
@@ -207,6 +218,12 @@ async def lifespan(app: FastAPI):
         crypto=crypto_service,
         redis_client=redis_client,
     )
+    github_import_service = GitHubImportService(
+        settings=settings,
+        db=db,
+        github_auth=github_auth,
+        redis_client=redis_client,
+    )
     cred_service = WorkspaceCredentialService(
         settings=settings,
         db=db,
@@ -214,6 +231,11 @@ async def lifespan(app: FastAPI):
         redis_client=redis_client,
     )
     orchestrator.set_credential_service(cred_service)
+    tenant_infra_service = TenantInfraService(
+        settings=settings,
+        db=db,
+        crypto=crypto_service,
+    )
     project_service = ProjectService(
         settings=settings,
         db=db,
@@ -223,6 +245,7 @@ async def lifespan(app: FastAPI):
         sandbox_manager=sandbox_manager,
         redis_client=redis_client,
         cred_service=cred_service,
+        tenant_infra=tenant_infra_service,
     )
     workspace_files_service = WorkspaceFilesService(
         project_service=project_service,
@@ -236,6 +259,8 @@ async def lifespan(app: FastAPI):
         orchestrator=orchestrator,
         sandbox_manager=sandbox_manager,
         docker_client=docker_client,
+        redis_client=redis_client,
+        tenant_infra=tenant_infra_service,
     )
     project_service.set_deploy_service(deploy_service)
     reaper = SandboxReaper(
@@ -258,7 +283,9 @@ async def lifespan(app: FastAPI):
     app.state.db = db
     app.state.crypto_service = crypto_service
     app.state.github_auth = github_auth
+    app.state.github_import_service = github_import_service
     app.state.cred_service = cred_service
+    app.state.tenant_infra_service = tenant_infra_service
     app.state.project_service = project_service
     app.state.workspace_files_service = workspace_files_service
     app.state.deploy_service = deploy_service
@@ -277,16 +304,44 @@ async def lifespan(app: FastAPI):
         await warm_pool.stop()
         await resource_monitor.stop()
         await reaper.stop()
+        await deploy_service.stop_background_tasks()
         await orchestrator.shutdown()
         await db.close()
         await redis_client.aclose()
         docker_client.close()
 
 
+# Build the MCP ASGI app
+mcp_app = mcp.http_app(path="/mcp")
+
+
+@asynccontextmanager
+async def combined_lifespan(app: FastAPI):
+    """Combine the existing FastAPI lifespan with the MCP server lifespan."""
+    # First, run the existing lifespan to initialize all services
+    async with lifespan(app):
+        # Now set the service references that MCP tools will use,
+        # reading from app.state which was populated by the existing lifespan
+        from app.mcp_server import _set_services
+
+        _set_services(
+            db=app.state.db,
+            auth_service=app.state.auth_service,
+            crypto_service=app.state.crypto_service,
+            deploy_service=app.state.deploy_service,
+            project_service=app.state.project_service,
+            github_import_service=app.state.github_import_service,
+            settings=app.state.settings,
+        )
+        # Then run the MCP lifespan (initializes session manager, etc.)
+        async with mcp_app.lifespan(app):
+            yield
+
+
 app = FastAPI(
     title="BranchBox Orchestrator",
     version="0.3.0",
-    lifespan=lifespan,
+    lifespan=combined_lifespan,
     docs_url="/docs" if settings.expose_openapi_docs else None,
     redoc_url="/redoc" if settings.expose_openapi_docs else None,
     openapi_url="/openapi.json" if settings.expose_openapi_docs else None,
@@ -309,6 +364,9 @@ app.add_middleware(
     ],
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.parse_allowed_hosts())
+
+# Mount the MCP server at /mcp for Streamable HTTP transport
+app.mount("/mcp", mcp_app)
 
 
 @app.middleware("http")
@@ -357,6 +415,19 @@ def get_github_auth(request: Request) -> GitHubAuthService:
     return request.app.state.github_auth
 
 
+def get_github_import_service(request: Request) -> GitHubImportService:
+    svc = getattr(request.app.state, "github_import_service", None)
+    if svc is None:
+        svc = GitHubImportService(
+            settings=getattr(request.app.state, "settings", settings),
+            db=request.app.state.db,
+            github_auth=request.app.state.github_auth,
+            redis_client=request.app.state.redis,
+        )
+        request.app.state.github_import_service = svc
+    return svc
+
+
 def get_project_service(request: Request) -> ProjectService:
     return request.app.state.project_service
 
@@ -377,9 +448,24 @@ def get_workspace_credential_service(request: Request) -> WorkspaceCredentialSer
     return request.app.state.cred_service
 
 
+def get_tenant_infra_service(request: Request) -> TenantInfraService:
+    svc = getattr(request.app.state, "tenant_infra_service", None)
+    if svc is None:
+        svc = TenantInfraService(
+            settings=getattr(request.app.state, "settings", settings),
+            db=request.app.state.db,
+            crypto=request.app.state.crypto_service,
+        )
+        request.app.state.tenant_infra_service = svc
+        if getattr(request.app.state, "project_service", None) is not None:
+            request.app.state.project_service.set_tenant_infra(svc)
+    return svc
+
+
 def get_deploy_service(request: Request) -> DeployService:
     svc = getattr(request.app.state, "deploy_service", None)
     if svc is None:
+        tenant_svc = get_tenant_infra_service(request)
         svc = DeployService(
             settings=getattr(request.app.state, "settings", settings),
             db=request.app.state.db,
@@ -387,6 +473,8 @@ def get_deploy_service(request: Request) -> DeployService:
             orchestrator=request.app.state.orchestrator,
             sandbox_manager=request.app.state.sandbox_manager,
             docker_client=request.app.state.docker,
+            redis_client=getattr(request.app.state, "redis", None),
+            tenant_infra=tenant_svc,
         )
         request.app.state.project_service.set_deploy_service(svc)
         request.app.state.deploy_service = svc
@@ -534,6 +622,51 @@ async def auth_github_callback(
     github_auth.clear_state_cookie(redirect_resp)
     auth_service.set_auth_cookie(redirect_resp, session_token)
     return redirect_resp
+
+
+@app.get("/api/github/install-url", response_model=GitHubInstallUrlResponse)
+async def get_github_install_url(
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    github_import: GitHubImportService = Depends(get_github_import_service),
+) -> GitHubInstallUrlResponse:
+    _ = principal
+    return await github_import.get_install_url()
+
+
+@app.get("/api/github/repos", response_model=GitHubRepoListResponse)
+async def list_github_repos(
+    request: Request,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    q: str = Query(default="", max_length=120),
+    owner: str = Query(default="", max_length=120),
+    refresh: bool = Query(default=False),
+    github_import: GitHubImportService = Depends(get_github_import_service),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+) -> GitHubRepoListResponse:
+    await rate_limiter.check_action_rate(request, bucket="github_repos_list", limit=120, window_seconds=900)
+    return await github_import.list_accessible_repos(
+        user_id=principal.user_id,
+        query=q,
+        owner=owner,
+        refresh=refresh,
+    )
+
+
+@app.post("/api/github/inspect", response_model=GitHubInspectResponse)
+async def inspect_github_repo_tree(
+    request: Request,
+    payload: GitHubInspectRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    github_import: GitHubImportService = Depends(get_github_import_service),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+) -> GitHubInspectResponse:
+    await rate_limiter.check_action_rate(request, bucket="github_repo_inspect", limit=120, window_seconds=900)
+    return await github_import.inspect_repo(
+        user_id=principal.user_id,
+        full_name=payload.full_name,
+        branch=payload.branch,
+        root_dir=payload.root_dir,
+    )
 
 
 @app.post("/api/auth/login", response_model=AuthUserResponse)
@@ -1447,21 +1580,78 @@ async def deploy_project(
     project_id: str,
     request: Request,
     principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    async_query: bool = Query(default=False, alias="async"),
     payload: DeployProjectRequest | None = Body(default=None),
     deploy_service: DeployService = Depends(get_deploy_service),
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
 ) -> DeploymentResponse:
     await rate_limiter.check_action_rate(request, bucket="projects_deploy", limit=30, window_seconds=3600)
+    eff_payload = payload or DeployProjectRequest()
+    if async_query and not eff_payload.async_mode:
+        eff_payload = eff_payload.model_copy(update={"async_mode": True})
     try:
         return await deploy_service.deploy_project(
             project_id=project_id,
             principal=principal,
-            payload=payload,
+            payload=eff_payload,
         )
     except (GitHubValidationError, SecurityPolicyError, BranchboxConfigError) as exc:
         raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
     except GitHubAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.get("/api/deployments/check-subdomain", response_model=SubdomainCheckResponse)
+async def check_deployment_subdomain(
+    subdomain: str = Query(..., min_length=1, max_length=63),
+    project_id: str | None = Query(default=None),
+    principal: Annotated[AuthPrincipal, Depends(require_auth)] = ...,
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> SubdomainCheckResponse:
+    _ = principal
+    return await deploy_service.check_subdomain_availability(
+        subdomain=subdomain,
+        project_id=project_id,
+    )
+
+
+@app.get("/api/deployments/{deploy_id}", response_model=DeploymentDetailResponse)
+async def get_deployment_by_id(
+    deploy_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeploymentDetailResponse:
+    return await deploy_service.get_deployment_detail(
+        deploy_id=deploy_id,
+        principal=principal,
+    )
+
+
+@app.post("/api/deployments/{deploy_id}/promote", response_model=DeploymentResponse)
+async def promote_deployment_release(
+    deploy_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeploymentResponse:
+    return await deploy_service.promote_deployment(
+        deploy_id=deploy_id,
+        principal=principal,
+    )
+
+
+@app.post("/api/webhooks/github", response_model=GitHubWebhookResponse)
+async def github_webhook_handler(
+    request: Request,
+    x_hub_signature_256: str | None = Header(default=None),
+    x_github_event: str = Header(default="push"),
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> GitHubWebhookResponse:
+    raw_body = await request.body()
+    return await deploy_service.handle_github_webhook(
+        raw_body=raw_body,
+        signature_256=x_hub_signature_256,
+        github_event=x_github_event,
+    )
 
 
 @app.get("/api/projects/{project_id}/deployments", response_model=ProjectDeploymentsResponse)
@@ -1635,6 +1825,49 @@ async def get_project_deployment_logs(
         project_id=project_id,
         principal=principal,
         tail=tail,
+    )
+
+
+@app.get(
+    "/api/projects/{project_id}/deployments/{deploy_id}",
+    response_model=DeploymentDetailResponse,
+)
+async def get_project_deployment_release(
+    project_id: str,
+    deploy_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> DeploymentDetailResponse:
+    return await deploy_service.get_deployment_detail(
+        deploy_id=deploy_id,
+        principal=principal,
+        project_id=project_id,
+    )
+
+
+@app.get("/api/projects/{project_id}/deployments/{deploy_id}/stream")
+async def stream_project_deployment_events(
+    project_id: str,
+    deploy_id: str,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    deploy_service: DeployService = Depends(get_deploy_service),
+) -> StreamingResponse:
+    # Authenticate ownership before sending SSE headers (generator bodies run later).
+    await deploy_service.get_deployment_detail(
+        project_id=project_id, deploy_id=deploy_id, principal=principal,
+    )
+    event_gen = deploy_service.stream_deployment_events(
+        project_id=project_id,
+        deploy_id=deploy_id,
+        principal=principal,
+    )
+    return StreamingResponse(
+        event_gen,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

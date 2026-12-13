@@ -102,6 +102,12 @@ export interface StageTimings {
 }
 
 export interface DiagnosticDetail {
+  code?: string;
+  title?: string;
+  cause?: string;
+  file?: string | null;
+  line?: number | null;
+  fix?: string;
   error_code: string;
   failing_stage: string;
   category: "user_actionable" | "repo_config" | "platform" | "capacity" | "cancelled";
@@ -124,8 +130,11 @@ export interface SessionOverrides {
   root_subdir?: string | null;
   selected_apps?: string[];
   dockerfile_path?: string | null;
+  framework_preset?: string | null;
+  install_cmd?: string | null;
   build_cmd?: string | null;
   start_cmd?: string | null;
+  output_dir?: string | null;
   migrate_cmd?: string | null;
   seed_cmd?: string | null;
   setup_cmd?: string | null;
@@ -141,6 +150,7 @@ export interface SessionOverrides {
   services?: ServiceOverride[];
   allow_submodules?: boolean;
   allow_lfs?: boolean;
+  strip_amd64_platform?: boolean;
 }
 
 export interface MonorepoAppCandidate {
@@ -591,6 +601,9 @@ export interface ProjectResponse {
   created_at: string;
   settings?: Record<string, unknown> | null;
   secret_count?: number;
+  managed_pg_enabled?: boolean;
+  managed_redis_enabled?: boolean;
+  services?: ProjectServiceResponse[];
 }
 
 export interface ProjectSecretItem {
@@ -821,6 +834,8 @@ export function statusBadgeStyle(status: SessionStatus | SessionAggregateStatus)
   }
 }
 
+export type ServiceType = "web" | "static" | "worker";
+
 export type DeploymentStatus =
   | "pending"
   | "building"
@@ -838,6 +853,66 @@ export type DeploymentReleaseStatus =
   | "stopped"
   | "failed";
 
+export interface ProjectServiceInput {
+  name: string;
+  root_dir?: string;
+  service_type?: ServiceType;
+  route_prefix?: string | null;
+  framework_preset?: string | null;
+  install_cmd?: string | null;
+  build_cmd?: string | null;
+  start_cmd?: string | null;
+  output_dir?: string | null;
+  release_command?: string | null;
+  detected_port?: number | null;
+  sort_order?: number;
+}
+
+export interface ProjectServiceResponse {
+  id: string;
+  project_id: string;
+  name: string;
+  root_dir: string;
+  service_type: ServiceType;
+  route_prefix?: string | null;
+  framework_preset?: string | null;
+  install_cmd?: string | null;
+  build_cmd?: string | null;
+  start_cmd?: string | null;
+  output_dir?: string | null;
+  release_command?: string | null;
+  detected_port?: number | null;
+  sort_order: number;
+}
+
+export interface InspectedServiceItem {
+  name: string;
+  root_dir: string;
+  service_type: ServiceType;
+  route_prefix?: string | null;
+  framework: string;
+  package_manager?: string | null;
+  install_cmd: string;
+  build_cmd: string;
+  start_cmd: string;
+  output_dir: string;
+  release_command?: string | null;
+  detected_port?: number | null;
+}
+
+export interface DeploymentReleaseServiceState {
+  name: string;
+  service_type: ServiceType;
+  root_dir: string;
+  route_prefix?: string | null;
+  content_hash: string;
+  image_ref: string;
+  static_path?: string | null;
+  port?: number | null;
+  reused_cached: boolean;
+  status: string;
+}
+
 export interface DeploymentReleaseResponse {
   id: string;
   deployment_id: string;
@@ -852,6 +927,13 @@ export interface DeploymentReleaseResponse {
   build_duration_ms?: number | null;
   diagnostic?: DiagnosticDetail | null;
   error?: string | null;
+  branch?: string | null;
+  commit_message?: string | null;
+  trigger_type?: string;
+  build_stage?: string;
+  static_path?: string | null;
+  logs_tail?: string[];
+  services?: DeploymentReleaseServiceState[];
   created_at: string;
   deployed_at?: string | null;
 }
@@ -863,6 +945,7 @@ export interface DeploymentResponse {
   domain: string;
   url: string;
   image_ref: string;
+  service_type?: ServiceType;
   status: DeploymentStatus;
   active_release_id?: string | null;
   scale_to_zero: boolean;
@@ -872,9 +955,47 @@ export interface DeploymentResponse {
   data_volume_name?: string | null;
   detected_port?: number | null;
   last_error?: string | null;
+  auto_deploy?: boolean;
+  branch?: string | null;
+  root_dir?: string;
+  framework_preset?: string | null;
+  install_cmd?: string | null;
+  build_cmd?: string | null;
+  start_cmd?: string | null;
+  output_dir?: string | null;
+  release_command?: string | null;
+  managed_pg_enabled?: boolean;
+  managed_redis_enabled?: boolean;
+  services?: ProjectServiceResponse[];
   created_at: string;
   updated_at: string;
   releases: DeploymentReleaseResponse[];
+}
+
+export interface SubdomainCheckResponse {
+  subdomain: string;
+  available: boolean;
+  domain: string;
+  reason?: string | null;
+}
+
+export interface DeploymentDetailResponse {
+  deployment: DeploymentResponse;
+  release: DeploymentReleaseResponse;
+  logs: string[];
+}
+
+export interface DeploymentStreamEvent {
+  type: "snapshot" | "line" | "stage" | "done";
+  release_id: string;
+  deployment_id: string;
+  stage?: string;
+  status?: string | null;
+  line?: string | null;
+  logs?: string[];
+  error?: string | null;
+  diagnostic?: DiagnosticDetail | null;
+  done?: boolean;
 }
 
 export interface ProjectDeploymentsResponse {
@@ -953,4 +1074,96 @@ export interface DeploymentLogsResponse {
   container_name?: string | null;
   status: DeploymentStatus;
   lines: string[];
+}
+
+export interface GitHubRepoItem {
+  id: number;
+  full_name: string;
+  owner: string;
+  name: string;
+  private: boolean;
+  default_branch: string;
+  language?: string | null;
+  description?: string | null;
+  pushed_at?: string | null;
+  html_url: string;
+  installation_id?: number | null;
+  from_installation: boolean;
+  permissions: Record<string, boolean>;
+}
+
+export interface GitHubRepoListResponse {
+  items: GitHubRepoItem[];
+  owners: string[];
+  total: number;
+  cached: boolean;
+  install_url: string;
+}
+
+export interface GitHubInstallUrlResponse {
+  url: string;
+  configured: boolean;
+  app_slug?: string | null;
+}
+
+export interface GitHubInspectRootCandidate {
+  path: string;
+  label: string;
+  framework?: string | null;
+}
+
+export interface GitHubInspectEnvVarHint {
+  key: string;
+  required: boolean;
+  is_secret: boolean;
+  source: string;
+}
+
+export interface PreflightWarningItem {
+  kind:
+    | "missing_env"
+    | "localhost_url"
+    | "arm64_platform"
+    | "cuda_package"
+    | "info";
+  severity: "warning" | "error" | "info";
+  message: string;
+  file?: string | null;
+  line?: number | null;
+  snippet?: string | null;
+  key?: string | null;
+}
+
+export interface GitHubInspectResponse {
+  full_name: string;
+  owner: string;
+  name: string;
+  private: boolean;
+  html_url: string;
+  clone_url: string;
+  default_branch: string;
+  branch: string;
+  branches: string[];
+  root_dir: string;
+  candidate_roots: GitHubInspectRootCandidate[];
+  framework: string;
+  service_type?: ServiceType;
+  package_manager: string;
+  install_cmd: string;
+  build_cmd: string;
+  start_cmd: string;
+  output_dir: string;
+  suggested_subdomain: string;
+  env_example_keys: GitHubInspectEnvVarHint[];
+  missing_env_vars?: GitHubInspectEnvVarHint[];
+  preflight_warnings?: PreflightWarningItem[];
+  uses_sqlite?: boolean;
+  has_amd64_platform?: boolean;
+  has_prisma: boolean;
+  has_dockerfile: boolean;
+  needs_postgres?: boolean;
+  needs_redis?: boolean;
+  detected_release_command?: string | null;
+  compose_detected?: boolean;
+  services?: InspectedServiceItem[];
 }

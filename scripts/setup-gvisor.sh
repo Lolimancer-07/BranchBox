@@ -120,7 +120,8 @@ configure_docker_daemon() {
     .runtimes.runsc = {
       "path": $runsc_path,
       "runtimeArgs": [
-        "--platform=systrap"
+        "--platform=systrap",
+        "--overlay2=root:self,size=1g"
       ]
     }
   ' "${DAEMON_JSON}" > "${updated_tmp}"

@@ -86,6 +86,14 @@ export function TerminalPane({
       const { Terminal } = await import("@xterm/xterm");
       const { FitAddon } = await import("@xterm/addon-fit");
 
+      // Measure character cells only after the bundled font is ready, otherwise
+      // xterm locks onto a fallback font and the terminal looks different by host.
+      try {
+        await document.fonts?.load('12.5px "JetBrains Mono"');
+      } catch {
+        // Fall back to the next font in the stack if the webfont cannot load.
+      }
+
       if (isDisposed || !containerRef.current) return;
 
       // Clean existing terminal if any
@@ -95,6 +103,8 @@ export function TerminalPane({
         cursorBlink: true,
         cursorStyle: "bar",
         fontSize: 12.5,
+        fontWeight: "400",
+        fontWeightBold: "700",
         fontFamily:
           "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Menlo, Monaco, 'Courier New', monospace",
         letterSpacing: 0,

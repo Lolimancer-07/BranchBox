@@ -9,9 +9,11 @@ of hanging the branch forever.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("branchbox.migrations")
@@ -19,6 +21,78 @@ logger = logging.getLogger("branchbox.migrations")
 MAX_COMMAND_LENGTH = 1024
 MAX_TIMEOUT_SECONDS = 600
 MAX_RETRIES = 5
+
+
+def detect_staged_release_command(
+    service_dir: Path,
+    *,
+    package_manager: str | None = None,
+    explicit_override: str | None = None,
+) -> str | None:
+    """Resolve an explicit or auto-detected pre-cutover DB migration command for a service directory."""
+    if explicit_override is not None:
+        cleaned = explicit_override.strip()
+        if len(cleaned) > MAX_COMMAND_LENGTH:
+            raise ValueError(f"release_command exceeds {MAX_COMMAND_LENGTH} characters.")
+        if "\x00" in cleaned:
+            raise ValueError("release_command contains a NUL byte.")
+        return cleaned or None
+
+    if not service_dir.is_dir():
+        return None
+
+    # 1. Prisma migrations
+    pkg_json_path = service_dir / "package.json"
+    node_deps: set[str] = set()
+    if pkg_json_path.is_file():
+        try:
+            loaded = json.loads(pkg_json_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(loaded, dict):
+                for sect in ("dependencies", "devDependencies"):
+                    blk = loaded.get(sect)
+                    if isinstance(blk, dict):
+                        node_deps.update(str(k).lower() for k in blk.keys())
+        except Exception:
+            pass
+
+    has_prisma_schema = (service_dir / "prisma" / "schema.prisma").is_file()
+    has_prisma_migrations = (service_dir / "prisma" / "migrations").is_dir() and any(
+        (service_dir / "prisma" / "migrations").iterdir()
+    )
+    if has_prisma_migrations or (has_prisma_schema and ("prisma" in node_deps or "@prisma/client" in node_deps)):
+        pm = (package_manager or "").strip().lower()
+        if not pm:
+            if (service_dir / "pnpm-lock.yaml").is_file():
+                pm = "pnpm"
+            elif (service_dir / "bun.lockb").is_file() or (service_dir / "bun.lock").is_file():
+                pm = "bun"
+            elif (service_dir / "yarn.lock").is_file():
+                pm = "yarn"
+            else:
+                pm = "npm"
+        if pm == "pnpm":
+            return "pnpm exec prisma migrate deploy"
+        if pm == "bun":
+            return "bunx prisma migrate deploy"
+        if pm == "yarn":
+            return "yarn prisma migrate deploy"
+        return "npx prisma migrate deploy"
+
+    # 2. Alembic (Python / SQLAlchemy / FastAPI)
+    if (service_dir / "alembic.ini").is_file():
+        return "alembic upgrade head"
+
+    # 3. Django manage.py
+    if (service_dir / "manage.py").is_file():
+        py_text = ""
+        for fname in ("requirements.txt", "pyproject.toml"):
+            fp = service_dir / fname
+            if fp.is_file():
+                py_text += fp.read_text(encoding="utf-8", errors="ignore").lower()
+        if "django" in py_text:
+            return "python3 manage.py migrate --noinput"
+
+    return None
 
 
 @dataclass(frozen=True)

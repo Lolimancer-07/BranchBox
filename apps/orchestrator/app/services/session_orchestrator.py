@@ -160,7 +160,7 @@ def _sanitize_project_cache_id(raw_id: str | None) -> str:
 def _is_non_nixpacks_fixable_error(exc: BaseException) -> bool:
     parts = [str(exc)]
     tail = getattr(exc, "error_tail", None)
-    if isinstance(tail, list):
+    if isinstance(tail, (list, tuple)):
         parts.extend(str(item) for item in tail)
     combined = "\n".join(parts).lower()
     return any(
@@ -1303,7 +1303,7 @@ class SessionOrchestrator:
                     built_fast = True
                 except BuildError as fast_exc:
                     await sys_log(
-                        f"[fast-build] Slim build fell back to Nixpacks ({fast_exc})"
+                        f"[fast-build] Slim build fell back to Railpack ({fast_exc})"
                     )
 
         if not built_fast:
@@ -1589,6 +1589,7 @@ class SessionOrchestrator:
         export_cache: bool = False,
         export_cache_mode: str = "",
         unify_workspace: bool = False,
+        build_secrets: dict[str, str] | None = None,
     ) -> None:
         await sys_log(f"[branchbox] Stage: building {stack.mode} image {img_name}")
         effective_heal = heal_opts or BuildHealOptions()
@@ -1600,6 +1601,7 @@ class SessionOrchestrator:
                 cache_registry=cache_registry,
                 sys_log=sys_log,
                 build_call=lambda force_cold: build_polyglot_image(
+                    build_secrets=build_secrets,
                     clone_dir=clone_dir,
                     image_name=img_name,
                     stack=stack,
@@ -1627,7 +1629,7 @@ class SessionOrchestrator:
             )
         elif stack.mode == "standard":
             if not can_use_fast_standard(clone_dir, stack) or not stack.services:
-                raise BuildError("Standard template build not applicable; falling back to Nixpacks.")
+                raise BuildError("Standard template build not applicable; falling back to Railpack.")
             fast_cmd = stack.services[0].cmd
             await self._run_with_prewarmed_fallback(
                 stack=stack,
@@ -1635,6 +1637,7 @@ class SessionOrchestrator:
                 cache_registry=cache_registry,
                 sys_log=sys_log,
                 build_call=lambda force_cold: build_fast_standard_image(
+                    build_secrets=build_secrets,
                     clone_dir=clone_dir,
                     image_name=img_name,
                     stack=stack,
@@ -1685,10 +1688,14 @@ class SessionOrchestrator:
                 )
                 native_build_args.setdefault("NEXT_TELEMETRY_DISABLED", "1")
             await build_native_dockerfile_image(
+                build_secrets=build_secrets,
                 clone_dir=clone_dir,
                 image_name=img_name,
                 stack=stack,
                 build_args=native_build_args,
+                exclude_vcs_context=exclude_vcs_context,
+                export_cache=export_cache,
+                export_cache_mode=export_cache_mode,
                 docker_buildkit=self.settings.docker_buildkit,
                 log_cb=build_log,
                 timeout_seconds=self.settings.build_timeout_seconds,
@@ -1706,6 +1713,7 @@ class SessionOrchestrator:
                 cache_registry=cache_registry,
                 sys_log=sys_log,
                 build_call=lambda force_cold: build_recipe_image(
+                    build_secrets=build_secrets,
                     clone_dir=clone_dir,
                     image_name=img_name,
                     stack=stack,
@@ -1728,18 +1736,80 @@ class SessionOrchestrator:
                 ),
             )
         else:
-            await self._build_nixpacks_or_fast(
+            svc = stack.services[0] if stack.services else None
+            await build_with_nixpacks(
+                clone_dir=clone_dir / stack.root_subdir, image_name=img_name,
+                docker_buildkit=True, log_cb=build_log,
+                start_cmd=svc.cmd if svc and svc.cmd not in {"nixpacks-start", "railpack-start"} else None,
+                build_cmd=svc.build_cmd if svc else None,
+                timeout_seconds=self.settings.build_timeout_seconds,
+                build_worker_url=self.settings.build_worker_url,
+                build_worker_token=self.settings.build_worker_token,
+                require_build_worker=True, build_secrets=build_secrets,
+                cache_registry=cache_registry, cache_key=cache_key,
+                telemetry_out=telemetry_out, exclude_vcs_context=exclude_vcs_context,
+            )
+
+    async def build_static_bundle(
+        self,
+        *,
+        clone_dir: Path,
+        dest_dir: Path,
+        stack: DetectedStack,
+        build_log: Callable[[str], Awaitable[None]],
+        sys_log: Callable[[str], Awaitable[None]],
+        cache_registry: str = "",
+        cache_key: str = "",
+        project_cache_id: str = "",
+        build_secrets: dict[str, str] | None = None,
+    ) -> DetectedStack:
+        """Build static frontend assets into a host release directory for shared Nginx hosting."""
+        from app.services.builder import copy_static_tree
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(dest_dir, 0o755)
+        if stack.mode == "static_html" and not stack.services[0].build_cmd if stack.services else stack.mode == "static_html":
+            static_sub = (stack.static_root or stack.output_dir or ".").strip("/")
+            src_root = clone_dir if not static_sub or static_sub == "." else (clone_dir / static_sub)
+            copied = await asyncio.to_thread(copy_static_tree, src_root, dest_dir)
+            if copied == 0:
+                raise BuildError(f"Static HTML directory '{static_sub or '.'}' contains no servable files.")
+            await build_log(f"[static-host] Packaged {copied} static asset(s) directly without container overhead")
+            return stack
+
+        spa_dir = stack.static_spa_output_dir or stack.output_dir or "dist"
+        eff_stack = stack.model_copy(
+            update={
+                "preview_mode": "production",
+                "mode": "standard",
+                "static_spa_output_dir": spa_dir,
+            }
+        )
+        start_cmd = eff_stack.services[0].cmd if eff_stack.services else "echo static"
+        await build_log(f"[static-host] Exporting static SPA output ('{spa_dir}') for shared host...")
+        async with self.build_scheduler.slot(f"static:{project_cache_id or dest_dir.name}"):
+            await build_fast_standard_image(
                 clone_dir=clone_dir,
-                img_name=img_name,
-                stack=stack,
-                build_log=build_log,
-                sys_log=sys_log,
+                image_name=f"static-{project_cache_id or dest_dir.name}",
+                stack=eff_stack,
+                start_cmd=start_cmd,
+                docker_buildkit=self.settings.docker_buildkit,
+                log_cb=build_log,
+                timeout_seconds=self.settings.build_timeout_seconds,
+                docker_client=self.docker,
+                build_worker_url=self.settings.build_worker_url,
+                build_worker_token=self.settings.build_worker_token,
+                require_build_worker=self.settings.require_build_worker,
                 cache_registry=cache_registry,
                 cache_key=cache_key,
-                telemetry_out=telemetry_out,
-                heal_opts=effective_heal,
-                exclude_vcs_context=exclude_vcs_context,
+                exclude_vcs_context=True,
+                project_cache_id=project_cache_id,
+                build_secrets=build_secrets,
+                static_export_only=True,
+                static_dest_dir=dest_dir,
             )
+        await sys_log(f"[static-host] Static export ready in {dest_dir}")
+        return eff_stack
 
     async def build_production_image(
         self,
@@ -1757,7 +1827,8 @@ class SessionOrchestrator:
         project_cache_id: str = "",
         export_cache: bool = False,
         export_cache_mode: str = "",
-    ) -> None:
+        build_secrets: dict[str, str] | None = None,
+    ) -> DetectedStack:
         """Build an immutable production image, allowing Next.js TS/ESLint fallback only if strict build fails on type/lint."""
         if stack.preview_mode != "production" and stack.mode != "native_dockerfile":
             raise BuildError("Production deployments must use preview_mode='production'.")
@@ -1768,20 +1839,60 @@ class SessionOrchestrator:
             prod_extra_kwargs["export_cache"] = True
         if export_cache_mode:
             prod_extra_kwargs["export_cache_mode"] = export_cache_mode
-        await self._build_single_stack(
-            clone_dir=clone_dir,
-            img_name=img_name,
-            stack=stack,
-            public_env=public_env,
-            build_log=build_log,
-            sys_log=sys_log,
-            cache_registry=cache_registry,
-            cache_key=cache_key,
-            telemetry_out=telemetry_out,
-            heal_opts=BuildHealOptions(allow_next_ts_fallback=allow_next_ts_fallback),
-            exclude_vcs_context=True,
-            **prod_extra_kwargs,
-        )
+        if build_secrets:
+            prod_extra_kwargs["build_secrets"] = build_secrets
+        attempt_tail: list[str] = []
+
+        async def tracked(line: str) -> None:
+            attempt_tail.append(line)
+            del attempt_tail[:-160]
+            await build_log(line)
+
+        async def build(candidate: DetectedStack) -> None:
+            await self._build_single_stack(
+                clone_dir=clone_dir, img_name=img_name, stack=candidate, public_env=public_env,
+                build_log=tracked, sys_log=sys_log, cache_registry=cache_registry,
+                cache_key=cache_key, telemetry_out=telemetry_out,
+                heal_opts=BuildHealOptions(allow_next_ts_fallback=allow_next_ts_fallback),
+                exclude_vcs_context=True, **prod_extra_kwargs,
+            )
+
+        async with self.build_scheduler.slot(f"deploy:{project_cache_id or img_name}"):
+            try:
+                await build(stack)
+                return stack
+            except BuildError as exc:
+                primary_error = exc
+            if stack.mode == "native_dockerfile":
+                # Preserve the selected root and explicit commands when moving to recipes.
+                await sys_log("[branchbox] Dockerfile failed; trying detected smart recipe")
+                svc = stack.services[0] if stack.services else None
+                stack = await asyncio.to_thread(
+                    detect_stack, clone_dir, allow_native_dockerfile=False,
+                    overrides=SessionOverrides(root_subdir=stack.root_subdir, preview_mode="production",
+                                               install_cmd=stack.install_cmd, output_dir=stack.output_dir),
+                    default_preview_mode="production",
+                )
+                try:
+                    attempt_tail.clear()
+                    await build(stack)
+                    return stack
+                except BuildError as exc:
+                    primary_error = exc
+            failure = BuildError(str(primary_error), error_tail=attempt_tail or primary_error.error_tail)
+            if _is_non_nixpacks_fixable_error(failure):
+                raise failure
+            if stack.mode not in {"standard", "recipe", "polyglot_supervisor"}:
+                raise failure
+            await sys_log("[railpack] No usable smart recipe; preparing fallback")
+            fallback = stack.model_copy(update={"mode": "nixpacks"})
+            try:
+                await build(fallback)
+            except BuildError as exc:
+                if "prepare failed" in str(exc).lower():
+                    raise failure from exc
+                raise
+            return fallback
 
     async def _build_with_fallbacks(
         self,
@@ -1951,7 +2062,7 @@ class SessionOrchestrator:
                     unify_workspace=unify_workspace,
                 )
 
-            # 2. If recipe or polyglot failed, try fast Node standard build before falling back to Nixpacks
+            # 2. If recipe or polyglot failed, try fast Node standard build before falling back to Railpack
             if stack.mode == "polyglot_supervisor" and stack.has_node:
                 node_web_svc = next((s for s in stack.services if s.kind == "node_web"), None)
                 if node_web_svc is not None:
@@ -2036,12 +2147,11 @@ class SessionOrchestrator:
                 and (stack.source != "heuristic" or stack.mode == "recipe" or bool(stack.services and stack.services[0].cmd))
             )
             if stack.mode in {"standard", "recipe", "polyglot_supervisor"} and skip_nixpacks:
-                await sys_log(
-                    f"[{stack.mode}] Skipping Nixpacks fallback because build failed with a concrete dependency, compile, or disk error."
-                )
+                await sys_log(f"[{stack.mode}] Build failed with a concrete dependency, compile, or disk error.")
+                raise primary_exc
             elif stack.mode in {"standard", "recipe", "polyglot_supervisor"}:
                 await sys_log(
-                    f"[{stack.mode}] Build failed ({primary_exc}); falling back to Nixpacks..."
+                    f"[{stack.mode}] Build failed ({primary_exc}); falling back to Railpack..."
                 )
                 await asyncio.to_thread(shutil.rmtree, clone_dir / ".branchbox", True)
                 nix_target = clone_dir

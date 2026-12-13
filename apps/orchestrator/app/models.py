@@ -117,6 +117,21 @@ class Project(Base):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     settings_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    managed_pg_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
+    managed_pg_role: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    managed_pg_db: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    managed_redis_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
+    managed_redis_user: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     user: Mapped[User] = relationship(back_populates="projects")
@@ -124,6 +139,12 @@ class Project(Base):
         back_populates="project",
         cascade="all, delete-orphan",
         passive_deletes=True,
+    )
+    services: Mapped[list[ProjectService]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="ProjectService.sort_order.asc()",
     )
     deployments: Mapped[list[Deployment]] = relationship(
         back_populates="project",
@@ -135,6 +156,52 @@ class Project(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+
+
+class ProjectService(Base):
+    __tablename__ = "project_services"
+    __table_args__ = (
+        CheckConstraint(
+            "service_type IN ('web', 'static', 'worker')",
+            name="ck_project_services_type",
+        ),
+        UniqueConstraint("project_id", "name", name="uq_project_services_project_name"),
+        Index("idx_project_services_project_order", "project_id", "sort_order"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    root_dir: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+        default=".",
+        server_default=".",
+    )
+    service_type: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="web",
+        server_default="web",
+    )
+    route_prefix: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    framework_preset: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    install_cmd: Mapped[str | None] = mapped_column(Text, nullable=True)
+    build_cmd: Mapped[str | None] = mapped_column(Text, nullable=True)
+    start_cmd: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output_dir: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    release_command: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detected_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    project: Mapped[Project] = relationship(back_populates="services")
 
 
 class ProjectSecret(Base):
@@ -164,6 +231,10 @@ class Deployment(Base):
             "status IN ('pending', 'building', 'starting', 'live', 'sleeping', 'stopped', 'failed')",
             name="ck_deployments_status",
         ),
+        CheckConstraint(
+            "service_type IN ('web', 'static', 'worker')",
+            name="ck_deployments_service_type",
+        ),
         UniqueConstraint("project_id", name="uq_deployments_project_id"),
         UniqueConstraint("subdomain", name="uq_deployments_subdomain"),
         Index("idx_deployments_project_created", "project_id", "created_at"),
@@ -177,6 +248,12 @@ class Deployment(Base):
         index=True,
     )
     subdomain: Mapped[str] = mapped_column(String(128), nullable=False)
+    service_type: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="web",
+        server_default="web",
+    )
     image_ref: Mapped[str] = mapped_column(Text, nullable=False, default="")
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
@@ -208,6 +285,25 @@ class Deployment(Base):
     data_volume_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     detected_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    auto_deploy: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
+    branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    root_dir: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+        default=".",
+        server_default=".",
+    )
+    framework_preset: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    install_cmd: Mapped[str | None] = mapped_column(Text, nullable=True)
+    build_cmd: Mapped[str | None] = mapped_column(Text, nullable=True)
+    start_cmd: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output_dir: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    release_command: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
@@ -247,6 +343,7 @@ class DeploymentRelease(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     image_ref: Mapped[str] = mapped_column(Text, nullable=False)
+    static_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="building")
     container_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     container_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -257,6 +354,23 @@ class DeploymentRelease(Base):
     build_duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
     diagnostic_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    commit_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trigger_type: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="manual",
+        server_default="manual",
+    )
+    build_stage: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="queued",
+        server_default="queued",
+    )
+    logs_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stack_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    service_states_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     deployed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

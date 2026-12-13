@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
@@ -429,9 +430,22 @@ export default function ProjectDeploymentsModal({
                   Production Deployments · {projectName}
                 </h2>
                 {deployment && <DeployStatusPill status={deployment.status} />}
+                {deployment?.service_type === "static" && (
+                  <span className="rounded border border-[#A5F3FC] bg-[#ECFEFF] px-1.5 py-0.5 text-[10px] font-medium text-[#0E7490]">
+                    Static Site
+                  </span>
+                )}
+                {deployment?.service_type === "worker" && (
+                  <span className="rounded border border-[#E5E7EB] bg-[#F8FAFC] px-1.5 py-0.5 text-[10px] font-medium text-[#111827]">
+                    Background Worker
+                  </span>
+                )}
               </div>
               <p className="truncate font-mono text-[11px] text-[#64748B]">
-                {deployment?.url || (deployBaseDomain ? `*.${deployBaseDomain}` : "Production hosting")}
+                {deployment?.service_type === "worker"
+                  ? "Always-On Worker (no public HTTP route)"
+                  : deployment?.url ||
+                    (deployBaseDomain ? `*.${deployBaseDomain}` : "Production hosting")}
               </p>
             </div>
           </div>
@@ -547,50 +561,77 @@ export default function ProjectDeploymentsModal({
           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E7EB] pt-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-3">
               <span className="font-medium text-[#64748B]">Hosting Mode:</span>
-              <div className="inline-flex rounded-md border border-[#E5E7EB] bg-[#FFFFFF] p-0.5">
-                <button
-                  type="button"
-                  disabled={busyAction === "settings"}
-                  onClick={() => void handleUpdateScaleSettings(true, idleTimeoutInput)}
-                  className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                    scaleToZeroInput
-                      ? "bg-[#ECFEFF] text-[#0E7490]"
-                      : "text-[#64748B] hover:text-[#111827]"
-                  }`}
-                >
-                  Scale-to-Zero
-                </button>
-                <button
-                  type="button"
-                  disabled={busyAction === "settings"}
-                  onClick={() => void handleUpdateScaleSettings(false, idleTimeoutInput)}
-                  className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                    !scaleToZeroInput
-                      ? "bg-[#111827] text-white"
-                      : "text-[#64748B] hover:text-[#111827]"
-                  }`}
-                >
-                  Always-On
-                </button>
-              </div>
-              {scaleToZeroInput && (
-                <label className="inline-flex items-center gap-1.5 text-[11px] text-[#64748B]">
-                  <span>Idle sleep:</span>
-                  <select
-                    aria-label="Scale-to-zero idle timeout"
-                    value={idleTimeoutInput}
-                    disabled={busyAction === "settings"}
-                    onChange={(e) =>
-                      void handleUpdateScaleSettings(true, Number(e.target.value))
-                    }
-                    className="h-6 rounded border border-[#E5E7EB] bg-[#FFFFFF] px-1.5 font-mono text-[11px] text-[#111827]"
-                  >
-                    <option value={300}>5m</option>
-                    <option value={900}>15m</option>
-                    <option value={1800}>30m</option>
-                    <option value={3600}>1h</option>
-                  </select>
-                </label>
+              {deployment?.service_type === "static" ? (
+                <span className="rounded border border-[#A5F3FC] bg-[#ECFEFF] px-2 py-0.5 text-[11px] font-medium text-[#0E7490]">
+                  Shared Static Host (0 idle RAM)
+                </span>
+              ) : deployment?.service_type === "worker" ? (
+                <span className="rounded border border-[#E5E7EB] bg-[#FFFFFF] px-2 py-0.5 text-[11px] font-medium text-[#111827]">
+                  Always-On Worker
+                </span>
+              ) : (
+                <>
+                  <div className="inline-flex rounded-md border border-[#E5E7EB] bg-[#FFFFFF] p-0.5">
+                    <button
+                      type="button"
+                      disabled={busyAction === "settings"}
+                      onClick={() => void handleUpdateScaleSettings(true, idleTimeoutInput)}
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                        scaleToZeroInput
+                          ? "bg-[#ECFEFF] text-[#0E7490]"
+                          : "text-[#64748B] hover:text-[#111827]"
+                      }`}
+                    >
+                      Scale-to-Zero
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction === "settings"}
+                      onClick={() => void handleUpdateScaleSettings(false, idleTimeoutInput)}
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                        !scaleToZeroInput
+                          ? "bg-[#111827] text-white"
+                          : "text-[#64748B] hover:text-[#111827]"
+                      }`}
+                    >
+                      Always-On
+                    </button>
+                  </div>
+                  {scaleToZeroInput && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#64748B]">
+                      <span>Idle sleep:</span>
+                      <select
+                        aria-label="Scale-to-zero idle timeout"
+                        value={idleTimeoutInput}
+                        disabled={busyAction === "settings"}
+                        onChange={(e) =>
+                          void handleUpdateScaleSettings(true, Number(e.target.value))
+                        }
+                        className="h-6 rounded border border-[#E5E7EB] bg-[#FFFFFF] px-1.5 font-mono text-[11px] text-[#111827]"
+                      >
+                        <option value={300}>5m</option>
+                        <option value={900}>15m</option>
+                        <option value={1800}>30m</option>
+                        <option value={3600}>1h</option>
+                      </select>
+                    </label>
+                  )}
+                </>
+              )}
+              {deployment?.managed_pg_enabled && (
+                <span className="rounded border border-[#A5F3FC] bg-[#ECFEFF] px-2 py-0.5 font-mono text-[10px] font-medium text-[#0E7490]">
+                  Managed Postgres
+                </span>
+              )}
+              {deployment?.managed_redis_enabled && (
+                <span className="rounded border border-[#A5F3FC] bg-[#ECFEFF] px-2 py-0.5 font-mono text-[10px] font-medium text-[#0E7490]">
+                  Managed Redis
+                </span>
+              )}
+              {deployment?.services && deployment.services.length > 1 && (
+                <span className="rounded border border-[#E5E7EB] bg-white px-2 py-0.5 font-mono text-[10px] text-[#64748B]">
+                  {deployment.services.length} services
+                </span>
               )}
             </div>
 
@@ -826,19 +867,27 @@ export default function ProjectDeploymentsModal({
                               </div>
                             )}
                           </div>
-                          {canRollback && (
-                            <button
-                              type="button"
-                              disabled={busyAction !== null || isDeploying}
-                              onClick={() => void handleRollback(rel.id, rel.version)}
-                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#111827] hover:border-[#0891B2] hover:text-[#0E7490] disabled:opacity-50"
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <Link
+                              href={`/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(rel.id)}`}
+                              className="inline-flex h-7 items-center gap-1 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#64748B] hover:border-[#0891B2] hover:text-[#111827]"
                             >
-                              <RotateCcw className="h-3 w-3" />
-                              <span>
-                                {busyAction === `rollback-${rel.id}` ? "Rolling back..." : "Rollback"}
-                              </span>
-                            </button>
-                          )}
+                              <span>Inspect</span>
+                            </Link>
+                            {canRollback && (
+                              <button
+                                type="button"
+                                disabled={busyAction !== null || isDeploying}
+                                onClick={() => void handleRollback(rel.id, rel.version)}
+                                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-2.5 text-[11px] font-medium text-[#111827] hover:border-[#0891B2] hover:text-[#0E7490] disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                <span>
+                                  {busyAction === `rollback-${rel.id}` ? "Rolling back..." : "Rollback"}
+                                </span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                         {hasLogs && isLogsOpen && (
                           <div className="overflow-hidden rounded-md border border-[#FECACA] bg-[#FEF2F2]/60">

@@ -479,7 +479,7 @@ class GitHubAuthService:
             stmt = select(User).where(User.id == user_id)
             return (await db_session.execute(stmt)).scalar_one_or_none()
 
-    async def get_valid_github_token(self, user_id: str) -> str:
+    async def get_valid_github_token(self, user_id: str, *, rejected_token: str | None = None) -> str:
         """Return a valid GitHub access token, refreshing & rotating atomically if near expiry."""
         lock = self._get_user_lock(user_id)
         async with lock:
@@ -496,8 +496,15 @@ class GitHubAuthService:
 
                     now = datetime.now(UTC)
                     expires_at = ensure_utc(tok_row.expires_at)
-                    if expires_at is None or expires_at > now + timedelta(seconds=TOKEN_REFRESH_SKEW_SECONDS):
-                        return self.crypto.decrypt(tok_row.access_token_enc)
+                    current_access_token = self.crypto.decrypt(tok_row.access_token_enc)
+                    # A concurrent request may already have rotated the rejected token.
+                    needs_forced_refresh = rejected_token is not None and hmac.compare_digest(
+                        current_access_token, rejected_token
+                    )
+                    if not needs_forced_refresh and (
+                        expires_at is None or expires_at > now + timedelta(seconds=TOKEN_REFRESH_SKEW_SECONDS)
+                    ):
+                        return current_access_token
 
                     if not tok_row.refresh_token_enc:
                         raise GitHubTokenExpiredError(

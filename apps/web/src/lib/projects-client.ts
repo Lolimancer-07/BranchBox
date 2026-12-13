@@ -9,14 +9,22 @@ import {
   type DeleteCustomDomainResponse,
   type DeleteDeploymentResponse,
   type DeleteProjectResponse,
+  type DeploymentDetailResponse,
   type DeploymentLogsResponse,
   type DeploymentMetricsResponse,
   type DeploymentResponse,
+  type DeploymentStreamEvent,
+  type GitHubInspectResponse,
+  type GitHubInstallUrlResponse,
+  type GitHubRepoListResponse,
   type GitStatusResponse,
   type ProjectDeploymentsResponse,
   type ProjectResponse,
   type ProjectSecretsResponse,
+  type ProjectServiceInput,
+  type ServiceType,
   type SessionOverrides,
+  type SubdomainCheckResponse,
 } from "../components/types";
 
 export function isGitHubAccountUser(
@@ -82,6 +90,9 @@ export async function createGitProject(params: {
   overrides?: SessionOverrides | null;
   secrets?: Record<string, string>;
   autoStart?: boolean;
+  attachManagedPg?: boolean;
+  attachManagedRedis?: boolean;
+  services?: ProjectServiceInput[];
 }): Promise<ProjectResponse> {
   const res = await apiFetch("/api/projects", {
     method: "POST",
@@ -93,6 +104,9 @@ export async function createGitProject(params: {
       overrides: params.overrides ?? undefined,
       secrets: params.secrets && Object.keys(params.secrets).length > 0 ? params.secrets : undefined,
       auto_start: params.autoStart ?? true,
+      attach_managed_pg: params.attachManagedPg ?? false,
+      attach_managed_redis: params.attachManagedRedis ?? false,
+      services: params.services && params.services.length > 0 ? params.services : undefined,
     }),
   });
   return readApiJson<ProjectResponse>(res, "Failed to create persistent project.");
@@ -168,18 +182,49 @@ export async function triggerProjectDeploy(
   params?: {
     subdomain?: string;
     branch?: string;
+    service_type?: ServiceType;
     scale_to_zero?: boolean;
     idle_timeout_seconds?: number;
+    enable_data_volume?: boolean;
+    async_mode?: boolean;
+    root_dir?: string;
+    framework_preset?: string;
+    install_cmd?: string;
+    build_cmd?: string;
+    start_cmd?: string;
+    output_dir?: string;
+    release_command?: string;
+    strip_amd64_platform?: boolean;
+    auto_deploy?: boolean;
+    attach_managed_pg?: boolean;
+    attach_managed_redis?: boolean;
+    services?: ProjectServiceInput[];
   }
 ): Promise<DeploymentResponse> {
-  const res = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/deploy`, {
+  const qs = params?.async_mode ? "?async=1" : "";
+  const res = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/deploy${qs}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       subdomain: params?.subdomain?.trim() || undefined,
       branch: params?.branch?.trim() || undefined,
+      service_type: params?.service_type,
       scale_to_zero: params?.scale_to_zero,
       idle_timeout_seconds: params?.idle_timeout_seconds,
+      enable_data_volume: params?.enable_data_volume,
+      async_mode: params?.async_mode ?? false,
+      root_dir: params?.root_dir?.trim() || undefined,
+      framework_preset: params?.framework_preset?.trim() || undefined,
+      install_cmd: params?.install_cmd !== undefined ? params.install_cmd : undefined,
+      build_cmd: params?.build_cmd !== undefined ? params.build_cmd : undefined,
+      start_cmd: params?.start_cmd !== undefined ? params.start_cmd : undefined,
+      output_dir: params?.output_dir !== undefined ? params.output_dir : undefined,
+      release_command: params?.release_command !== undefined ? params.release_command : undefined,
+      strip_amd64_platform: params?.strip_amd64_platform,
+      auto_deploy: params?.auto_deploy,
+      attach_managed_pg: params?.attach_managed_pg,
+      attach_managed_redis: params?.attach_managed_redis,
+      services: params?.services && params.services.length > 0 ? params.services : undefined,
     }),
   });
   return readApiJson<DeploymentResponse>(res, "Production deployment failed.");
@@ -233,7 +278,20 @@ export async function deleteProjectDeployment(
 
 export async function updateProjectDeploymentSettings(
   projectId: string,
-  params: { scale_to_zero?: boolean; idle_timeout_seconds?: number }
+  params: {
+    service_type?: ServiceType;
+    scale_to_zero?: boolean;
+    idle_timeout_seconds?: number;
+    auto_deploy?: boolean;
+    branch?: string;
+    root_dir?: string;
+    framework_preset?: string;
+    install_cmd?: string;
+    build_cmd?: string;
+    start_cmd?: string;
+    output_dir?: string;
+    release_command?: string;
+  }
 ): Promise<DeploymentResponse> {
   const res = await apiFetch(
     `/api/projects/${encodeURIComponent(projectId)}/deployments`,
@@ -304,4 +362,142 @@ export async function getDeploymentLogs(
     `/api/projects/${encodeURIComponent(projectId)}/deployments/logs?tail=${tail}`
   );
   return readApiJson<DeploymentLogsResponse>(res, "Failed to load deployment logs.");
+}
+
+export async function listGitHubRepos(params?: {
+  q?: string;
+  owner?: string;
+  refresh?: boolean;
+}): Promise<GitHubRepoListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.q?.trim()) qs.set("q", params.q.trim());
+  if (params?.owner?.trim()) qs.set("owner", params.owner.trim());
+  if (params?.refresh) qs.set("refresh", "1");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await apiFetch(`/api/github/repos${suffix}`);
+  return readApiJson<GitHubRepoListResponse>(res, "Failed to load GitHub repositories.");
+}
+
+export async function getGitHubInstallUrl(): Promise<GitHubInstallUrlResponse> {
+  const res = await apiFetch("/api/github/install-url");
+  return readApiJson<GitHubInstallUrlResponse>(
+    res,
+    "Failed to resolve GitHub App installation URL."
+  );
+}
+
+export async function inspectGitHubRepo(params: {
+  full_name: string;
+  branch?: string;
+  root_dir?: string;
+}): Promise<GitHubInspectResponse> {
+  const res = await apiFetch("/api/github/inspect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      full_name: params.full_name.trim(),
+      branch: params.branch?.trim() || undefined,
+      root_dir: params.root_dir?.trim() || undefined,
+    }),
+  });
+  return readApiJson<GitHubInspectResponse>(
+    res,
+    "Failed to inspect GitHub repository."
+  );
+}
+
+export async function checkSubdomainAvailability(
+  subdomain: string,
+  projectId?: string
+): Promise<SubdomainCheckResponse> {
+  const qs = new URLSearchParams({ subdomain: subdomain.trim() });
+  if (projectId?.trim()) qs.set("project_id", projectId.trim());
+  const res = await apiFetch(`/api/deployments/check-subdomain?${qs.toString()}`);
+  return readApiJson<SubdomainCheckResponse>(
+    res,
+    "Failed to validate deployment subdomain."
+  );
+}
+
+export async function getDeploymentDetail(
+  projectId: string,
+  deployId: string
+): Promise<DeploymentDetailResponse> {
+  const res = await apiFetch(
+    `/api/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deployId)}`
+  );
+  return readApiJson<DeploymentDetailResponse>(
+    res,
+    "Failed to load deployment details."
+  );
+}
+
+export async function promoteDeployment(
+  deployId: string
+): Promise<DeploymentResponse> {
+  const res = await apiFetch(
+    `/api/deployments/${encodeURIComponent(deployId)}/promote`,
+    { method: "POST" }
+  );
+  return readApiJson<DeploymentResponse>(res, "Failed to promote deployment.");
+}
+
+export function subscribeDeploymentStream(
+  projectId: string,
+  deployId: string,
+  handlers: {
+    onEvent: (event: DeploymentStreamEvent) => void;
+    onError?: (err: Error) => void;
+  }
+): () => void {
+  const controller = new AbortController();
+  const path = `/api/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(
+    deployId
+  )}/stream`;
+
+  void (async () => {
+    try {
+      const res = await apiFetch(path, {
+        headers: { Accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`Deployment stream failed (HTTP ${res.status}).`);
+      }
+      if (!res.body) return;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const chunks = buffer.split("\n\n");
+        buffer = chunks.pop() ?? "";
+        for (const chunk of chunks) {
+          for (const rawLine of chunk.split("\n")) {
+            const trimmed = rawLine.trim();
+            if (!trimmed.startsWith("data:")) continue;
+            const jsonText = trimmed.slice(5).trim();
+            if (!jsonText) continue;
+            try {
+              const parsed = JSON.parse(jsonText) as DeploymentStreamEvent;
+              handlers.onEvent(parsed);
+            } catch {
+              // Skip malformed chunk cleanly
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      handlers.onError?.(
+        err instanceof Error ? err : new Error("Deployment stream connection error.")
+      );
+    }
+  })();
+
+  return () => {
+    controller.abort();
+  };
 }

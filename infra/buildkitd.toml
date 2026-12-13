@@ -2,9 +2,10 @@
   enabled = true
   gc = true
   gcKeepStorage = 5120
+  max-parallelism = 2
 
 [[worker.oci.gcpolicy]]
-  keepDuration = 259200
+  keepDuration = 172800
   keepBytes = 4294967296
   filters = ["type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
 

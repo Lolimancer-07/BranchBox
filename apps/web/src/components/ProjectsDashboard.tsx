@@ -22,6 +22,7 @@ import {
 
 import AccountMenu from "./AccountMenu";
 import { BrandLogo } from "./BrandLogo";
+import GitHubRepoImportPanel from "./GitHubRepoImportPanel";
 import ProjectDeploymentsModal from "./ProjectDeploymentsModal";
 import ProjectSecretsModal from "./ProjectSecretsModal";
 import { RepoForm } from "./RepoForm";
@@ -416,6 +417,23 @@ export default function ProjectsDashboard({
                   compact
                 />
               </section>
+            )}
+
+            {isGitHubUser && (
+              <div className="mt-5">
+                <GitHubRepoImportPanel
+                  enabled={isGitHubUser}
+                  existingProjects={projects}
+                  onProjectOpened={(proj) => {
+                    setProjects((prev) => [
+                      proj,
+                      ...prev.filter((p) => p.id !== proj.id),
+                    ]);
+                  }}
+                  onNavigate={onNavigate}
+                  maxItems={12}
+                />
+              </div>
             )}
 
             <section className="mt-6" aria-label="Projects list">

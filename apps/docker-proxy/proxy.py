@@ -33,7 +33,7 @@ ALLOWED_GET_PATTERNS = (
     re.compile(r"^/networks$"),
     re.compile(r"^/networks/[A-Za-z0-9_.-]+$"),
     re.compile(r"^/volumes$"),
-    re.compile(r"^/volumes/branchbox-(?:ws|data)-[a-z0-9-]+$"),
+    re.compile(r"^/volumes/(?:branchbox-(?:ws|data)|bb-data)-[a-z0-9-]+$"),
     re.compile(r"^/exec/[A-Za-z0-9_.-]+/json$"),
 )
 
@@ -55,7 +55,7 @@ SABLIER_CONTAINER_LIFECYCLE_RE = re.compile(
 CONTAINER_DELETE_RE = re.compile(r"^/containers/([A-Za-z0-9_.-]+)$")
 NETWORK_MUTATION_RE = re.compile(r"^/networks/([A-Za-z0-9_.-]+)(?:/(connect|disconnect))?$")
 VOLUME_MUTATION_RE = re.compile(r"^/volumes/([A-Za-z0-9_.-]+)$")
-MANAGED_VOLUME_NAME_RE = re.compile(r"^branchbox-(?:ws|data)-[a-z0-9-]+$")
+MANAGED_VOLUME_NAME_RE = re.compile(r"^(?:branchbox-(?:ws|data)|bb-data)-[a-z0-9-]+$")
 EXEC_ACTION_RE = re.compile(r"^/exec/([A-Za-z0-9_.-]+)/(start|resize)$")
 IMAGE_MUTATION_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@%-]+)$")
 IMAGE_TAG_RE = re.compile(r"^/images/([A-Za-z0-9_.:/@%-]+)/tag$")
@@ -68,6 +68,7 @@ ALLOWED_LOCAL_PULL_REPO = "127.0.0.1:5000/branchbox/builds"
 ALLOWED_LOCAL_PULL_RE = re.compile(
     r"^(?:127\.0\.0\.1|localhost|registry|branchbox-registry):5000/(?:branchbox/builds|deploy-[a-z0-9][a-z0-9_.-]{0,96})$"
 )
+TENANT_CONNECTABLE_INFRA_RE = re.compile(r"^/?(?:branchbox-)?tenant-(?:pgbouncer|redis)$")
 
 
 def strip_api_version(path_only: str) -> str:
@@ -113,10 +114,12 @@ def validate_container_create_payload(
             False,
             f"NetworkMode '{net_mode}' is forbidden for role='{role}'; must use an isolated 'branchbox-iso-*' network.",
         )
-    if role == "deploy" and not net_mode.startswith("branchbox-deploy-"):
+    if role in {"deploy", "migrate"} and not (
+        net_mode.startswith("branchbox-deploy-") or net_mode.startswith("bb-proj-")
+    ):
         return (
             False,
-            f"NetworkMode '{net_mode}' is forbidden for role='deploy'; must use an isolated 'branchbox-deploy-*' network.",
+            f"NetworkMode '{net_mode}' is forbidden for role='{role}'; must use an isolated 'branchbox-deploy-*' or 'bb-proj-*' network.",
         )
 
     binds = host_cfg.get("Binds") or []
@@ -143,15 +146,15 @@ def validate_container_create_payload(
         return False, "Managed containers must set security_opt=['no-new-privileges:true']."
 
     role = str(labels.get("branchbox.role") or "")
-    if role == "deploy":
+    if role in {"deploy", "migrate"}:
         mem = int(host_cfg.get("Memory") or 0)
         nano_cpus = int(host_cfg.get("NanoCpus") or 0)
         if mem <= 0 or nano_cpus <= 0:
             return (
                 False,
-                "Production deploy containers (role='deploy') must enforce positive Memory and NanoCpus limits.",
+                f"Production {role} containers (role='{role}') must enforce positive Memory and NanoCpus limits.",
             )
-    if require_gvisor and role in {"app", "deploy"}:
+    if require_gvisor and role in {"app", "deploy", "migrate"}:
         runtime = str(host_cfg.get("Runtime") or "").strip()
         if runtime != "runsc":
             return False, f"REQUIRE_GVISOR=true forbids runtime='{runtime or 'default'}' for role={role}."
@@ -168,20 +171,20 @@ def _validate_workspace_volume_mounts(
 ) -> tuple[bool, str]:
     if not isinstance(binds, list) or not isinstance(mounts, list):
         return False, "Container volume configuration must be a list."
+    project_id = str(labels.get("branchbox.project_id") or "").strip()
     if role == "app":
-        vol_prefix = "branchbox-ws-"
+        expected_vols = (f"branchbox-ws-{project_id}",)
         expected_target = "/workspace"
-    elif role == "deploy":
-        vol_prefix = "branchbox-data-"
+    elif role in {"deploy", "migrate"}:
+        expected_vols = (f"branchbox-data-{project_id}", f"bb-data-{project_id}")
         expected_target = "/data"
     else:
-        return False, f"Volume mounts are only permitted for role='app' or role='deploy', not role='{role or 'none'}'."
-    project_id = str(labels.get("branchbox.project_id") or "").strip()
+        return False, f"Volume mounts are only permitted for role='app', 'deploy', or 'migrate', not role='{role or 'none'}'."
     if not project_id:
         return False, "Managed volume mounts require label branchbox.project_id."
-    expected_vol = f"{vol_prefix}{project_id}"
-    if not MANAGED_VOLUME_NAME_RE.match(expected_vol):
-        return False, f"Invalid project volume name '{expected_vol}'."
+    for expected_vol in expected_vols:
+        if not MANAGED_VOLUME_NAME_RE.match(expected_vol):
+            return False, f"Invalid project volume name '{expected_vol}'."
     if len(binds) + len(mounts) > 1:
         return False, f"At most one {expected_target} named volume may be mounted per container."
 
@@ -195,8 +198,8 @@ def _validate_workspace_volume_mounts(
         mode = parts[2].strip() if len(parts) == 3 else "rw"
         if "/" in src or ".." in src or not MANAGED_VOLUME_NAME_RE.match(src):
             return False, f"Host path or arbitrary volume bind '{src}' is forbidden by Docker socket policy."
-        if src != expected_vol:
-            return False, f"Volume '{src}' does not match container project volume '{expected_vol}'."
+        if src not in expected_vols:
+            return False, f"Volume '{src}' does not match container project volume '{expected_vols[0]}'."
         if dst != expected_target:
             return False, f"Managed volumes for role='{role}' may only mount at '{expected_target}', not '{dst}'."
         if mode not in {"rw", "ro"}:
@@ -210,8 +213,8 @@ def _validate_workspace_volume_mounts(
         dst = str(mount.get("Target") or "").strip()
         if mtype != "volume":
             return False, f"Mount type '{mtype}' is forbidden; only named Docker volumes are allowed."
-        if src != expected_vol or not MANAGED_VOLUME_NAME_RE.match(src):
-            return False, f"Volume mount source '{src}' does not match expected '{expected_vol}'."
+        if src not in expected_vols or not MANAGED_VOLUME_NAME_RE.match(src):
+            return False, f"Volume mount source '{src}' does not match expected '{expected_vols[0]}'."
         if dst != expected_target:
             return False, f"Managed volumes for role='{role}' may only target '{expected_target}', not '{dst}'."
 
@@ -221,16 +224,20 @@ def _validate_workspace_volume_mounts(
 def validate_volume_create_payload(payload: dict[str, Any]) -> tuple[bool, str]:
     name = str(payload.get("Name") or "").strip()
     if not MANAGED_VOLUME_NAME_RE.match(name):
-        return False, f"Volume name '{name}' must match ^branchbox-(?:ws|data)-[a-z0-9-]+$."
+        return False, f"Volume name '{name}' must match ^(?:branchbox-(?:ws|data)|bb-data)-[a-z0-9-]+$."
     raw_labels: Any = payload.get("Labels")
     labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
     if str(labels.get("branchbox.managed") or "").lower() != "true":
         return False, "Created volumes must carry branchbox.managed=true."
     project_id = str(labels.get("branchbox.project_id") or "").strip()
-    if not project_id or name not in {f"branchbox-ws-{project_id}", f"branchbox-data-{project_id}"}:
+    if not project_id or name not in {
+        f"branchbox-ws-{project_id}",
+        f"branchbox-data-{project_id}",
+        f"bb-data-{project_id}",
+    }:
         return (
             False,
-            "Created managed volume name must match branchbox-ws-<project_id> or branchbox-data-<project_id>.",
+            "Created managed volume name must match branchbox-ws-<project_id>, branchbox-data-<project_id>, or bb-data-<project_id>.",
         )
     return True, "ok"
 
@@ -241,8 +248,12 @@ def validate_network_create_payload(payload: dict[str, Any]) -> tuple[bool, str]
     labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
     if str(labels.get("branchbox.managed") or "").lower() != "true":
         return False, "Created networks must carry branchbox.managed=true."
-    if (name.startswith("branchbox-iso-") or name.startswith("branchbox-deploy-")) and payload.get("Internal") is not True:
-        return False, "Isolated sandbox/deploy networks must set Internal=true."
+    if (
+        name.startswith("branchbox-iso-")
+        or name.startswith("branchbox-deploy-")
+        or name.startswith("bb-proj-")
+    ) and payload.get("Internal") is not True:
+        return False, "Isolated sandbox/deploy/project networks must set Internal=true."
     return True, "ok"
 
 
@@ -323,6 +334,7 @@ async def _is_managed_network(net_ref: str) -> bool:
     labels = info.get("Labels") or {}
     return (
         name.startswith("branchbox-")
+        or name.startswith("bb-proj-")
         or str(labels.get("branchbox.managed") or "").lower() == "true"
     )
 
@@ -440,6 +452,7 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
         net_labels = net_info.get("Labels") or {}
         if not (
             net_name.startswith("branchbox-")
+            or net_name.startswith("bb-proj-")
             or str(net_labels.get("branchbox.managed") or "").lower() == "true"
         ):
             return False, f"Refusing network operation on unmanaged network '{net_ref}'."
@@ -456,7 +469,19 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
             c_code, c_info = await _get_container_info(container_ref)
             if c_code != 200 or c_info is None:
                 return False, f"Refusing network connect for unknown container '{container_ref}'."
+            c_name = str(c_info.get("Name") or container_ref)
             c_labels = (c_info.get("Config") or {}).get("Labels") or {}
+            is_connectable_tenant_infra = (
+                str(c_labels.get("branchbox.tenant_connectable") or "").lower() == "true"
+                and TENANT_CONNECTABLE_INFRA_RE.match(c_name) is not None
+            )
+            if is_connectable_tenant_infra:
+                if not (net_name.startswith("branchbox-deploy-") or net_name.startswith("bb-proj-")):
+                    return (
+                        False,
+                        f"Refusing to attach tenant infra '{c_name}' to non-deploy network '{net_name}'.",
+                    )
+                return True, "ok"
             if str(c_labels.get("branchbox.managed") or "").lower() != "true":
                 return False, f"Refusing to connect unmanaged container '{container_ref}'."
             c_role = str(c_labels.get("branchbox.role") or "")
@@ -465,10 +490,12 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
                     False,
                     f"Refusing to connect role='{c_role}' container to non-isolated network '{net_name}'.",
                 )
-            if c_role == "deploy" and not net_name.startswith("branchbox-deploy-"):
+            if c_role in {"deploy", "migrate"} and not (
+                net_name.startswith("branchbox-deploy-") or net_name.startswith("bb-proj-")
+            ):
                 return (
                     False,
-                    f"Refusing to connect role='deploy' container to non-deploy network '{net_name}'.",
+                    f"Refusing to connect role='{c_role}' container to non-deploy network '{net_name}'.",
                 )
         return True, "ok"
 

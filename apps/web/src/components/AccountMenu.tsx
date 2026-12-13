@@ -236,6 +236,18 @@ export default function AccountMenu({
               </button>
             </>
           )}
+          {user?.authenticated && (
+            <>
+              <div className="my-1 border-t border-[#E5E7EB]" />
+              <button
+                type="button"
+                role="menuitem"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+              >
+                <span className="font-mono text-[10px]">Connect AI Agent (MCP)</span>
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

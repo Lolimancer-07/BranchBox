@@ -458,10 +458,11 @@ class SandboxManager:
         volume_name: str,
         user_id: str = "",
     ) -> str:
+        prefix = "bb-data-" if volume_name.startswith("bb-data-") else "branchbox-data-"
         return await self._ensure_managed_volume(
             project_id=project_id,
             volume_name=volume_name,
-            expected_prefix="branchbox-data-",
+            expected_prefix=prefix,
             user_id=user_id,
         )
 
@@ -1700,6 +1701,7 @@ class SandboxManager:
         memory_limit_mb: int,
         cpu_limit: float,
         data_volume_name: str | None = None,
+        is_worker: bool = False,
     ) -> tuple[str, str, str, str, str]:
         """Start hardened candidate deploy container (`runsc`) and routing sidecar (`runc`) on an isolated deploy network."""
         effective_runtime = self.ensure_runtime_policy()
@@ -1708,7 +1710,7 @@ class SandboxManager:
         hc_path = health_path if health_path.startswith("/") else f"/{health_path}"
 
         app_cname = self.deploy_container_name(project_id, release_id)
-        tap_cname = self.deploy_tap_container_name(project_id, release_id)
+        tap_cname = "" if is_worker else self.deploy_tap_container_name(project_id, release_id)
         net_name = self.deploy_network_name(project_id, release_id)
 
         mem_limit_str = f"{max(128, int(memory_limit_mb))}m"
@@ -1716,7 +1718,8 @@ class SandboxManager:
         nano_cpus = max(100_000_000, int(round(float(cpu_limit) * 1_000_000_000)))
 
         run_env = dict(env_vars)
-        run_env.setdefault("PORT", str(primary_port))
+        if not is_worker:
+            run_env.setdefault("PORT", str(primary_port))
         run_env["BRANCHBOX_PRODUCTION"] = "1"
         run_env["NODE_ENV"] = "production"
         apply_runtime_resource_env(run_env, stack, mem_limit_bytes)
@@ -1733,12 +1736,13 @@ class SandboxManager:
         app_labels = {
             "branchbox.managed": "true",
             "branchbox.role": "deploy",
+            "branchbox.service_type": "worker" if is_worker else "web",
             "branchbox.project_id": project_id,
             "branchbox.deployment_id": deployment_id,
             "branchbox.release_id": release_id,
             "branchbox.release_version": str(release_version),
             "branchbox.subdomain": subdomain,
-            "branchbox.scale_to_zero": "true" if scale_to_zero else "false",
+            "branchbox.scale_to_zero": "false" if is_worker else ("true" if scale_to_zero else "false"),
             "branchbox.runtime": effective_runtime,
             "branchbox.created_at": str(int(time.time())),
         }
@@ -1767,7 +1771,7 @@ class SandboxManager:
             "PUBLIC_SCHEME": self.settings.public_scheme,
         }
 
-        healthcheck_cfg = {
+        healthcheck_cfg = None if is_worker else {
             "Test": [
                 "CMD-SHELL",
                 (
@@ -1792,7 +1796,7 @@ class SandboxManager:
             except NotFound:
                 pass
 
-            for cname in (tap_cname, app_cname):
+            for cname in ([tap_cname, app_cname] if tap_cname else [app_cname]):
                 try:
                     self.docker.containers.get(cname).remove(force=True)
                 except NotFound:
@@ -1816,36 +1820,38 @@ class SandboxManager:
                     },
                 )
 
-            try:
-                self.docker.images.get(self.settings.tap_image)
-            except ImageNotFound as exc:
-                raise SandboxStartupError(
-                    f"Tap sidecar image '{self.settings.tap_image}' not found."
-                ) from exc
+            if not is_worker:
+                try:
+                    self.docker.images.get(self.settings.tap_image)
+                except ImageNotFound as exc:
+                    raise SandboxStartupError(
+                        f"Tap sidecar image '{self.settings.tap_image}' not found."
+                    ) from exc
 
             tap_container = None
             app_container = None
             try:
-                tap_container = self.docker.containers.create(
-                    image=self.settings.tap_image,
-                    name=tap_cname,
-                    detach=True,
-                    runtime="runc",
-                    network=edge_net,
-                    mem_limit=self.settings.tap_mem_limit,
-                    memswap_limit=parse_mem_limit_bytes(self.settings.tap_mem_limit),
-                    nano_cpus=self.settings.tap_nano_cpus,
-                    pids_limit=self.settings.tap_pids_limit,
-                    cap_drop=["ALL"],
-                    read_only=True,
-                    tmpfs={"/tmp": "rw,noexec,nosuid,nodev,size=16m"},
-                    environment=tap_env,
-                    security_opt=["no-new-privileges:true"],
-                    labels=tap_labels,
-                )
-                deploy_net = self.docker.networks.get(net_name)
-                deploy_net.connect(tap_container)
-                tap_container.start()
+                if not is_worker:
+                    tap_container = self.docker.containers.create(
+                        image=self.settings.tap_image,
+                        name=tap_cname,
+                        detach=True,
+                        runtime="runc",
+                        network=edge_net,
+                        mem_limit=self.settings.tap_mem_limit,
+                        memswap_limit=parse_mem_limit_bytes(self.settings.tap_mem_limit),
+                        nano_cpus=self.settings.tap_nano_cpus,
+                        pids_limit=self.settings.tap_pids_limit,
+                        cap_drop=["ALL"],
+                        read_only=True,
+                        tmpfs={"/tmp": "rw,noexec,nosuid,nodev,size=16m"},
+                        environment=tap_env,
+                        security_opt=["no-new-privileges:true"],
+                        labels=tap_labels,
+                    )
+                    deploy_net = self.docker.networks.get(net_name)
+                    deploy_net.connect(tap_container)
+                    tap_container.start()
 
                 create_kwargs: dict[str, Any] = {
                     "image": image_ref,
@@ -1866,16 +1872,19 @@ class SandboxManager:
                     "cap_drop": ["ALL"],
                     "environment": run_env,
                     "security_opt": ["no-new-privileges:true"],
-                    "healthcheck": healthcheck_cfg,
                     "labels": app_labels,
                 }
+                if healthcheck_cfg is not None:
+                    create_kwargs["healthcheck"] = healthcheck_cfg
+                if is_worker:
+                    create_kwargs["restart_policy"] = {"Name": "unless-stopped"}
                 if data_volume_name:
                     create_kwargs["volumes"] = {
                         data_volume_name: {"bind": "/data", "mode": "rw"}
                     }
                 app_container = self.docker.containers.create(**create_kwargs)
                 app_container.start()
-                return str(app_container.id), str(tap_container.id)
+                return str(app_container.id), (str(tap_container.id) if tap_container is not None else "")
             except Exception:
                 for obj in (app_container, tap_container):
                     if obj is not None:
@@ -1936,13 +1945,486 @@ class SandboxManager:
         container_ref: str | None = None,
         tap_ref: str | None = None,
         network_name: str | None = None,
+        extra_container_refs: list[str] | tuple[str, ...] = (),
+        teardown_project_network: bool = False,
     ) -> None:
         if tap_ref:
             await self.remove_container_if_exists(tap_ref)
+        for cref in extra_container_refs:
+            if cref and cref != container_ref:
+                await self.remove_container_if_exists(cref)
         if container_ref:
             await self.remove_container_if_exists(container_ref)
-        if network_name and network_name.startswith("branchbox-deploy-"):
+        if network_name and (
+            network_name.startswith("branchbox-deploy-")
+            or (teardown_project_network and network_name.startswith("bb-proj-"))
+        ):
             await self.teardown_isolated_network(network_name)
+
+    async def ensure_project_network(self, project_id: str) -> str:
+        """Create or retrieve the private isolated per-project network `bb-proj-<project_id>`."""
+        net_name = f"bb-proj-{project_id}"
+
+        def _ensure() -> str:
+            try:
+                self.docker.networks.get(net_name)
+                return net_name
+            except NotFound:
+                self.docker.networks.create(
+                    name=net_name,
+                    driver="bridge",
+                    internal=True,
+                    labels={
+                        "branchbox.managed": "true",
+                        "branchbox.project_id": project_id,
+                        "branchbox.role": "project",
+                        "branchbox.created_at": str(int(time.time())),
+                    },
+                )
+                return net_name
+
+        return await asyncio.to_thread(_ensure)
+
+    async def ensure_deploy_network(self, release_id: str, project_id: str) -> str:
+        """Create or retrieve an isolated `branchbox-deploy-*` network."""
+        net_name = self.deploy_network_name(project_id, release_id)
+
+        def _ensure() -> str:
+            try:
+                self.docker.networks.get(net_name)
+                return net_name
+            except NotFound:
+                self.docker.networks.create(
+                    name=net_name,
+                    driver="bridge",
+                    internal=True,
+                    labels={
+                        "branchbox.managed": "true",
+                        "branchbox.project_id": project_id,
+                        "branchbox.release_id": release_id,
+                        "branchbox.created_at": str(int(time.time())),
+                    },
+                )
+                return net_name
+
+        return await asyncio.to_thread(_ensure)
+
+    async def attach_tenant_infra_to_network(
+        self,
+        network_name: str,
+        *,
+        attach_pg: bool = False,
+        attach_redis: bool = False,
+    ) -> None:
+        """Connect tenant-pgbouncer and/or tenant-redis onto the project's isolated network."""
+        if not (attach_pg or attach_redis):
+            return
+
+        def _attach() -> None:
+            try:
+                net = self.docker.networks.get(network_name)
+            except NotFound:
+                return
+            targets: list[tuple[str, str]] = []
+            if attach_pg:
+                targets.append(("branchbox-tenant-pgbouncer", self.settings.tenant_pgbouncer_host))
+            if attach_redis:
+                targets.append(("branchbox-tenant-redis", self.settings.tenant_redis_host))
+            for cname, alias in targets:
+                try:
+                    c_obj = self.docker.containers.get(cname)
+                except NotFound:
+                    continue
+                try:
+                    net.connect(c_obj, aliases=[alias])
+                except TypeError:
+                    net.connect(c_obj)
+                except APIError as exc:
+                    msg = str(exc).lower()
+                    if "already exists" not in msg and "already attached" not in msg:
+                        logger.debug("Attach %s to %s failed: %s", cname, network_name, exc)
+
+        await asyncio.to_thread(_attach)
+
+    async def connect_container_to_network(
+        self,
+        network_name: str,
+        container_ref: str,
+        *,
+        aliases: list[str] | None = None,
+    ) -> None:
+        def _connect() -> None:
+            try:
+                net = self.docker.networks.get(network_name)
+                c_obj = self.docker.containers.get(container_ref)
+            except NotFound:
+                return
+            try:
+                if aliases:
+                    net.connect(c_obj, aliases=aliases)
+                else:
+                    net.connect(c_obj)
+            except TypeError:
+                net.connect(c_obj)
+            except APIError as exc:
+                msg = str(exc).lower()
+                if "already exists" not in msg and "already attached" not in msg:
+                    raise
+
+        await asyncio.to_thread(_connect)
+
+    async def disconnect_container_from_network(self, network_name: str, container_ref: str) -> None:
+        def _disconnect() -> None:
+            try:
+                net = self.docker.networks.get(network_name)
+                net.disconnect(container_ref, force=True)
+            except (NotFound, APIError):
+                pass
+
+        await asyncio.to_thread(_disconnect)
+
+    async def run_one_off_migration(
+        self,
+        *,
+        project_id: str,
+        release_id: str,
+        image_ref: str,
+        command: str,
+        network_name: str,
+        env_vars: dict[str, str],
+        memory_limit_mb: int = 512,
+        cpu_limit: float = 1.0,
+        data_volume_name: str | None = None,
+        timeout_seconds: int = 180,
+        log_cb: Callable[[str], Awaitable[None]] | None = None,
+    ) -> tuple[int, list[str]]:
+        """Run a short-lived hardened migration container before traffic cutover and stream output."""
+        effective_runtime = self.ensure_runtime_policy()
+        cname = f"bb-migrate-{release_id[:20]}"
+        mem_limit_str = f"{max(128, int(memory_limit_mb))}m"
+        mem_bytes = max(128, int(memory_limit_mb)) * 1024 * 1024
+        nano_cpus = max(100_000_000, int(float(cpu_limit) * 1_000_000_000))
+        volumes_spec: dict[str, dict[str, str]] | None = None
+        if data_volume_name:
+            await self.ensure_data_volume(project_id=project_id, volume_name=data_volume_name)
+            volumes_spec = {data_volume_name: {"bind": "/data", "mode": "rw"}}
+
+        run_env = {
+            **env_vars,
+            "CI": "true",
+            "BRANCHBOX_PRODUCTION": "1",
+        }
+        if data_volume_name and "DATABASE_URL" not in run_env:
+            run_env["DATABASE_URL"] = "file:/data/app.db"
+
+        def _start_migrator() -> Any:
+            try:
+                old = self.docker.containers.get(cname)
+                old.remove(force=True)
+            except NotFound:
+                pass
+            container = self.docker.containers.create(
+                image=image_ref,
+                name=cname,
+                command=["/bin/sh", "-lc", command],
+                detach=True,
+                network=network_name,
+                runtime=effective_runtime,
+                read_only=True,
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
+                mem_limit=mem_limit_str,
+                memswap_limit=mem_bytes,
+                nano_cpus=nano_cpus,
+                pids_limit=256,
+                restart_policy={"Name": "no"},
+                tmpfs={
+                    "/tmp": "rw,nosuid,nodev,mode=1777,size=256m",
+                    "/run": "rw,noexec,nosuid,nodev,mode=1777,size=16m",
+                    "/root/.cache": "rw,noexec,nosuid,nodev,mode=1777,size=128m",
+                },
+                volumes=volumes_spec,
+                environment=run_env,
+                labels={
+                    "branchbox.managed": "true",
+                    "branchbox.role": "migrate",
+                    "branchbox.project_id": project_id,
+                    "branchbox.release_id": release_id,
+                    "branchbox.created_at": str(int(time.time())),
+                },
+            )
+            container.start()
+            return container
+
+        container = await asyncio.to_thread(_start_migrator)
+        captured_lines: list[str] = []
+        sent_count = 0
+        deadline = time.monotonic() + max(5, int(timeout_seconds))
+
+        async def _flush_logs() -> None:
+            nonlocal sent_count
+            def _read_raw() -> str:
+                try:
+                    raw = container.logs(stdout=True, stderr=True, tail=300)
+                except TypeError:
+                    raw = container.logs(tail=300)
+                return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+
+            txt = await asyncio.to_thread(_read_raw)
+            lines = [ln.rstrip() for ln in txt.splitlines() if ln.strip()]
+            if len(lines) > sent_count:
+                new_lines = lines[sent_count:]
+                sent_count = len(lines)
+                captured_lines.extend(new_lines)
+                if log_cb is not None:
+                    for ln in new_lines:
+                        await log_cb(f"[migrate] {ln}")
+
+        try:
+            exit_code: int | None = None
+            while time.monotonic() < deadline:
+                def _poll() -> tuple[str, int | None]:
+                    container.reload()
+                    attrs = getattr(container, "attrs", {}) or {}
+                    st = attrs.get("State") or {}
+                    status_str = str(getattr(container, "status", None) or st.get("Status") or "running").lower()
+                    code_raw = st.get("ExitCode")
+                    code_val = int(code_raw) if code_raw is not None else None
+                    return status_str, code_val
+
+                c_status, code_val = await asyncio.to_thread(_poll)
+                await _flush_logs()
+                if c_status in {"exited", "dead"}:
+                    exit_code = 0 if code_val is None else code_val
+                    break
+                await asyncio.sleep(0.25)
+
+            if exit_code is None:
+                try:
+                    await asyncio.to_thread(container.kill)
+                except Exception:
+                    pass
+                await _flush_logs()
+                raise RuntimeError(
+                    f"Migration command '{command}' timed out after {timeout_seconds}s."
+                )
+            return exit_code, captured_lines
+        finally:
+            try:
+                await asyncio.to_thread(container.remove, force=True)
+            except Exception:
+                pass
+
+    async def start_deploy_service_container(
+        self,
+        *,
+        project_id: str,
+        deployment_id: str,
+        release_id: str,
+        service_name: str,
+        subdomain: str,
+        image_ref: str,
+        network_name: str,
+        stack: DetectedStack,
+        env_vars: dict[str, str],
+        memory_limit_mb: int,
+        cpu_limit: float,
+        scale_to_zero: bool,
+        is_worker: bool = False,
+        data_volume_name: str | None = None,
+        port_override: int | None = None,
+        aliases: list[str] | None = None,
+    ) -> tuple[str, str]:
+        """Create and start a hardened service container on `network_name`."""
+        effective_runtime = self.ensure_runtime_policy()
+        safe_svc = re.sub(r"[^a-z0-9-]+", "-", service_name.lower()).strip("-") or "app"
+        cname = f"branchbox-deploy-{project_id}-{safe_svc}-{release_id}"
+        mem_limit_str = f"{max(128, int(memory_limit_mb))}m"
+        mem_bytes = max(128, int(memory_limit_mb)) * 1024 * 1024
+        nano_cpus = max(100_000_000, int(round(float(cpu_limit) * 1_000_000_000)))
+        app_port = port_override or stack.primary_web_port or (stack.services[0].port if stack.services else None) or 3000
+
+        volumes_spec: dict[str, dict[str, str]] | None = None
+        if data_volume_name:
+            await self.ensure_data_volume(project_id=project_id, volume_name=data_volume_name)
+            volumes_spec = {data_volume_name: {"bind": "/data", "mode": "rw"}}
+
+        tmpfs_mounts = self._build_runtime_tmpfs(stack, is_persistent=False)
+        ulimits = [
+            Ulimit(
+                name="nofile",
+                soft=self.settings.sandbox_nofile_soft,
+                hard=self.settings.sandbox_nofile_hard,
+            )
+        ]
+
+        app_labels = {
+            "branchbox.managed": "true",
+            "branchbox.role": "deploy",
+            "branchbox.service_type": "worker" if is_worker else "web",
+            "branchbox.project_id": project_id,
+            "branchbox.deployment_id": deployment_id,
+            "branchbox.release_id": release_id,
+            "branchbox.service_name": safe_svc,
+            "branchbox.subdomain": subdomain,
+            "branchbox.runtime": effective_runtime,
+            "branchbox.created_at": str(int(time.time())),
+        }
+        if not is_worker and scale_to_zero and self.settings.sablier_enabled:
+            app_labels["sablier.enable"] = "true"
+            app_labels["sablier.group"] = project_id
+
+        app_env = {
+            **env_vars,
+            "HOST": "0.0.0.0",
+            "HOSTNAME": "0.0.0.0",
+            "BRANCHBOX_PRODUCTION": "1",
+            "NODE_ENV": "production",
+            "BRANCHBOX_SERVICE_NAME": safe_svc,
+        }
+        if not is_worker:
+            app_env["PORT"] = str(app_port)
+        apply_runtime_resource_env(app_env, stack, mem_bytes)
+        if data_volume_name and "DATABASE_URL" not in app_env:
+            app_env["DATABASE_URL"] = "file:/data/app.db"
+
+        def _create_and_start() -> str:
+            try:
+                old = self.docker.containers.get(cname)
+                old.remove(force=True)
+            except NotFound:
+                pass
+            c_kwargs: dict[str, Any] = {
+                "image": image_ref,
+                "name": cname,
+                "detach": True,
+                "network": network_name,
+                "runtime": effective_runtime,
+                "read_only": True,
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"],
+                "mem_limit": mem_limit_str,
+                "memswap_limit": mem_bytes,
+                "nano_cpus": nano_cpus,
+                "pids_limit": 256,
+                "ulimits": ulimits,
+                "tmpfs": tmpfs_mounts,
+                "volumes": volumes_spec,
+                "environment": app_env,
+                "labels": app_labels,
+                "restart_policy": {"Name": "unless-stopped"} if is_worker else {"Name": "no"},
+            }
+            if aliases:
+                try:
+                    c_kwargs["networking_config"] = self.docker.api.create_networking_config(
+                        {network_name: self.docker.api.create_endpoint_config(aliases=aliases)}
+                    )
+                except Exception:
+                    pass
+            try:
+                app_c = self.docker.containers.create(**c_kwargs)
+            except TypeError:
+                c_kwargs.pop("networking_config", None)
+                app_c = self.docker.containers.create(**c_kwargs)
+            if aliases and "networking_config" not in c_kwargs:
+                # FakeDocker in unit tests doesn't inspect networking_config; ignore silently if already connected
+                pass
+            app_c.start()
+            return str(app_c.id)
+
+        cid = await asyncio.to_thread(_create_and_start)
+        return cid, cname
+
+    async def start_deploy_tap_container(
+        self,
+        *,
+        project_id: str,
+        deployment_id: str,
+        release_id: str,
+        subdomain: str,
+        network_name: str,
+        primary_upstream_host: str,
+        primary_upstream_port: int,
+        extra_mappings: list[tuple[int, str, int]] = (),
+    ) -> tuple[str, str]:
+        """Start one shared `runc` branchbox-tap proxy forwarding all public HTTP services in a project."""
+        tap_cname = self.deploy_tap_container_name(project_id, release_id)
+        tap_env = {
+            "LISTEN_PORT": "8081",
+            "UPSTREAM_HOST": primary_upstream_host,
+            "UPSTREAM_PORT": str(primary_upstream_port),
+            "SESSION_ID": f"deploy-{deployment_id}",
+            "INSTANCE_ID": release_id,
+            "BRANCH_SLUG": subdomain,
+            "BRANCH_NAME": "production",
+            "REDIS_URL": "",
+            "PUBLIC_SCHEME": self.settings.public_scheme,
+            "PRESERVE_APP_HEADERS": "true",
+            "DISABLE_CAPTURE": "true",
+        }
+        if extra_mappings:
+            tap_env["EXTRA_PORT_MAPPINGS"] = ",".join(
+                f"{lp}:{uh}:{up}" for lp, uh, up in extra_mappings
+            )
+
+        tap_labels = {
+            "traefik.enable": "false",
+            "branchbox.managed": "true",
+            "branchbox.role": "tap",
+            "branchbox.project_id": project_id,
+            "branchbox.deployment_id": deployment_id,
+            "branchbox.release_id": release_id,
+            "branchbox.subdomain": subdomain,
+            "branchbox.runtime": "runc",
+            "branchbox.created_at": str(int(time.time())),
+        }
+
+        def _start_tap() -> str:
+            try:
+                self.docker.images.get(self.settings.tap_image)
+            except ImageNotFound as exc:
+                raise SandboxStartupError(
+                    f"Tap sidecar image '{self.settings.tap_image}' not found."
+                ) from exc
+
+            edge_net = self.settings.branchbox_network
+            try:
+                self.docker.networks.get(self.settings.branchbox_tap_edge_network)
+                edge_net = self.settings.branchbox_tap_edge_network
+            except NotFound:
+                pass
+
+            try:
+                old = self.docker.containers.get(tap_cname)
+                old.remove(force=True)
+            except NotFound:
+                pass
+            tap_c = self.docker.containers.create(
+                image=self.settings.tap_image,
+                name=tap_cname,
+                detach=True,
+                network=edge_net,
+                runtime="runc",
+                read_only=True,
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
+                mem_limit=self.settings.tap_mem_limit,
+                memswap_limit=parse_mem_limit_bytes(self.settings.tap_mem_limit),
+                nano_cpus=self.settings.tap_nano_cpus,
+                pids_limit=self.settings.tap_pids_limit,
+                tmpfs={"/tmp": "rw,noexec,nosuid,nodev,mode=1777,size=16m"},
+                environment=tap_env,
+                labels=tap_labels,
+            )
+            try:
+                self.docker.networks.get(network_name).connect(tap_c)
+            except NotFound:
+                pass
+            tap_c.start()
+            return str(tap_c.id)
+
+        tap_cid = await asyncio.to_thread(_start_tap)
+        return tap_cid, tap_cname
 
     async def stream_container_pty(
         self,

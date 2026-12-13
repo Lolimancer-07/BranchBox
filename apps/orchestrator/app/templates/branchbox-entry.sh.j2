@@ -13,7 +13,9 @@ fi
 if ( [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] || [ "${BRANCHBOX_PERSISTENT_WORKSPACE:-0}" = "1" ] || [ -d "/opt/branchbox-app" ] ) && [ -d "/workspace" ] && [ -w "/workspace" ]; then
     mkdir -p /workspace/.bb-meta /tmp/tmux 2>/dev/null || true
     SEED_SRC="/app"
-    if [ -d "/opt/branchbox-app" ]; then
+    if [ -d "/seed" ]; then
+        SEED_SRC="/seed"
+    elif [ -d "/opt/branchbox-app" ]; then
         SEED_SRC="/opt/branchbox-app"
     fi
     if [ ! -f "/workspace/.branchbox_ready" ]; then
@@ -22,12 +24,13 @@ if ( [ "${BRANCHBOX_WORKSPACE_COPY:-0}" = "1" ] || [ "${BRANCHBOX_PERSISTENT_WOR
             DOCKERIGNORE_EXCLUDE_FLAG="--exclude=./.dockerignore"
         fi
         if [ "${BRANCHBOX_PERSISTENT_WORKSPACE:-0}" = "1" ] || [ -d "/opt/branchbox-app" ]; then
-            (
-                cd "${SEED_SRC}" && tar \
-                    $DOCKERIGNORE_EXCLUDE_FLAG \
-                    --exclude='./.branchbox' \
-                    -cf - .
-            ) | (cd /workspace && tar -xf -)
+            # Copy dotfiles (including .git) as well as source and installed packages.
+            if [ -d /seed ]; then
+                cp -a /seed/. /workspace/
+            else
+                cp -a "${SEED_SRC}/." /workspace/
+            fi
+            rm -rf /workspace/.branchbox
         else
             (
                 cd "${SEED_SRC}" && tar \
@@ -184,6 +187,7 @@ EOF
 	insteadOf = ssh://git@github.com/
 EOF
     if command -v git >/dev/null 2>&1; then
+        git config --global --add safe.directory /workspace
         git config -f "${GIT_CONFIG_GLOBAL}" user.name "${git_name}" 2>/dev/null || true
         git config -f "${GIT_CONFIG_GLOBAL}" user.email "${git_email}" 2>/dev/null || true
     else

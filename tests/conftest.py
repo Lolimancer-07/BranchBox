@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from docker.errors import ImageNotFound
+from docker.errors import ImageNotFound, NotFound
 from fastapi.testclient import TestClient
 
 # Ensure orchestrator package is importable and Settings don't require external daemons
@@ -428,7 +428,7 @@ class FakeVolumesCollection:
 
 class FakeNetworksCollection:
     def get(self, name: str) -> Any:
-        raise KeyError(name)
+        raise NotFound(name)
 
     def list(self, **kwargs: Any) -> list[Any]:
         del kwargs
@@ -602,6 +602,7 @@ def isolated_app(tmp_path: Path, fake_redis: FakeRedis, fake_docker: FakeDockerC
     main_mod.app.state.github_auth = github_auth
     main_mod.app.state.cred_service = cred_service
     main_mod.app.state.project_service = project_service
+    main_mod.app.state.github_import_service = None
     main_mod.app.state.workspace_files_service = None
     main_mod.app.state.deploy_service = None
     main_mod.app.state.sandbox_manager = sandbox_manager

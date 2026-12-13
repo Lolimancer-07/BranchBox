@@ -133,8 +133,7 @@ def _run_uv_with_optional_cpu_torch(args: list[str], *, use_cpu_torch: bool) -> 
             flush=True,
         )
         # Keep a single positional list argument so monkeypatched 1-arg runners in tests stay compatible.
-        if _run_uv_pip(["--extra-index-url", PYTORCH_CPU_INDEX_URL, *args]) == 0:
-            return 0
+        return _run_uv_pip(["--extra-index-url", PYTORCH_CPU_INDEX_URL, *args])
     return _run_uv_pip(args)
 
 
@@ -153,26 +152,41 @@ def _install_specs_resilient(specs: list[str], *, label: str, use_cpu_torch: boo
         f"[branchbox] WARN: batch uv install failed for {label}; installing packages resiliently...",
         flush=True,
     )
+    installed_any = False
+    failed_specs: list[str] = []
     for spec in specs:
         spec_cpu_torch = use_cpu_torch and _has_torch_spec([spec])
         if _run_uv_with_optional_cpu_torch([spec], use_cpu_torch=spec_cpu_torch) == 0:
+            installed_any = True
             continue
         unpinned = _unpin_spec(spec)
         if unpinned and unpinned != spec:
             print(f"[branchbox] WARN: relaxing '{spec}' -> '{unpinned}'", flush=True)
             if _run_uv_with_optional_cpu_torch([unpinned], use_cpu_torch=spec_cpu_torch) == 0:
+                installed_any = True
                 continue
         print(f"[branchbox] WARN: uv install failed for '{spec}'; falling back to pip...", flush=True)
         if spec_cpu_torch and _run_pip(["--index-url", PYTORCH_CPU_INDEX_URL, "--extra-index-url", PYPI_SIMPLE_URL, spec]) == 0:
+            installed_any = True
             continue
         if _run_pip([spec]) == 0:
+            installed_any = True
             continue
         if unpinned and unpinned != spec:
             if spec_cpu_torch and _run_pip(["--index-url", PYTORCH_CPU_INDEX_URL, "--extra-index-url", PYPI_SIMPLE_URL, unpinned]) == 0:
+                installed_any = True
                 continue
             if _run_pip([unpinned]) == 0:
+                installed_any = True
                 continue
-        print(f"[branchbox] WARN: skipped incompatible requirement '{spec}'", flush=True)
+        failed_specs.append(spec)
+
+    if failed_specs:
+        if installed_any:
+            for skipped in failed_specs:
+                print(f"[branchbox] WARN: skipped incompatible requirement '{skipped}'", flush=True)
+            return
+        raise RuntimeError("Required Python dependency could not be installed; check the dependency error above.")
 
 
 def install_requirements_file(req_file: Path) -> None:

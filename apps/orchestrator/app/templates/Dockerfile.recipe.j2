@@ -283,11 +283,19 @@ WORKDIR /app/{{ svc_subdir }}
 {% if stack.setup_cmd %}
 RUN cd {{ "/app/" + svc_subdir if svc_subdir else "/app" }} && ({{ stack.setup_cmd }})
 {% endif %}
+{% if stack.install_cmd %}
+RUN --mount=type=cache,id=bb-pip,target=/root/.cache/pip \
+    --mount=type=cache,id=bb-uv,target=/root/.cache/uv \
+    cd {{ "/app/" + svc_subdir if svc_subdir else "/app" }} && ({{ stack.install_cmd }})
+{% endif %}
+{% if stack.services and stack.services[0].build_cmd %}
+RUN cd {{ "/app/" + svc_subdir if svc_subdir else "/app" }} && ({{ stack.services[0].build_cmd }})
+{% endif %}
 {% if svc_subdir %}
 ENV BRANCHBOX_SUBDIR={{ svc_subdir }}
 {% endif %}
 {% if unify_workspace %}
-RUN rm -rf /opt/branchbox-app && mv /app /opt/branchbox-app && ln -s /workspace /app && mkdir -p /workspace
+RUN rm -rf /opt/branchbox-app && mv /app /opt/branchbox-app && ln -s /workspace /app && mkdir -p /workspace && ln -s /opt/branchbox-app /seed
 WORKDIR /workspace
 {% endif %}
 EXPOSE {{ primary_port }}

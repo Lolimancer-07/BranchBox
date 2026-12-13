@@ -355,14 +355,14 @@ def apply_url_replacements(body: bytes, content_type: str) -> bytes:
     return updated
 
 
-def parse_port_mappings() -> list[tuple[int, int]]:
-    mappings: list[tuple[int, int]] = [(LISTEN_PORT, UPSTREAM_PORT)]
+def parse_port_mappings() -> list[tuple[int, str, int]]:
+    mappings: list[tuple[int, str, int]] = [(LISTEN_PORT, UPSTREAM_HOST, UPSTREAM_PORT)]
     seen_listen = {LISTEN_PORT}
 
     sec_listen = _env_int("SECONDARY_LISTEN_PORT", 8082)
     sec_upstream = _env_int("SECONDARY_UPSTREAM_PORT", 0)
     if sec_upstream > 0 and sec_listen not in seen_listen:
-        mappings.append((sec_listen, sec_upstream))
+        mappings.append((sec_listen, UPSTREAM_HOST, sec_upstream))
         seen_listen.add(sec_listen)
 
     extra_raw = os.environ.get("EXTRA_PORT_MAPPINGS", "").strip()
@@ -371,14 +371,23 @@ def parse_port_mappings() -> list[tuple[int, int]]:
             item = item.strip()
             if ":" not in item:
                 continue
-            left, right = item.split(":", 1)
+            parts = [p.strip() for p in item.split(":")]
+            target_host = UPSTREAM_HOST
+            if len(parts) == 2:
+                left, right = parts
+            elif len(parts) == 3:
+                left, target_host, right = parts
+                if not target_host:
+                    target_host = UPSTREAM_HOST
+            else:
+                continue
             try:
-                lp = int(left.strip())
-                up = int(right.strip())
+                lp = int(left)
+                up = int(right)
             except ValueError:
                 continue
             if lp > 0 and up > 0 and lp not in seen_listen:
-                mappings.append((lp, up))
+                mappings.append((lp, target_host, up))
                 seen_listen.add(lp)
 
     return mappings
@@ -760,11 +769,20 @@ def build_event(
     }
 
 
-def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primary: bool = False):
+def make_proxy_handler(
+    state: TapState,
+    default_upstream_port: int,
+    *,
+    upstream_host: str | None = None,
+    is_primary: bool = False,
+):
     force_localhost_host = False
 
     def _current_port() -> int:
         return state.primary_upstream_port if is_primary else default_upstream_port
+
+    def _current_host() -> str:
+        return upstream_host if upstream_host is not None else UPSTREAM_HOST
 
     def _rewrite_host_header(headers: dict[str, str], value: str) -> None:
         for existing in list(headers):
@@ -788,7 +806,7 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
         port_refreshed = False
         for _attempt in range(2 if is_primary else 1):
             port = _current_port()
-            ws_url = f"ws://{UPSTREAM_HOST}:{port}{request.raw_path}"
+            ws_url = f"ws://{_current_host()}:{port}{request.raw_path}"
             if force_localhost_host:
                 _rewrite_host_header(fwd_headers, f"localhost:{port}")
             try:
@@ -934,7 +952,7 @@ def make_proxy_handler(state: TapState, default_upstream_port: int, *, is_primar
         port_refreshed = False
         for _attempt in range(3):
             target_port = _current_port()
-            target_url = f"http://{UPSTREAM_HOST}:{target_port}{request.raw_path}"
+            target_url = f"http://{_current_host()}:{target_port}{request.raw_path}"
             if force_localhost_host:
                 _rewrite_host_header(fwd_headers, f"localhost:{target_port}")
             try:
@@ -1074,12 +1092,17 @@ async def main() -> None:
     extra_servers: list[asyncio.Server] = []
     extra_sessions: list[ClientSession] = []
 
-    for listen_port, upstream_port in mappings:
+    for listen_port, upstream_host, upstream_port in mappings:
         app = web.Application(client_max_size=16 * 1024 * 1024)
         app.router.add_route(
             "*",
             "/{tail:.*}",
-            make_proxy_handler(state, upstream_port, is_primary=(listen_port == LISTEN_PORT)),
+            make_proxy_handler(
+                state,
+                upstream_port,
+                upstream_host=upstream_host,
+                is_primary=(listen_port == LISTEN_PORT),
+            ),
         )
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
@@ -1087,7 +1110,7 @@ async def main() -> None:
         await site.start()
         runners.append(runner)
         print(
-            f"[tap-sidecar] listening 0.0.0.0:{listen_port} -> {UPSTREAM_HOST}:{upstream_port} "
+            f"[tap-sidecar] listening 0.0.0.0:{listen_port} -> {upstream_host}:{upstream_port} "
             f"(session={SESSION_ID}, slug={BRANCH_SLUG})",
             flush=True,
         )

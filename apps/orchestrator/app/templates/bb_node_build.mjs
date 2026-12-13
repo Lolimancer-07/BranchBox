@@ -386,9 +386,9 @@ function isNonTypecheckFatalError(outputText) {
   const text = String(outputText || "");
   if (!text) return false;
   return (
-    /\bModule not found:\s*Can't resolve\b|\bSyntaxError:\s|\bParsing ecmascript source code failed\b|\bERR_PNPM_/i.test(
+    /\bModule not found:\s*Can't resolve\b|\bSyntaxError:\s|\bParsing ecmascript source code failed\b|\bERR_PNPM_|out of memory|missing.*(?:environment|env)|ECONNREFUSED|prisma.*(?:error|failed)/i.test(
       text
-    ) && !/\berror\s+TS\d+\s*:|\bType error:\s/i.test(text)
+    )
   );
 }
 
@@ -398,9 +398,6 @@ function isTypeScriptOrEslintBuildFailure(outputText) {
   if (/\berror\s+TS\d+\s*:/i.test(text)) return true;
   if (/\bType error:\s/i.test(text)) return true;
   if (/\bTypeScript error\b/i.test(text)) return true;
-  if (/\bLinting and checking validity of types\b/i.test(text) && /\bFailed to compile\b/i.test(text)) {
-    return true;
-  }
   if (/\bESLint\b.*\berrors?\b|\d+:\d+\s+Error:\s+.+\s+[a-z0-9@_-]+\/[a-z0-9@._-]+/i.test(text)) {
     return true;
   }
@@ -465,7 +462,7 @@ async function retryNextWithoutTypecheck(nodeDir, cmd, env, altDir = "", altCmd 
   }
 
   const runWrapped = async () => {
-    console.log("[branchbox] Retried build with relaxed TypeScript/ESLint checks");
+    console.log("[branchbox] WARNING: Retried build with relaxed TypeScript/ESLint checks — fix these errors before your next release.");
     let res = await runCmd(nodeDir, cmd, env);
     let ok = res.status === 0;
     if (!ok && altDir && altCmd && path.resolve(altDir) !== path.resolve(nodeDir)) {

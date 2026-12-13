@@ -126,6 +126,10 @@ ensure_env_and_dirs() {
   mkdir -p "${sandbox_dir}"
   chmod 1777 "${sandbox_dir}" >/dev/null 2>&1 || true
 
+  local static_dir="${STATIC_HOST_PATH:-/tmp/branchbox-static}"
+  mkdir -p "${static_dir}"
+  chmod 1777 "${static_dir}" >/dev/null 2>&1 || true
+
   if [[ "${FALLBACK_MODE}" -eq 1 ]]; then
     export SANDBOX_RUNTIME="runc"
     export REQUIRE_GVISOR="false"
@@ -144,7 +148,7 @@ ensure_env_and_dirs() {
   fi
 }
 
-CORE_SERVICES=(traefik redis postgres docker-proxy sablier build-egress-proxy workspace-egress-proxy registry buildkitd build-worker orchestrator web)
+CORE_SERVICES=(traefik redis postgres tenant-postgres tenant-pgbouncer tenant-redis docker-proxy sablier build-egress-proxy workspace-egress-proxy registry buildkitd build-worker static-host orchestrator web)
 
 build_images() {
   log "Building tap sidecar image (branchbox-tap:latest)..."

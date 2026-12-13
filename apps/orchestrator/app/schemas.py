@@ -123,6 +123,7 @@ SessionAggregateStatus = Literal[
 
 ResourceProfile = Literal["small", "standard", "large", "ml", "polyglot_ml"]
 PreviewMode = Literal["fast", "production"]
+ServiceType = Literal["web", "static", "worker"]
 BuildMode = Literal[
     "standard",
     "nixpacks",
@@ -250,8 +251,14 @@ class DetectedStack(BaseModel):
     hydrated_env_keys: list[str] = Field(default_factory=list)
     apt_pkgs: list[str] = Field(default_factory=list)
     setup_cmd: str | None = None
+    install_cmd: str | None = None
     migrate_cmd: str | None = None
     seed_cmd: str | None = None
+    output_dir: str | None = None
+    static_spa_output_dir: str | None = None
+    service_type: ServiceType = "web"
+    uses_sqlite: bool = False
+    strip_amd64_platform: bool = False
     declared_backing_services: list[BackingServiceConfig] = Field(default_factory=list)
     healthcheck: HealthcheckConfig | None = None
     startup_timeout_seconds: int | None = None
@@ -333,6 +340,12 @@ class DiagnosticDetail(BaseModel):
     suggested_action: str = ""
     retryable_with_overrides: bool = False
     log_tail: list[str] = Field(default_factory=list)
+    code: str = ""
+    title: str = ""
+    cause: str = ""
+    file: str | None = None
+    line: int | None = None
+    fix: str = ""
 
 
 class ServiceOverride(BaseModel):
@@ -358,8 +371,13 @@ class SessionOverrides(BaseModel):
     root_subdir: str | None = Field(default=None, max_length=256)
     selected_apps: list[str] = Field(default_factory=list, max_length=8)
     dockerfile_path: str | None = Field(default=None, max_length=256)
+    framework_preset: str | None = Field(default=None, max_length=64)
+    service_type: ServiceType | None = None
+    install_cmd: str | None = Field(default=None, max_length=1024)
     build_cmd: str | None = Field(default=None, max_length=1024)
     start_cmd: str | None = Field(default=None, max_length=1024)
+    output_dir: str | None = Field(default=None, max_length=256)
+    strip_amd64_platform: bool | None = None
     migrate_cmd: str | None = Field(default=None, max_length=1024)
     seed_cmd: str | None = Field(default=None, max_length=1024)
     setup_cmd: str | None = Field(default=None, max_length=1024)
@@ -376,10 +394,14 @@ class SessionOverrides(BaseModel):
     allow_submodules: bool = False
     allow_lfs: bool = False
 
-    @field_validator("root_subdir", "dockerfile_path")
+    @field_validator("root_subdir", "dockerfile_path", "output_dir")
     @classmethod
     def _validate_paths(cls, value: str | None, info: Any) -> str | None:
-        return validate_safe_relpath(value, field_name=str(info.field_name), allow_dot=(info.field_name == "root_subdir"))
+        return validate_safe_relpath(
+            value,
+            field_name=str(info.field_name),
+            allow_dot=(info.field_name in {"root_subdir", "output_dir"}),
+        )
 
     @field_validator("selected_apps")
     @classmethod
@@ -937,6 +959,67 @@ class RateLimitStatus(BaseModel):
 WorkspaceStatus = Literal["stopped", "starting", "running", "sleeping", "error"]
 
 
+_SAFE_SVC_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+_SAFE_ROUTE_PREFIX_RE = re.compile(r"^/[A-Za-z0-9/_-]{0,127}$")
+
+
+def validate_safe_route_prefix(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not cleaned.startswith("/"):
+        cleaned = f"/{cleaned}"
+    if ".." in cleaned or "?" in cleaned or "#" in cleaned or not _SAFE_ROUTE_PREFIX_RE.match(cleaned):
+        raise ValueError(f"Invalid route_prefix '{value}'. Must look like '/' or '/api'.")
+    if len(cleaned) > 1 and cleaned.endswith("/"):
+        cleaned = cleaned.rstrip("/")
+    return cleaned or "/"
+
+
+class ProjectServiceInput(BaseModel):
+    name: str = Field(..., min_length=1, max_length=63, pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+    root_dir: str = Field(default=".", max_length=255)
+    service_type: ServiceType = "web"
+    route_prefix: str | None = Field(default=None, max_length=128)
+    framework_preset: str | None = Field(default=None, max_length=64)
+    install_cmd: str | None = Field(default=None, max_length=1024)
+    build_cmd: str | None = Field(default=None, max_length=1024)
+    start_cmd: str | None = Field(default=None, max_length=1024)
+    output_dir: str | None = Field(default=None, max_length=255)
+    release_command: str | None = Field(default=None, max_length=1024)
+    detected_port: int | None = Field(default=None, ge=1, le=65535)
+    sort_order: int = Field(default=0, ge=0, le=100)
+
+    @field_validator("root_dir", "output_dir")
+    @classmethod
+    def _validate_paths(cls, value: str | None, info: Any) -> str | None:
+        return validate_safe_relpath(value, field_name=str(info.field_name), allow_dot=True)
+
+    @field_validator("route_prefix")
+    @classmethod
+    def _validate_prefix(cls, value: str | None) -> str | None:
+        return validate_safe_route_prefix(value)
+
+
+class ProjectServiceResponse(BaseModel):
+    id: str
+    project_id: str
+    name: str
+    root_dir: str = "."
+    service_type: ServiceType = "web"
+    route_prefix: str | None = None
+    framework_preset: str | None = None
+    install_cmd: str | None = None
+    build_cmd: str | None = None
+    start_cmd: str | None = None
+    output_dir: str | None = None
+    release_command: str | None = None
+    detected_port: int | None = None
+    sort_order: int = 0
+
+
 class ProjectCreateRequest(BaseModel):
     repo_url: str = Field(..., min_length=1, max_length=512)
     name: str | None = Field(default=None, max_length=120)
@@ -944,6 +1027,9 @@ class ProjectCreateRequest(BaseModel):
     overrides: SessionOverrides | None = None
     secrets: dict[str, str] = Field(default_factory=dict)
     auto_start: bool = True
+    attach_managed_pg: bool = False
+    attach_managed_redis: bool = False
+    services: list[ProjectServiceInput] = Field(default_factory=list, max_length=8)
 
     @field_validator("secrets")
     @classmethod
@@ -991,6 +1077,12 @@ class ProjectResponse(BaseModel):
     created_at: str
     settings: dict[str, Any] = Field(default_factory=dict)
     secret_count: int = 0
+    managed_pg_enabled: bool = False
+    managed_pg_role: str | None = None
+    managed_pg_db: str | None = None
+    managed_redis_enabled: bool = False
+    managed_redis_user: str | None = None
+    services: list[ProjectServiceResponse] = Field(default_factory=list)
 
 
 class DeleteProjectResponse(BaseModel):
@@ -1134,16 +1226,51 @@ DeploymentReleaseStatus = Literal["building", "starting", "live", "superseded", 
 
 class DeployProjectRequest(BaseModel):
     subdomain: str | None = Field(default=None, min_length=2, max_length=63)
+    service_type: ServiceType | None = None
     scale_to_zero: bool | None = None
     idle_timeout_seconds: int | None = Field(default=None, ge=60, le=86400)
     memory_limit_mb: int | None = Field(default=None, ge=128, le=16384)
     cpu_limit: float | None = Field(default=None, ge=0.1, le=8.0)
-    enable_data_volume: bool = False
+    enable_data_volume: bool | None = None
+    async_mode: bool = False
+    branch: str | None = Field(default=None, max_length=255)
+    root_dir: str | None = Field(default=None, max_length=255)
+    framework_preset: str | None = Field(default=None, max_length=64)
+    install_cmd: str | None = Field(default=None, max_length=1024)
+    build_cmd: str | None = Field(default=None, max_length=1024)
+    start_cmd: str | None = Field(default=None, max_length=1024)
+    output_dir: str | None = Field(default=None, max_length=255)
+    release_command: str | None = Field(default=None, max_length=1024)
+    strip_amd64_platform: bool | None = None
+    auto_deploy: bool | None = None
+    attach_managed_pg: bool | None = None
+    attach_managed_redis: bool | None = None
+    services: list[ProjectServiceInput] | None = Field(default=None, max_length=8)
+    commit_message: str | None = Field(default=None, max_length=500)
+    trigger_type: str | None = Field(default=None, max_length=32)
+
+    @field_validator("root_dir", "output_dir")
+    @classmethod
+    def _validate_deploy_paths(cls, value: str | None, info: Any) -> str | None:
+        return validate_safe_relpath(value, field_name=str(info.field_name), allow_dot=True)
 
 
 class DeploymentRollbackRequest(BaseModel):
     release_id: str | None = None
     version: int | None = Field(default=None, ge=1)
+
+
+class DeploymentReleaseServiceState(BaseModel):
+    name: str
+    service_type: ServiceType = "web"
+    root_dir: str = "."
+    route_prefix: str | None = None
+    content_hash: str = ""
+    image_ref: str = ""
+    static_path: str | None = None
+    port: int | None = None
+    reused_cached: bool = False
+    status: str = "live"
 
 
 class DeploymentReleaseResponse(BaseModel):
@@ -1153,6 +1280,7 @@ class DeploymentReleaseResponse(BaseModel):
     version: int
     commit_sha: str | None = None
     image_ref: str
+    static_path: str | None = None
     status: DeploymentReleaseStatus
     container_id: str | None = None
     network_name: str | None = None
@@ -1160,6 +1288,12 @@ class DeploymentReleaseResponse(BaseModel):
     build_duration_ms: float | None = None
     diagnostic: DiagnosticDetail | None = None
     error: str | None = None
+    branch: str | None = None
+    commit_message: str | None = None
+    trigger_type: str = "manual"
+    build_stage: str = "queued"
+    logs_tail: list[str] = Field(default_factory=list)
+    services: list[DeploymentReleaseServiceState] = Field(default_factory=list)
     created_at: str
     deployed_at: str | None = None
 
@@ -1168,6 +1302,7 @@ class DeploymentResponse(BaseModel):
     id: str
     project_id: str
     subdomain: str
+    service_type: ServiceType = "web"
     domain: str
     url: str
     image_ref: str
@@ -1180,9 +1315,42 @@ class DeploymentResponse(BaseModel):
     data_volume_name: str | None = None
     detected_port: int | None = None
     last_error: str | None = None
+    auto_deploy: bool = False
+    branch: str | None = None
+    root_dir: str = "."
+    framework_preset: str | None = None
+    install_cmd: str | None = None
+    build_cmd: str | None = None
+    start_cmd: str | None = None
+    output_dir: str | None = None
+    release_command: str | None = None
+    managed_pg_enabled: bool = False
+    managed_redis_enabled: bool = False
+    services: list[ProjectServiceResponse] = Field(default_factory=list)
     created_at: str
     updated_at: str
     releases: list[DeploymentReleaseResponse] = Field(default_factory=list)
+
+
+class SubdomainCheckResponse(BaseModel):
+    subdomain: str
+    available: bool
+    domain: str
+    reason: str | None = None
+
+
+class DeploymentDetailResponse(BaseModel):
+    deployment: DeploymentResponse
+    release: DeploymentReleaseResponse
+    logs: list[str] = Field(default_factory=list)
+
+
+class GitHubWebhookResponse(BaseModel):
+    ok: bool = True
+    event: str
+    triggered_projects: list[str] = Field(default_factory=list)
+    deployment_ids: list[str] = Field(default_factory=list)
+    ignored_reason: str | None = None
 
 
 class ProjectDeploymentsResponse(BaseModel):
@@ -1199,8 +1367,23 @@ class DeleteDeploymentResponse(BaseModel):
 
 
 class DeploymentUpdateRequest(BaseModel):
+    service_type: ServiceType | None = None
     scale_to_zero: bool | None = None
     idle_timeout_seconds: int | None = Field(default=None, ge=60, le=86400)
+    auto_deploy: bool | None = None
+    branch: str | None = Field(default=None, max_length=255)
+    root_dir: str | None = Field(default=None, max_length=255)
+    framework_preset: str | None = Field(default=None, max_length=64)
+    install_cmd: str | None = Field(default=None, max_length=1024)
+    build_cmd: str | None = Field(default=None, max_length=1024)
+    start_cmd: str | None = Field(default=None, max_length=1024)
+    output_dir: str | None = Field(default=None, max_length=255)
+    release_command: str | None = Field(default=None, max_length=1024)
+
+    @field_validator("root_dir", "output_dir")
+    @classmethod
+    def _safe_paths(cls, value: str | None, info: Any) -> str | None:
+        return validate_safe_relpath(value, field_name=str(info.field_name), allow_dot=True)
 
 
 class CustomDomainCreateRequest(BaseModel):
@@ -1270,6 +1453,114 @@ class DeploymentLogsResponse(BaseModel):
     container_name: str | None = None
     status: DeploymentStatus
     lines: list[str] = Field(default_factory=list)
+
+
+class GitHubRepoItem(BaseModel):
+    id: int
+    full_name: str
+    owner: str
+    name: str
+    private: bool = False
+    default_branch: str = "main"
+    language: str | None = None
+    description: str | None = None
+    pushed_at: str | None = None
+    html_url: str
+    installation_id: int | None = None
+    from_installation: bool = False
+    permissions: dict[str, bool] = Field(default_factory=dict)
+
+
+class GitHubRepoListResponse(BaseModel):
+    items: list[GitHubRepoItem] = Field(default_factory=list)
+    owners: list[str] = Field(default_factory=list)
+    total: int = 0
+    cached: bool = False
+    install_url: str = "https://github.com/settings/installations"
+
+
+class GitHubInstallUrlResponse(BaseModel):
+    url: str
+    configured: bool = False
+    app_slug: str | None = None
+
+
+class GitHubInspectRequest(BaseModel):
+    full_name: str = Field(..., min_length=3, max_length=200)
+    branch: str | None = Field(default=None, max_length=255)
+    root_dir: str | None = Field(default=None, max_length=255)
+
+
+class GitHubInspectRootCandidate(BaseModel):
+    path: str
+    label: str
+    framework: str | None = None
+
+
+class GitHubInspectEnvVarHint(BaseModel):
+    key: str
+    required: bool = True
+    is_secret: bool = False
+    source: str = ".env.example"
+
+
+class PreflightWarningItem(BaseModel):
+    kind: Literal["missing_env", "localhost_url", "arm64_platform", "cuda_package", "info"]
+    severity: Literal["warning", "error", "info"] = "warning"
+    message: str
+    file: str | None = None
+    line: int | None = None
+    snippet: str | None = None
+    key: str | None = None
+
+
+class InspectedServiceItem(BaseModel):
+    name: str
+    root_dir: str = "."
+    service_type: ServiceType = "web"
+    route_prefix: str | None = None
+    framework: str = "generic"
+    package_manager: str = "unknown"
+    install_cmd: str = ""
+    build_cmd: str = ""
+    start_cmd: str = ""
+    output_dir: str = ""
+    release_command: str = ""
+    port: int | None = None
+
+
+class GitHubInspectResponse(BaseModel):
+    full_name: str
+    owner: str
+    name: str
+    private: bool = False
+    html_url: str
+    clone_url: str
+    default_branch: str = "main"
+    branch: str = "main"
+    branches: list[str] = Field(default_factory=list)
+    root_dir: str = "."
+    candidate_roots: list[GitHubInspectRootCandidate] = Field(default_factory=list)
+    framework: str = "generic"
+    service_type: ServiceType = "web"
+    package_manager: str = "unknown"
+    install_cmd: str = ""
+    build_cmd: str = ""
+    start_cmd: str = ""
+    output_dir: str = ""
+    suggested_subdomain: str
+    env_example_keys: list[GitHubInspectEnvVarHint] = Field(default_factory=list)
+    missing_env_vars: list[GitHubInspectEnvVarHint] = Field(default_factory=list)
+    preflight_warnings: list[PreflightWarningItem] = Field(default_factory=list)
+    uses_sqlite: bool = False
+    has_amd64_platform: bool = False
+    has_prisma: bool = False
+    has_dockerfile: bool = False
+    needs_postgres: bool = False
+    needs_redis: bool = False
+    detected_release_command: str = ""
+    services: list[InspectedServiceItem] = Field(default_factory=list)
+    compose_detected: bool = False
 
 
 def sanitize_instance_for_client(inst: BranchInstance, *, include_internals: bool = False) -> BranchInstance:

@@ -4,25 +4,34 @@ FROM python:3.12.8-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    NIXPACKS_VERSION=1.41.0
+    RAILPACK_VERSION=0.46.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash \
     ca-certificates \
     curl \
     git \
     && arch="$(dpkg --print-architecture)" \
     && case "${arch}" in \
-        amd64) target="x86_64-unknown-linux-musl"; sha="0f55de7874507b9cf7502113120bd96f2ab6979f78d10eaf2eb2ade9207b3af6" ;; \
-        arm64) target="aarch64-unknown-linux-musl"; sha="912bd02dd2bb6f9c3a9ed965fe8a68b4aa318dc7a2546e2eca6f2806a894ba39" ;; \
+        amd64) target="x86_64-unknown-linux-musl" ;; \
+        arm64) target="arm64-unknown-linux-musl" ;; \
         *) echo "Unsupported arch: ${arch}" >&2; exit 1 ;; \
        esac \
-    && curl -fsSL "https://github.com/railwayapp/nixpacks/releases/download/v${NIXPACKS_VERSION}/nixpacks-v${NIXPACKS_VERSION}-${target}.tar.gz" -o /tmp/nixpacks.tar.gz \
-    && echo "${sha}  /tmp/nixpacks.tar.gz" | sha256sum -c - \
-    && tar -xzf /tmp/nixpacks.tar.gz -C /usr/local/bin nixpacks \
-    && chmod 0755 /usr/local/bin/nixpacks \
-    && rm -f /tmp/nixpacks.tar.gz \
-    && nixpacks --version \
+    && dl() { \
+         url="$1"; out="$2"; \
+         curl -fsSL --connect-timeout 6 --max-time 90 "$url" -o "$out" && return 0; \
+         for ip in $(getent ahostsv4 release-assets.githubusercontent.com | awk '{print $1}' | sort -u); do \
+           curl -fsSL --connect-timeout 5 --max-time 90 --resolve "release-assets.githubusercontent.com:443:${ip}" "$url" -o "$out" && return 0; \
+         done; \
+         curl -4fsSL --connect-timeout 15 --max-time 120 --retry 2 "$url" -o "$out"; \
+       } \
+    && archive="railpack-v${RAILPACK_VERSION}-${target}.tar.gz" \
+    && dl "https://github.com/railwayapp/railpack/releases/download/v${RAILPACK_VERSION}/${archive}" "/tmp/${archive}" \
+    && dl "https://github.com/railwayapp/railpack/releases/download/v${RAILPACK_VERSION}/checksums.txt" "/tmp/railpack-checksums.txt" \
+    && cd /tmp && grep " ${archive}$" railpack-checksums.txt | sha256sum -c - \
+    && tar -xzf "/tmp/${archive}" -C /usr/local/bin railpack \
+    && chmod 0755 /usr/local/bin/railpack \
+    && rm -f "/tmp/${archive}" /tmp/railpack-checksums.txt \
+    && railpack --version \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=buildkit-bin /usr/bin/buildctl /usr/local/bin/buildctl

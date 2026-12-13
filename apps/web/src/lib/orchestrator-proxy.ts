@@ -38,6 +38,9 @@ const FORWARDED_REQUEST_HEADERS = [
   "x-branchbox-admin-key",
   "x-request-id",
   "origin",
+  "x-hub-signature-256",
+  "x-github-event",
+  "x-github-delivery",
 ] as const;
 
 const FORWARDED_RESPONSE_HEADERS = [
@@ -85,7 +88,15 @@ function buildUpstreamResponseHeaders(upstream: Response): Headers {
       respHeaders.set(hName, hv);
     }
   }
-  respHeaders.set("cache-control", "no-store");
+  const isSseUpstream = (upstream.headers.get("content-type") ?? "")
+    .toLowerCase()
+    .includes("text/event-stream");
+  if (isSseUpstream) {
+    respHeaders.set("cache-control", "no-cache");
+    respHeaders.set("x-accel-buffering", "no");
+  } else {
+    respHeaders.set("cache-control", "no-store");
+  }
   return respHeaders;
 }
 
@@ -126,7 +137,12 @@ export async function proxyToOrchestrator(
     req.method !== "HEAD" &&
     req.body !== null &&
     (Boolean(options?.streamBody) || isMultipart || targetPath === "/api/sessions/upload");
-  const timeoutMs = options?.timeoutMs ?? (shouldStreamBody ? 300_000 : 30_000);
+  const acceptsEventStream = (req.headers.get("accept") ?? "")
+    .toLowerCase()
+    .includes("text/event-stream");
+  const isEventStreamRoute = targetPath.endsWith("/stream") || acceptsEventStream;
+  const timeoutMs =
+    options?.timeoutMs ?? (shouldStreamBody || isEventStreamRoute ? 300_000 : 30_000);
   const search = req.nextUrl.search || "";
   const forwardHeaders = buildForwardedHeaders(req);
   const candidates = getCandidateBases();
@@ -189,6 +205,15 @@ export async function proxyToOrchestrator(
       cachedOrchestratorBase = base;
 
       const respHeaders = buildUpstreamResponseHeaders(upstream);
+      const isSseResponse = (upstream.headers.get("content-type") ?? "")
+        .toLowerCase()
+        .includes("text/event-stream");
+      if ((isSseResponse || targetPath.endsWith("/stream")) && upstream.body) {
+        return new NextResponse(upstream.body, {
+          status: upstream.status,
+          headers: respHeaders,
+        });
+      }
       const payload = await upstream.arrayBuffer();
       return new NextResponse(payload, {
         status: upstream.status,

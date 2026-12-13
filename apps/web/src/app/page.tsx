@@ -15,6 +15,7 @@ import { AuthGate } from "../components/AuthGate";
 import AccountMenu from "../components/AccountMenu";
 import { BrandLogo } from "../components/BrandLogo";
 import { ErrorBoundary } from "../components/ErrorBoundary";
+import GitHubRepoImportPanel from "../components/GitHubRepoImportPanel";
 import { WorkspaceStatusBadge } from "../components/ProjectsDashboard";
 import { RepoForm } from "../components/RepoForm";
 import {
@@ -390,6 +391,21 @@ function HomeDashboard({
             onProjectCreated={handleProjectCreated}
           />
         </section>
+
+        {isGitHubAccountUser(user) && (
+          <GitHubRepoImportPanel
+            enabled={true}
+            existingProjects={projects}
+            onProjectOpened={(proj) =>
+              setProjects((prev) => [
+                proj,
+                ...prev.filter((p) => p.id !== proj.id),
+              ])
+            }
+            compact
+            maxItems={6}
+          />
+        )}
 
         {canUsePersistent && projects.length > 0 && (
           <section

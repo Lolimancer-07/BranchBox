@@ -205,6 +205,11 @@ class _RepoCapabilities:
     node_pm: Literal["npm", "pnpm", "yarn"] = "npm"
     node_has_build: bool = False
     node_root_has_build: bool = False
+    node_spa_output_dir: str | None = None
+    uses_sqlite: bool = False
+    node_deps: dict[str, str] = field(default_factory=dict)
+    next_config_text: str = ""
+    has_astro_ssr: bool = False
 
 
 def _read_package_json_safe(path: Path) -> dict:
@@ -582,7 +587,13 @@ def _select_primary_package_json(
             if isinstance(sec, dict):
                 deps.update({str(k): str(v) for k, v in sec.items()})
 
-        has_runnable_script = any(k in scripts for k in ("start", "dev", "build", "preview"))
+        has_runnable_script = any(k in scripts for k in ("start", "dev", "build", "preview")) or (
+            isinstance(data.get("main"), str)
+            and bool(
+                {k.lower() for k in deps.keys()}
+                & {"discord.js", "telegraf", "grammy", "node-telegram-bot-api", "@slack/bolt", "bullmq", "bull", "agenda", "bree"}
+            )
+        )
         if not has_runnable_script:
             continue
 
@@ -726,6 +737,19 @@ def _scan_repo_capabilities(
         if name == "mosquitto.conf" or name.endswith(".mosquitto.conf"):
             caps.has_mosquitto = True
 
+        low_name = name.lower()
+        if low_name.endswith((".db", ".sqlite", ".sqlite3")):
+            caps.uses_sqlite = True
+        if name == "schema.prisma":
+            if re.search(r"""provider\s*=\s*["']sqlite["']""", _read_text_safe(f), re.IGNORECASE):
+                caps.uses_sqlite = True
+        if name in {"next.config.js", "next.config.mjs", "next.config.cjs", "next.config.ts"}:
+            caps.next_config_text = _read_text_safe(f)
+        if name in {"astro.config.mjs", "astro.config.ts", "astro.config.js"}:
+            astro_txt = _read_text_safe(f)
+            if "@astrojs/node" in astro_txt or "@astrojs/vercel" in astro_txt or "@astrojs/netlify" in astro_txt or "@astrojs/cloudflare" in astro_txt or re.search(r"""output\s*:\s*["']server["']""", astro_txt):
+                caps.has_astro_ssr = True
+
         if name in {"Gemfile", "Rakefile", "config.ru"} or name == ".ruby-version":
             caps.has_ruby = True
         if name == "composer.json" or name == "artisan":
@@ -839,6 +863,8 @@ def _scan_repo_capabilities(
             txt = _read_text_safe(f)
             if not any(part.lower() in SKIP_PYTHON_DIRS for part in rel.parts[:-1]):
                 caps.python_top_imports.update(_extract_top_level_python_imports(txt))
+            if "sqlite3.connect(" in txt or "sqlite:///" in txt or "aiosqlite" in txt:
+                caps.uses_sqlite = True
             if "paho.mqtt" in txt:
                 caps.has_mosquitto = True
             if re.search(r"^\s*(import|from)\s+(tensorflow|keras|torch|transformers)\b", txt, re.M):
@@ -863,6 +889,8 @@ def _scan_repo_capabilities(
             txt = _read_text_safe(f)
             if re.search(r"""(require\(['"]mqtt['"]\)|from\s+['"]mqtt['"])""", txt):
                 caps.has_mosquitto = True
+            if "better-sqlite3" in txt or "sqlite3" in txt:
+                caps.uses_sqlite = True
 
     if caps.python_deps & {"tensorflow", "keras", "torch", "pytorch", "transformers"}:
         caps.has_ml = True
@@ -876,6 +904,8 @@ def _scan_repo_capabilities(
         caps.has_flask = True
     if "fastapi" in caps.python_deps or "starlette" in caps.python_deps or "litestar" in caps.python_deps:
         caps.has_fastapi = True
+    if caps.python_deps & {"aiosqlite", "sqlite-utils"}:
+        caps.uses_sqlite = True
     if caps.has_pyproject and has_poetry_lock:
         caps.python_tool = "poetry"
     elif caps.has_pyproject and has_uv_lock and caps.python_tool != "poetry":
@@ -897,6 +927,12 @@ def _scan_repo_capabilities(
     if selected_pkg is not None:
         pkg_path, pkg_data = selected_pkg
         caps.has_node = True
+        caps.node_deps = {
+            **{str(k): str(v) for k, v in (pkg_data.get("dependencies") or {}).items()},
+            **{str(k): str(v) for k, v in (pkg_data.get("devDependencies") or {}).items()},
+        }
+        if {k.lower() for k in caps.node_deps.keys()} & {"better-sqlite3", "sqlite3", "sql.js", "@libsql/client"}:
+            caps.uses_sqlite = True
         (
             caps.node_workdir,
             caps.node_install_dir,

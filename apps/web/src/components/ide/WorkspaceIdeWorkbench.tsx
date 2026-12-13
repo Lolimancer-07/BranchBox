@@ -30,6 +30,8 @@ interface WorkspaceIdeWorkbenchProps {
   onFileSaved?: () => void;
   onWakeProject?: () => Promise<void> | void;
   isWakingProject?: boolean;
+  ideFile?: string | null;
+  ideLine?: number | null;
 }
 
 function replaceDirChildren(
@@ -69,6 +71,8 @@ export function WorkspaceIdeWorkbench({
   onFileSaved,
   onWakeProject,
   isWakingProject = false,
+  ideFile,
+  ideLine,
 }: WorkspaceIdeWorkbenchProps) {
   const [treeEntries, setTreeEntries] = useState<WorkspaceFileEntry[]>([]);
   const [treeLoading, setTreeLoading] = useState(false);

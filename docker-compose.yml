@@ -29,6 +29,10 @@ networks:
     name: branchbox-db
     driver: bridge
     internal: true
+  bb-tenants:
+    name: bb-tenants
+    driver: bridge
+    internal: true
 
 services:
   traefik:
@@ -96,6 +100,88 @@ services:
       - branchbox-db
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-branchbox} -d $${POSTGRES_DB:-branchbox}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  tenant-postgres:
+    image: postgres:17-alpine
+    container_name: branchbox-tenant-postgres
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${TENANT_PG_ADMIN_PASSWORD:-branchbox-dev-tenant-pg}
+    command:
+      - "postgres"
+      - "-c"
+      - "max_connections=100"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=32MB"
+      - "-c"
+      - "effective_cache_size=256MB"
+      - "-c"
+      - "password_encryption=scram-sha-256"
+    volumes:
+      - tenant-pg-data:/var/lib/postgresql/data
+    networks:
+      - bb-tenants
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  tenant-pgbouncer:
+    build:
+      context: ./infra/tenant-pgbouncer
+      dockerfile: Dockerfile
+    container_name: branchbox-tenant-pgbouncer
+    restart: unless-stopped
+    mem_limit: 64m
+    depends_on:
+      tenant-postgres:
+        condition: service_healthy
+    environment:
+      TENANT_PG_HOST: tenant-postgres
+      TENANT_PG_PORT: 5432
+      TENANT_PG_ADMIN_USER: postgres
+      TENANT_PG_ADMIN_PASSWORD: ${TENANT_PG_ADMIN_PASSWORD:-branchbox-dev-tenant-pg}
+    labels:
+      - "branchbox.tenant_connectable=true"
+    networks:
+      - bb-tenants
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$TENANT_PG_ADMIN_PASSWORD\" pg_isready -h 127.0.0.1 -p 6432 -U postgres || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  tenant-redis:
+    image: redis:7-alpine
+    container_name: branchbox-tenant-redis
+    restart: unless-stopped
+    mem_limit: 300m
+    environment:
+      TENANT_REDIS_ADMIN_PASSWORD: ${TENANT_REDIS_ADMIN_PASSWORD:-branchbox-dev-tenant-redis}
+    volumes:
+      - tenant-redis-data:/data
+      - ./redis/start-tenant-redis.sh:/usr/local/bin/start-tenant-redis.sh:ro
+    entrypoint: ["/usr/local/bin/start-tenant-redis.sh"]
+    labels:
+      - "branchbox.tenant_connectable=true"
+    networks:
+      - bb-tenants
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$TENANT_REDIS_ADMIN_PASSWORD\" redis-cli --user admin ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -292,6 +378,12 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+      tenant-postgres:
+        condition: service_healthy
+      tenant-pgbouncer:
+        condition: service_healthy
+      tenant-redis:
+        condition: service_healthy
       traefik:
         condition: service_healthy
       docker-proxy:
@@ -383,9 +475,11 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-branchbox}:${POSTGRES_PASSWORD:-branchbox-dev-postgres}@postgres:5432/${POSTGRES_DB:-branchbox}}
       BRANCHBOX_ENCRYPTION_KEY: ${BRANCHBOX_ENCRYPTION_KEY:-}
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       GITHUB_APP_PRIVATE_KEY_B64: ${GITHUB_APP_PRIVATE_KEY_B64:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITHUB_OAUTH_REDIRECT_URI: ${GITHUB_OAUTH_REDIRECT_URI:-}
       MAX_PROJECTS_PER_USER: ${MAX_PROJECTS_PER_USER:-5}
       MAX_RUNNING_WORKSPACES_PER_USER: ${MAX_RUNNING_WORKSPACES_PER_USER:-2}
@@ -402,6 +496,19 @@ services:
       SABLIER_URL: ${SABLIER_URL:-http://sablier:10000}
       SABLIER_STRATEGY: ${SABLIER_STRATEGY:-dynamic}
       TRAEFIK_DYNAMIC_DIR: ${TRAEFIK_DYNAMIC_DIR:-/etc/traefik/dynamic}
+      STATIC_HOST_DIR: /var/lib/branchbox/static
+      STATIC_HOST_URL: http://static-host:8080
+      TENANT_PG_HOST: tenant-postgres
+      TENANT_PG_PORT: 5432
+      TENANT_PG_ADMIN_USER: postgres
+      TENANT_PG_ADMIN_PASSWORD: ${TENANT_PG_ADMIN_PASSWORD:-branchbox-dev-tenant-pg}
+      TENANT_PGBOUNCER_HOST: tenant-pgbouncer
+      TENANT_PGBOUNCER_PORT: 6432
+      TENANT_REDIS_HOST: tenant-redis
+      TENANT_REDIS_PORT: 6379
+      TENANT_REDIS_ADMIN_PASSWORD: ${TENANT_REDIS_ADMIN_PASSWORD:-branchbox-dev-tenant-redis}
+      TENANT_NETWORK_NAME: bb-tenants
+      TENANT_PG_CONNECTION_LIMIT: ${TENANT_PG_CONNECTION_LIMIT:-15}
       ORCHESTRATOR_HOST: ${ORCHESTRATOR_HOST:-0.0.0.0}
       ORCHESTRATOR_PORT: ${ORCHESTRATOR_PORT:-8000}
       TAP_IMAGE: ${TAP_IMAGE:-branchbox-tap:latest}
@@ -416,11 +523,13 @@ services:
       - /tmp/branchbox-sandboxes:/tmp/branchbox-sandboxes
       - git-cache-data:/tmp/branchbox-git-cache
       - traefik-dynamic:/etc/traefik/dynamic
+      - ${STATIC_HOST_PATH:-/tmp/branchbox-static}:/var/lib/branchbox/static:rw
     networks:
       - branchbox-net
       - branchbox-build-ctrl
       - branchbox-ws-egress
       - branchbox-db
+      - bb-tenants
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -468,6 +577,33 @@ services:
       - "traefik.http.routers.branchbox-web.priority=10"
       - "traefik.http.services.branchbox-web.loadbalancer.server.port=3000"
 
+  static-host:
+    image: nginx:1.27-alpine
+    container_name: branchbox-static-host
+    restart: unless-stopped
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=16m
+      - /var/run:rw,noexec,nosuid,nodev,size=4m
+    mem_limit: 128m
+    volumes:
+      - ./infra/static-host/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${STATIC_HOST_PATH:-/tmp/branchbox-static}:/var/lib/branchbox/static:ro
+    networks:
+      - branchbox-net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/__bb_static_health"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
   tap-sidecar:
     build:
       context: ./apps/tap-sidecar
@@ -483,3 +619,7 @@ volumes:
     name: branchbox-traefik-dynamic
   branchbox-pg-data:
     name: branchbox-pg-data
+  tenant-pg-data:
+    name: branchbox-tenant-pg-data
+  tenant-redis-data:
+    name: branchbox-tenant-redis-data

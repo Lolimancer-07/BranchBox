@@ -14,6 +14,15 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
+      <head>
+        <link
+          rel="preload"
+          href="/fonts/JetBrainsMono-Regular.woff2"
+          as="font"
+          type="font/woff2"
+          crossOrigin="anonymous"
+        />
+      </head>
       <body className="min-h-screen bg-[#F8FAFC] font-sans text-[#111827] antialiased selection:bg-[#ECFEFF] selection:text-[#0E7490]">
         {children}
       </body>

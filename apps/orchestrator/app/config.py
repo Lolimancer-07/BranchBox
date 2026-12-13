@@ -278,9 +278,11 @@ class Settings(BaseSettings):
     database_url: str = Field(default="", alias="DATABASE_URL")
     branchbox_encryption_key: str = Field(default="", alias="BRANCHBOX_ENCRYPTION_KEY")
     github_app_id: str = Field(default="", alias="GITHUB_APP_ID")
+    github_app_slug: str = Field(default="", alias="GITHUB_APP_SLUG")
     github_client_id: str = Field(default="", alias="GITHUB_CLIENT_ID")
     github_client_secret: str = Field(default="", alias="GITHUB_CLIENT_SECRET")
     github_app_private_key_b64: str = Field(default="", alias="GITHUB_APP_PRIVATE_KEY_B64")
+    github_webhook_secret: str = Field(default="", alias="GITHUB_WEBHOOK_SECRET")
     github_oauth_redirect_uri: str = Field(default="", alias="GITHUB_OAUTH_REDIRECT_URI")
     github_oauth_post_login_redirect: str = Field(default="/", alias="GITHUB_OAUTH_POST_LOGIN_REDIRECT")
     github_oauth_base_url: str = Field(default="https://github.com/login/oauth", alias="GITHUB_OAUTH_BASE_URL")
@@ -324,6 +326,33 @@ class Settings(BaseSettings):
     custom_domain_dns_timeout_seconds: float = Field(
         default=5.0, ge=1.0, le=30.0, alias="CUSTOM_DOMAIN_DNS_TIMEOUT_SECONDS"
     )
+    static_host_dir: Path = Field(
+        default=Path("/var/lib/branchbox/static"), alias="STATIC_HOST_DIR"
+    )
+    static_host_url: str = Field(default="http://static-host:8080", alias="STATIC_HOST_URL")
+    static_retain_releases: int = Field(default=3, ge=1, le=20, alias="STATIC_RETAIN_RELEASES")
+    worker_stability_seconds: float = Field(
+        default=10.0, ge=0.05, le=120.0, alias="WORKER_STABILITY_SECONDS"
+    )
+    deploy_migration_timeout_seconds: int = Field(
+        default=180, ge=10, le=900, alias="DEPLOY_MIGRATION_TIMEOUT_SECONDS"
+    )
+    deploy_public_verify_timeout_seconds: float = Field(
+        default=15.0, ge=1.0, le=120.0, alias="DEPLOY_PUBLIC_VERIFY_TIMEOUT_SECONDS"
+    )
+
+    # Shared isolated tenant Postgres + PgBouncer & Redis (Sprint 3)
+    tenant_pg_host: str = Field(default="tenant-postgres", alias="TENANT_PG_HOST")
+    tenant_pg_port: int = Field(default=5432, ge=1, le=65535, alias="TENANT_PG_PORT")
+    tenant_pg_admin_user: str = Field(default="postgres", alias="TENANT_PG_ADMIN_USER")
+    tenant_pg_admin_password: str = Field(default="", alias="TENANT_PG_ADMIN_PASSWORD")
+    tenant_pgbouncer_host: str = Field(default="tenant-pgbouncer", alias="TENANT_PGBOUNCER_HOST")
+    tenant_pgbouncer_port: int = Field(default=6432, ge=1, le=65535, alias="TENANT_PGBOUNCER_PORT")
+    tenant_pg_connection_limit: int = Field(default=15, ge=1, le=100, alias="TENANT_PG_CONNECTION_LIMIT")
+    tenant_redis_host: str = Field(default="tenant-redis", alias="TENANT_REDIS_HOST")
+    tenant_redis_port: int = Field(default=6379, ge=1, le=65535, alias="TENANT_REDIS_PORT")
+    tenant_redis_admin_password: str = Field(default="", alias="TENANT_REDIS_ADMIN_PASSWORD")
+    tenant_network_name: str = Field(default="bb-tenants", alias="TENANT_NETWORK_NAME")
 
     # Redis (control-plane + restricted tap credentials)
     redis_url: str = Field(default="redis://redis:6379/0", alias="REDIS_URL")
