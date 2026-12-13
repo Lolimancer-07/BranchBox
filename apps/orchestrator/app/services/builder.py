@@ -2033,6 +2033,7 @@ def prepare_polyglot_artifacts(
     deps_base_ref: str = "",
     project_cache_id: str = "",
     unify_workspace: bool = False,
+    static_export_only: bool = False,
     out_filename: str = "Dockerfile",
 ) -> list[int]:
     meta_dir = clone_dir / ".branchbox"
@@ -2116,6 +2117,7 @@ def prepare_polyglot_artifacts(
         deps_base_ref=deps_base_ref,
         project_cache_id=_sanitize_project_cache_id(project_cache_id),
         unify_workspace=unify_workspace,
+        static_export_only=static_export_only,
     )
     (meta_dir / out_filename).write_text(dockerfile_content, encoding="utf-8")
 
@@ -2225,6 +2227,7 @@ async def build_polyglot_image(
             deps_base_ref=deps_base_ref,
             project_cache_id=clean_cache_id,
             unify_workspace=unify_workspace,
+            static_export_only=static_export_only,
             out_filename="Dockerfile.app",
         )
         deps_dockerfile_rel = ".branchbox/Dockerfile.deps"

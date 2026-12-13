@@ -5,6 +5,7 @@ import base64
 import importlib.util
 import io
 import json
+import inspect as py_inspect
 import os
 import subprocess
 import sys
@@ -17,7 +18,13 @@ import httpx
 import pytest
 from app.models import OAuthToken, Project, User
 from app.schemas import DetectedStack, ServiceSpec
-from app.services.builder import prepare_fast_standard_artifacts, safe_extract_static_bundle
+from app.services import builder as builder_mod
+from app.services.builder import (
+    build_polyglot_image,
+    prepare_fast_standard_artifacts,
+    prepare_polyglot_artifacts,
+    safe_extract_static_bundle,
+)
 from app.services.github_import_service import GitHubImportService
 from app.services.health_prober import DeployStartupError, wait_for_worker_stable
 from app.services.preflight_scanner import (
@@ -893,3 +900,109 @@ async def test_sprint2_github_inspect_returns_service_type_sqlite_and_preflight_
     assert any(h["key"] == "TELEGRAM_BOT_TOKEN" for h in body["missing_env_vars"]), body
     kinds = {w["kind"] for w in body["preflight_warnings"]}
     assert {"localhost_url", "arm64_platform", "cuda_package", "missing_env"}.issubset(kinds), body
+
+
+@pytest.mark.asyncio
+async def test_prepare_artifact_helpers_and_polyglot_build_support_static_export_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every prepare_*_artifacts helper in builder must expose static_export_only: bool = False
+    artifact_helpers = [
+        (name, fn)
+        for name, fn in py_inspect.getmembers(builder_mod, py_inspect.isfunction)
+        if name.startswith("prepare_") and name.endswith("_artifacts")
+    ]
+    assert {name for name, _ in artifact_helpers} >= {
+        "prepare_fast_standard_artifacts",
+        "prepare_polyglot_artifacts",
+    }
+    for name, fn in artifact_helpers:
+        param = py_inspect.signature(fn).parameters.get("static_export_only")
+        assert param is not None, f"{name} must accept static_export_only"
+        assert param.default is False, f"{name}.static_export_only default must be False"
+
+    std_dir = tmp_path / "std_repo"
+    std_dir.mkdir()
+    (std_dir / "package.json").write_text(
+        json.dumps({"name": "std", "scripts": {"build": "npm run build", "start": "npm start"}}),
+        encoding="utf-8",
+    )
+    std_stack = DetectedStack(
+        primary_language="node",
+        has_node=True,
+        framework="nextjs",
+        preview_mode="production",
+        install_cmd="npm ci",
+        services=[
+            ServiceSpec(
+                name="web",
+                kind="node_web",
+                language="node",
+                framework="nextjs",
+                cwd=".",
+                build_cmd="npm run build",
+                cmd="npm start",
+                port=3000,
+                is_primary_web=True,
+            )
+        ],
+    )
+    std_df = prepare_fast_standard_artifacts(std_dir, std_stack, "npm start", static_export_only=False)
+    assert std_df.is_file()
+
+    poly_dir = tmp_path / "poly_repo"
+    poly_dir.mkdir()
+    (poly_dir / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+    (poly_dir / "package.json").write_text(
+        json.dumps({"name": "poly-web", "scripts": {"dev": "next dev", "build": "next build"}}),
+        encoding="utf-8",
+    )
+    poly_stack = DetectedStack(
+        primary_language="polyglot",
+        mode="polyglot_supervisor",
+        has_python=True,
+        has_node=True,
+        node_package_manager="npm",
+        python_requirements_files=["requirements.txt"],
+        services=[
+            ServiceSpec(name="api", cmd="uvicorn app:app --port 8000", port=8000, kind="python_web"),
+            ServiceSpec(name="web", cmd="npm run dev", port=3000, is_primary_web=True, kind="node_web"),
+        ],
+    )
+
+    for static_flag in (False, True):
+        ports = prepare_polyglot_artifacts(
+            poly_dir,
+            poly_stack,
+            static_export_only=static_flag,
+        )
+        assert ports == [3000, 8000]
+        assert (poly_dir / ".branchbox" / "Dockerfile").is_file()
+
+    captured_calls: list[dict[str, Any]] = []
+
+    async def _fake_buildx(**kwargs: Any) -> None:
+        captured_calls.append(kwargs)
+
+    monkeypatch.setattr(builder_mod, "_build_with_buildx", _fake_buildx)
+    logs: list[str] = []
+
+    async def _log(msg: str) -> None:
+        logs.append(msg)
+
+    await build_polyglot_image(
+        clone_dir=poly_dir,
+        image_name="poly-test:latest",
+        stack=poly_stack,
+        build_args={},
+        docker_buildkit=True,
+        log_cb=_log,
+        build_worker_url="http://build-worker:8090",
+        cache_registry="branchbox-registry:5000",
+        static_export_only=False,
+    )
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["export_static"] is False
+    assert (poly_dir / ".branchbox" / "Dockerfile.deps").is_file()
+    assert (poly_dir / ".branchbox" / "Dockerfile.app").is_file()
