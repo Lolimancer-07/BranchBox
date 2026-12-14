@@ -15,7 +15,7 @@ COPY go.sum ./
 {% endif %}
 {% endif %}
 RUN --mount=type=cache,id=bb-go-mod,target=/go/pkg/mod \
-    {% if go_mod_dirs is defined and go_mod_dirs %}for godir in {{ go_mod_dirs | join(" ") }}; do (cd "$godir" && go mod download); done{% else %}go mod download{% endif %}
+    {% if go_mod_dirs is defined and go_mod_dirs %}for godir in {{ go_mod_dirs | join(" ") }}; do (cd "$godir" && go mod download); done{% else %}go mod download{% endif +%}
 COPY . .
 RUN --mount=type=cache,id=bb-go-mod,target=/go/pkg/mod \
     --mount=type=cache,id=bb-go-build,target=/root/.cache/go-build \

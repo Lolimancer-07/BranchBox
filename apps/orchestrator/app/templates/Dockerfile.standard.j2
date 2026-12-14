@@ -110,10 +110,10 @@ CMD ["/usr/local/bin/branchbox-entry.sh", "/bin/bash", "-c", {{ start_cmd_json }
 {% set install_dir = "/app" if stack.node_install_dir == "." else "/app/" + stack.node_install_dir %}
 {% set node_prefix = "" if stack.node_workdir == "." else stack.node_workdir + "/" %}
 {% if render_mode == "app_from_deps" and deps_base_ref %}
-FROM {{ deps_base_ref }}{% if stack.static_spa_output_dir and not unify_workspace %} AS bb-builder{% endif %}
+FROM {{ deps_base_ref }}{{ " AS bb-builder" if stack.static_spa_output_dir and not unify_workspace else "" }}
 WORKDIR /app
 {% else %}
-FROM {{ prewarmed_base or "node:22-bookworm-slim" }}{% if stack.static_spa_output_dir and render_mode != "deps_only" and not unify_workspace %} AS bb-builder{% endif %}
+FROM {{ prewarmed_base or "node:22-bookworm-slim" }}{{ " AS bb-builder" if stack.static_spa_output_dir and render_mode != "deps_only" and not unify_workspace else "" }}
 
 ENV NEXT_TELEMETRY_DISABLED=1 \
     NPM_CONFIG_AUDIT=false \

@@ -17,6 +17,46 @@ if str(ORCH_ROOT) not in sys.path:
     sys.path.insert(0, str(ORCH_ROOT))
 
 
+@pytest.mark.parametrize("render_mode", ["full", "deps_only", "app_from_deps"])
+@pytest.mark.parametrize("static_output", [None, "dist"])
+@pytest.mark.parametrize("unify_workspace", [False, True])
+def test_node_dockerfile_from_instruction_boundary(
+    tmp_path: Path, render_mode: str, static_output: str | None, unify_workspace: bool,
+) -> None:
+    from app.schemas import DetectedStack, ServiceSpec
+    from app.services.builder import prepare_fast_standard_artifacts
+
+    stack = DetectedStack(
+        mode="standard", has_node=True, static_spa_output_dir=static_output,
+        services=[ServiceSpec(name="web", cmd="npm start", port=3000, is_primary_web=True)],
+    )
+    dockerfile = prepare_fast_standard_artifacts(
+        tmp_path, stack, "npm start", render_mode=render_mode,
+        deps_base_ref="registry:5000/branchbox/deps:test", unify_workspace=unify_workspace,
+    ).read_text()
+    lines = dockerfile.splitlines()
+    base = "registry:5000/branchbox/deps:test" if render_mode == "app_from_deps" else "node:22-bookworm-slim"
+    stage = " AS bb-builder" if static_output and render_mode != "deps_only" and not unify_workspace else ""
+    assert lines[1] == f"FROM {base}{stage}"
+    if render_mode == "app_from_deps":
+        assert lines[2] == "WORKDIR /app"
+
+
+@pytest.mark.parametrize("go_mod_dirs", [[], [".", "./api"]])
+def test_go_recipe_keeps_source_copy_separate_from_dependency_install(go_mod_dirs: list[str]) -> None:
+    from app.schemas import DetectedStack
+    from app.services.builder import _JINJA_ENV
+
+    rendered = _JINJA_ENV.get_template("Dockerfile.recipe.j2").render(
+        stack=DetectedStack(mode="recipe", has_go=True), primary_port=3000,
+        start_cmd_json='"/usr/local/bin/bb-go-app"',
+        go_build_cmd="go build -o /usr/local/bin/bb-go-app .", go_mod_dirs=go_mod_dirs,
+    )
+    assert "COPY . ." in rendered.splitlines()
+    assert "downloadCOPY" not in rendered
+    assert "doneCOPY" not in rendered
+
+
 def _load_module(name: str, rel_path: str) -> Any:
     mod_path = REPO_ROOT / rel_path
     spec = importlib.util.spec_from_file_location(name, mod_path)

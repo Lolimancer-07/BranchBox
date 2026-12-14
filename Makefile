@@ -37,4 +37,4 @@ compat:
 
 compat-check:
 	bash -n scripts/run-compat-corpus.sh
-	$(PY) -c "import sys, yaml; data = yaml.safe_load(open('compat/corpus.yml')); assert data.get('version') == 1; assert data.get('entries'); print('compat/corpus.yml OK')"
+	$(PY) -c "import yaml; from pathlib import Path; manifests = [yaml.safe_load(p.read_text()) for p in Path('compat').glob('*.yml')]; assert manifests and all(d.get('version') == 1 and d.get('entries') for d in manifests); print('Compatibility manifests OK')"

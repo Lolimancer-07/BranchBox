@@ -1,0 +1,29 @@
+version: 1
+description: >
+  Runnable application smoke tests. Every entry must build and serve its health
+  path. This is a baseline release gate, not a claim of universal compatibility.
+entries:
+  - repo: render-examples/express-hello-world
+    branch: main
+    tier: A
+    stack: node_express
+    expected_health_path: /
+    timeout_seconds: 420
+  - repo: render-examples/flask-hello-world
+    branch: main
+    tier: A
+    stack: python_flask
+    expected_health_path: /
+    timeout_seconds: 420
+  - repo: render-examples/fastapi
+    branch: main
+    tier: A
+    stack: python_fastapi
+    expected_health_path: /openapi.json
+    timeout_seconds: 420
+  - repo: render-examples/go-gin-web-server
+    branch: main
+    tier: A
+    stack: go_web
+    expected_health_path: /
+    timeout_seconds: 600

@@ -92,19 +92,20 @@ jobs:
         run: |
           python - <<'PY'
           import yaml
+          from pathlib import Path
 
-          with open("compat/corpus.yml", "r", encoding="utf-8") as fh:
-              data = yaml.safe_load(fh) or {}
-          assert data.get("version") == 1, data.get("version")
-          entries = data.get("entries") or []
-          assert entries, "compat/corpus.yml must declare at least one entry"
-          tiers = {e.get("tier") for e in entries}
-          assert tiers <= {"A", "B", "C"}, tiers
-          for e in entries:
-              assert e.get("repo"), e
-              assert e.get("branch"), e
-              assert isinstance(e.get("timeout_seconds"), int) and e["timeout_seconds"] > 0, e
-          print(f"compat/corpus.yml OK ({len(entries)} entries, tiers={sorted(tiers)})")
+          for path in Path("compat").glob("*.yml"):
+              data = yaml.safe_load(path.read_text()) or {}
+              assert data.get("version") == 1, data.get("version")
+              entries = data.get("entries") or []
+              assert entries, f"{path} must declare at least one entry"
+              tiers = {e.get("tier") for e in entries}
+              assert tiers <= {"A", "B", "C"}, tiers
+              for e in entries:
+                  assert e.get("repo"), e
+                  assert e.get("branch"), e
+                  assert isinstance(e.get("timeout_seconds"), int) and e["timeout_seconds"] > 0, e
+              print(f"{path} OK ({len(entries)} entries, tiers={sorted(tiers)})")
           PY
       - name: Validate corpus runner syntax
         run: bash -n scripts/run-compat-corpus.sh

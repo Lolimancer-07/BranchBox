@@ -3,17 +3,20 @@ set -euo pipefail
 
 ORCHESTRATOR_URL="${ORCHESTRATOR_URL:-http://127.0.0.1:8000}"
 PREVIEW_PROXY_URL="${PREVIEW_PROXY_URL:-http://127.0.0.1}"
-CORPUS_FILE="${CORPUS_FILE:-compat/corpus.yml}"
+CORPUS_FILE="${CORPUS_FILE:-compat/smoke.yml}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-420}"
 RUN_LABEL="${RUN_LABEL:-manual}"
 REPORT_DIR="${COMPAT_RESULTS_DIR:-perf/results}"
-ADMIN_KEY="${BRANCHBOX_ADMIN_KEY:-${METRICS_TOKEN:-}}"
+ADMIN_KEY="${BRANCHBOX_ADMIN_KEY:-${ADMIN_BYPASS_TOKEN:-}}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-CORPUS_PY="${REPO_ROOT}/apps/orchestrator/.venv/bin/python"
+CORPUS_PY="${CORPUS_PY:-${REPO_ROOT}/apps/orchestrator/.venv/bin/python}"
+if [[ ! -x "${CORPUS_PY}" ]]; then
+  CORPUS_PY=python3
+fi
 
-for cmd in docker curl python3 git; do
+for cmd in curl python3; do
   if ! command -v "${cmd}" >/dev/null 2>&1; then
     echo "[compat-corpus] ERROR: Required command '${cmd}' not found." >&2
     exit 1
@@ -54,14 +57,16 @@ for entry in data.get("entries") or []:
     tier = str(entry.get("tier") or "B")
     stack = str(entry.get("stack") or "")
     expected_port = entry.get("expected_port")
-    expected_port = "" if expected_port is None else str(expected_port)
+    expected_port = "-" if expected_port is None else str(expected_port)
+    health_path = str(entry.get("expected_health_path") or "/")
     timeout_seconds = int(entry.get("timeout_seconds") or 420)
-    print(f"{repo}\t{branch}\t{tier}\t{stack}\t{expected_port}\t{timeout_seconds}")
+    print(f"{repo}\t{branch}\t{tier}\t{stack}\t{expected_port}\t{timeout_seconds}\t{health_path}")
 PY
 )"
 
 process_entry() {
-  local repo="$1" branch="$2" tier="$3" stack="$4" expected_port="$5" timeout_seconds="$6"
+  local repo="$1" branch="$2" tier="$3" stack="$4" expected_port="$5" timeout_seconds="$6" health_path="$7"
+  echo "[compat-corpus] Testing ${repo} (${stack})"
   local repo_url create_payload create_resp sid="" preview_url="" status="" last_status="failed" error_code="request_failed" outcome="fail"
   local session_json="" instance_json="" host_header="" http_code=""
 
@@ -137,7 +142,7 @@ PY
 )"
       if [[ -n "${host_header}" ]]; then
         http_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
-          -H "Host: ${host_header}" "${PREVIEW_PROXY_URL%/}/" || printf '000')"
+          -H "Host: ${host_header}" "${PREVIEW_PROXY_URL%/}${health_path}" || printf '000')"
         if [[ "${http_code}" =~ ^(200|201|204|301|302|304|307|308)$ ]]; then
           outcome="pass"
           error_code=""
@@ -201,9 +206,9 @@ print(
 PY
 }
 
-while IFS=$'\t' read -r repo branch tier stack exp_port exp_timeout; do
+while IFS=$'\t' read -r repo branch tier stack exp_port exp_timeout health_path; do
   [[ -z "${repo}" ]] && continue
-  process_entry "${repo}" "${branch}" "${tier}" "${stack}" "${exp_port}" "${exp_timeout}"
+  process_entry "${repo}" "${branch}" "${tier}" "${stack}" "${exp_port}" "${exp_timeout}" "${health_path}"
 done <<< "${CORPUS_ROWS}"
 
 python3 - "${RESULTS_FILE}" "${REPORT_DIR}" "${RUN_LABEL}" <<'PY'
@@ -238,4 +243,6 @@ with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(report, fh, indent=2)
     fh.write("\n")
 print(out_path)
+print(f"Compatibility: {report['pass']}/{report['total']} passed")
+sys.exit(1 if report["fail"] or not results else 0)
 PY
