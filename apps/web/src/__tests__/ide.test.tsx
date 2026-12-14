@@ -524,4 +524,31 @@ describe("IDE Phase 2 UI", () => {
     });
     expect(onWakeProject).toHaveBeenCalledTimes(1);
   });
+
+  it("auto-opens ideFile at ideLine when linked from diagnostics", async () => {
+    fetchContentMock.mockImplementation(async (_pid: string, path: string) => ({
+      path,
+      content: "line 1\nline 2\nline 3\n",
+      mtime_ms: 1700000100000,
+      size: 21,
+      is_binary: false,
+      language_hint: "python",
+    }));
+
+    render(
+      <WorkspaceIdeWorkbench
+        projectId="proj-1"
+        workspaceStatus="running"
+        ideFile="src/routes.py"
+        ideLine={14}
+      />
+    );
+
+    await waitFor(() =>
+      expect(fetchContentMock).toHaveBeenCalledWith("proj-1", "src/routes.py")
+    );
+    const editor = await screen.findByTestId("monaco-code-editor");
+    expect(editor).toHaveAttribute("data-path", "src/routes.py");
+    expect(editor).toHaveValue("line 1\nline 2\nline 3\n");
+  });
 });

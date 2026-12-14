@@ -67,6 +67,9 @@ DEFAULT_ALLOWLIST = ",".join(
         "index.crates.io",
         "static.rust-lang.org",
         "sh.rustup.rs",
+        # Railpack / Mise
+        "mise.jdx.dev",
+        "mise-versions.jdx.dev",
         # Nixpacks / Nixpkgs
         "nixpacks.com",
         "nixos.org",

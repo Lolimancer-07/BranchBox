@@ -817,6 +817,8 @@ def compute_backing_env(
         for key in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_URI", "POSTGRESQL_URL", "SQLALCHEMY_DATABASE_URI"):
             if key in env:
                 existing = env[key]
+                if "tenant-pgbouncer" in existing.lower():
+                    continue
                 if explicit_sqlite and key == "DATABASE_URL" and existing.strip().lower().startswith("sqlite"):
                     continue
                 if (
@@ -824,7 +826,8 @@ def compute_backing_env(
                     or "postgres" in existing.lower()
                 ):
                     overrides[key] = _rewrite_postgres_url(existing, user=pg_user, password=pg_pass, db=pg_db)
-        if not explicit_sqlite and "DATABASE_URL" not in overrides:
+        existing_db_url = env.get("DATABASE_URL", "")
+        if not explicit_sqlite and "tenant-pgbouncer" not in existing_db_url.lower() and "DATABASE_URL" not in overrides:
             overrides["DATABASE_URL"] = default_pg_url
 
     if mysql_creds is not None:
@@ -883,9 +886,12 @@ def compute_backing_env(
         for key in ("REDIS_URL", "REDIS_URI", "CELERY_BROKER_URL", "CELERY_RESULT_BACKEND"):
             if key in env:
                 existing = env[key]
+                if "tenant-redis" in existing.lower():
+                    continue
                 if existing.strip() in {"", "branchbox-dev"} or "redis" in existing.lower():
                     overrides[key] = _rewrite_redis_url(existing)
-        if "REDIS_URL" not in overrides:
+        existing_redis_url = env.get("REDIS_URL", "")
+        if "tenant-redis" not in existing_redis_url.lower() and "REDIS_URL" not in overrides:
             overrides["REDIS_URL"] = "redis://redis:6379/0"
 
     return overrides

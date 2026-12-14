@@ -1061,8 +1061,13 @@ class GitHubImportService:
             else:
                 install_cmd = "pip install -r requirements.txt" if req_txt else "pip install ."
 
-            entry_rel = py_contents[0][0] if py_contents else (py_candidates[0] if py_candidates else "app.py")
+            preferred_py_names = ("app.py", "main.py", "wsgi.py", "asgi.py", "server.py", "streamlit_app.py", "manage.py")
+            entry_rel = next(
+                (p for name in preferred_py_names for p in py_candidates if Path(p).name == name),
+                py_contents[0][0] if py_contents else (py_candidates[0] if py_candidates else "app.py"),
+            )
             entry_local = entry_rel[len(prefix) :] if prefix and entry_rel.startswith(prefix) else entry_rel
+            entry_txt = next((txt for p, txt in py_contents if p == entry_rel), combined_py_txt)
 
             if "streamlit" in py_deps or "import streamlit" in combined_lower or entry_local == "streamlit_app.py":
                 framework = "streamlit"
@@ -1073,14 +1078,16 @@ class GitHubImportService:
             elif f"{prefix}manage.py" in blob_set or "django" in py_deps:
                 framework = "django"
                 start_cmd = "python3 manage.py runserver 0.0.0.0:${PORT:-3000}"
-            elif "fastapi" in py_deps or "FastAPI(" in combined_py_txt:
+            elif "fastapi" in py_deps or "FastAPI(" in combined_py_txt or Path(entry_local).name == "asgi.py":
                 framework = "fastapi"
                 mod = entry_local[:-3].replace("/", ".") if entry_local.endswith(".py") else "main"
-                start_cmd = f"uvicorn {mod}:app --host 0.0.0.0 --port ${{PORT:-3000}}"
-            elif "flask" in py_deps or "Flask(" in combined_py_txt:
+                var = "application" if "application =" in entry_txt and "app =" not in entry_txt else "app"
+                start_cmd = f"uvicorn {mod}:{var} --host 0.0.0.0 --port ${{PORT:-3000}}"
+            elif "flask" in py_deps or "Flask(" in combined_py_txt or Path(entry_local).name == "wsgi.py":
                 framework = "flask"
                 mod = entry_local[:-3].replace("/", ".") if entry_local.endswith(".py") else "app"
-                start_cmd = f"gunicorn {mod}:app --bind 0.0.0.0:${{PORT:-3000}}"
+                var = "application" if "application =" in entry_txt and "app =" not in entry_txt else "app"
+                start_cmd = f"gunicorn {mod}:{var} --bind 0.0.0.0:${{PORT:-3000}}"
             else:
                 framework = "python"
                 if py_candidates:
@@ -1229,12 +1236,14 @@ class GitHubImportService:
                     sub_strt = f"{sub_pm} start"
             elif sub_py_deps or sub_req_txt or sub_pyproj_txt:
                 sub_pm = "pip"
-                if "fastapi" in sub_py_deps or "uvicorn" in sub_py_deps:
-                    sub_fw, sub_port, sub_strt = "fastapi", 8000, "uvicorn main:app --host 0.0.0.0 --port $PORT"
-                elif "django" in sub_py_deps:
-                    sub_fw, sub_port = "django", 8000
-                elif "flask" in sub_py_deps:
-                    sub_fw, sub_port = "flask", 5000
+                if "fastapi" in sub_py_deps or "uvicorn" in sub_py_deps or f"{sr_prefix}asgi.py" in blob_set:
+                    sub_mod = "app" if f"{sr_prefix}app.py" in blob_set else ("asgi" if f"{sr_prefix}asgi.py" in blob_set else "main")
+                    sub_fw, sub_port, sub_strt = "fastapi", 8000, f"uvicorn {sub_mod}:app --host 0.0.0.0 --port ${{PORT:-3000}}"
+                elif "django" in sub_py_deps or f"{sr_prefix}manage.py" in blob_set:
+                    sub_fw, sub_port, sub_strt = "django", 8000, "python3 manage.py runserver 0.0.0.0:${PORT:-3000}"
+                elif "flask" in sub_py_deps or f"{sr_prefix}wsgi.py" in blob_set:
+                    sub_mod = "wsgi" if f"{sr_prefix}wsgi.py" in blob_set else ("main" if f"{sr_prefix}main.py" in blob_set else "app")
+                    sub_fw, sub_port, sub_strt = "flask", 5000, f"gunicorn {sub_mod}:app --bind 0.0.0.0:${{PORT:-3000}}"
                 else:
                     sub_fw = "python"
                 sub_inst = "pip install -r requirements.txt" if sub_req_txt else "pip install ."

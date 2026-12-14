@@ -76,7 +76,7 @@ class BuildError(RuntimeError):
         self.error_code = error_code
 
 
-C_LIBRARY_UNSUPPORTED_ERROR = "C/C++ library or CLI repo detected\u2014no runnable web server found"
+C_LIBRARY_UNSUPPORTED_ERROR = "C/C++ library or CLI repository detected\u2014no runnable web server found"
 _AUTOTOOLS_CMAKE_MARKERS = ("configure.ac", "configure.in", "CMakeLists.txt", "Makefile.am", "meson.build")
 _COMPOSE_MARKERS = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
 _C_CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp"}
@@ -636,19 +636,28 @@ async def build_with_railpack(
     relaxed_node_install: bool = False,
     node_max_old_space_mb: int | None = None,
     exclude_vcs_context: bool = True,
+    root_subdir: str = ".",
 ) -> None:
     """Plan and build through the isolated Railpack worker; secrets never become build args."""
     if not build_worker_url.strip():
         raise BuildError("Railpack requires BUILD_WORKER_URL; configure the isolated build worker.")
+    effective_dir = clone_dir
+    clean_subdir = (root_subdir or ".").strip().strip("/")
+    if clean_subdir and clean_subdir != ".":
+        base_resolved = clone_dir.resolve()
+        candidate_dir = (base_resolved / clean_subdir).resolve()
+        if not candidate_dir.is_relative_to(base_resolved) or not candidate_dir.is_dir():
+            raise BuildError(f"Invalid monorepo root directory '{root_subdir}' for Railpack build.")
+        effective_dir = candidate_dir
     if not exclude_vcs_context:
-        await asyncio.to_thread(scrub_git_config_credentials, clone_dir)
-    state = await asyncio.to_thread(_snapshot_dockerignore_state, clone_dir)
-    await asyncio.to_thread(_ensure_fast_dockerignore, clone_dir, exclude_vcs=exclude_vcs_context)
-    await asyncio.to_thread(_scrub_env_files, clone_dir)
+        await asyncio.to_thread(scrub_git_config_credentials, effective_dir)
+    state = await asyncio.to_thread(_snapshot_dockerignore_state, effective_dir)
+    await asyncio.to_thread(_ensure_fast_dockerignore, effective_dir, exclude_vcs=exclude_vcs_context)
+    await asyncio.to_thread(_scrub_env_files, effective_dir)
     try:
         await log_cb("[railpack] Preparing build plan in isolated worker")
         await _build_via_worker(
-            clone_dir=clone_dir, dockerfile_path=clone_dir / "railpack-plan.json",
+            clone_dir=effective_dir, dockerfile_path=effective_dir / "railpack-plan.json",
             image_name=image_name, mode="railpack", build_worker_url=build_worker_url,
             build_worker_token=build_worker_token, log_cb=log_cb,
             timeout_seconds=timeout_seconds, nix_start_cmd=start_cmd,
@@ -658,7 +667,7 @@ async def build_with_railpack(
             export_cache=True, export_cache_mode="max", project_cache_id=cache_key,
         )
     finally:
-        await asyncio.to_thread(_restore_dockerignore_state, clone_dir, state)
+        await asyncio.to_thread(_restore_dockerignore_state, effective_dir, state)
 
 
 # Compatibility for saved preview modes and integrations; no Nixpacks binary is used.
@@ -1535,10 +1544,10 @@ def _create_sanitized_context_tar(
 
 
 def safe_extract_static_bundle(tar_path: Path, dest_dir: Path) -> int:
-    """Extract a built static SPA archive cleanly with path-traversal guards and world-readable perms."""
+    """Extract a built static SPA archive cleanly with path-traversal guards and group-readable perms."""
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
-    os.chmod(dest_root, 0o755)
+    os.chmod(dest_root, 0o775)
     file_count = 0
     with tarfile.open(tar_path, "r:*") as tf:
         for member in tf.getmembers():
@@ -1554,15 +1563,15 @@ def safe_extract_static_bundle(tar_path: Path, dest_dir: Path) -> int:
                 continue
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
-                os.chmod(target, 0o755)
+                os.chmod(target, 0o775)
             elif member.isfile():
                 target.parent.mkdir(parents=True, exist_ok=True)
-                os.chmod(target.parent, 0o755)
+                os.chmod(target.parent, 0o775)
                 src_fh = tf.extractfile(member)
                 if src_fh is not None:
                     with src_fh, target.open("wb") as out_fh:
                         shutil.copyfileobj(src_fh, out_fh)
-                    os.chmod(target, 0o644)
+                    os.chmod(target, 0o664)
                     file_count += 1
     return file_count
 
@@ -1572,7 +1581,7 @@ def copy_static_tree(src_dir: Path, dest_dir: Path) -> int:
     src_root = src_dir.resolve()
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
-    os.chmod(dest_root, 0o755)
+    os.chmod(dest_root, 0o775)
     if not src_root.is_dir():
         return 0
     file_count = 0
@@ -1589,9 +1598,9 @@ def copy_static_tree(src_dir: Path, dest_dir: Path) -> int:
             if not target.is_relative_to(dest_root):
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            os.chmod(target.parent, 0o755)
+            os.chmod(target.parent, 0o775)
             shutil.copy2(src_f, target)
-            os.chmod(target, 0o644)
+            os.chmod(target, 0o664)
             file_count += 1
     return file_count
 

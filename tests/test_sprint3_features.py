@@ -842,3 +842,142 @@ def test_multiservice_deploy_internal_dns_routes_and_hash_skip_rebuilds(
     assert rel2_services["web"]["reused_cached"] is True
     assert rel2_services["worker"]["reused_cached"] is True
     assert rel2_services["api"]["reused_cached"] is False
+
+
+def test_session_sandbox_attaches_tenant_pg_and_redis_via_docker_proxy(
+    isolated_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.backing_services import BackingRequirements, compute_backing_env
+
+    # 1. docker-proxy must allow connecting tenant-pgbouncer & tenant-redis to branchbox-iso-*
+    docker_proxy = _load_docker_proxy()
+
+    async def _fake_net_info(net_ref: str) -> tuple[int, dict[str, Any]]:
+        return 200, {"Name": net_ref, "Labels": {"branchbox.managed": "true"}}
+
+    async def _fake_container_info(container_ref: str) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "Name": f"/{container_ref}",
+                "Config": {"Labels": {"branchbox.tenant_connectable": "true"}},
+            },
+        )
+
+    monkeypatch.setattr(docker_proxy, "_get_network_info", _fake_net_info)
+    monkeypatch.setattr(docker_proxy, "_get_container_info", _fake_container_info)
+
+    for cname in ("branchbox-tenant-pgbouncer", "branchbox-tenant-redis"):
+        ok, msg = asyncio.run(
+            docker_proxy.authorize_request(
+                "POST",
+                "/v1.45/networks/branchbox-iso-sess1-0/connect",
+                json.dumps({"Container": cname}).encode("utf-8"),
+            )
+        )
+        assert ok, msg
+
+    # 2. compute_backing_env must never overwrite managed tenant-pgbouncer / tenant-redis URLs
+    tenant_pg = "postgresql://proj_abc:secret@tenant-pgbouncer:6432/proj_abc"
+    tenant_redis = "redis://proj_abc:secret@tenant-redis:6379/0"
+    backing_env = compute_backing_env(
+        {"DATABASE_URL": tenant_pg, "REDIS_URL": tenant_redis},
+        postgres_creds=("u", "p", "db"),
+        redis_started=True,
+    )
+    assert "DATABASE_URL" not in backing_env
+    assert "REDIS_URL" not in backing_env
+
+    # 3. SandboxManager.start_branch_container attaches tenant infra onto branchbox-iso-*
+    from docker.errors import NotFound
+
+    app = isolated_app[0]
+    sb = app.state.orchestrator.sandbox_manager
+    attached: list[tuple[str, bool, bool]] = []
+    seen_backing_reqs: list[BackingRequirements | None] = []
+    created_containers: dict[str, Any] = {}
+
+    class _FakeContainer:
+        def __init__(self, cid: str, name: str, kwargs: dict[str, Any]) -> None:
+            self.id = cid
+            self.name = name
+            self.kwargs = kwargs
+
+        def start(self) -> None:
+            return None
+
+        def remove(self, force: bool = False) -> None:
+            created_containers.pop(self.name, None)
+
+    class _FakeContainers:
+        def get(self, ref: str) -> Any:
+            if ref in created_containers:
+                return created_containers[ref]
+            raise NotFound(ref)
+
+        def create(self, **kwargs: Any) -> Any:
+            name = str(kwargs["name"])
+            c = _FakeContainer(f"id-{name}", name, kwargs)
+            created_containers[name] = c
+            return c
+
+    class _FakeNetwork:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def connect(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    class _FakeNetworks:
+        def get(self, name: str) -> Any:
+            return _FakeNetwork(name)
+
+    async def fake_ensure_net(sid: str, iid: str) -> str:
+        return f"branchbox-iso-{iid}"
+
+    async def fake_attach_tenant(net_name: str, *, attach_pg: bool = False, attach_redis: bool = False) -> None:
+        attached.append((net_name, attach_pg, attach_redis))
+
+    def fake_start_backing(*_args: Any, **kwargs: Any) -> Any:
+        seen_backing_reqs.append(kwargs.get("requirements"))
+        from types import SimpleNamespace
+        return SimpleNamespace(env_overrides={}, notes=[], statuses=[])
+
+    monkeypatch.setattr(app.state.docker, "containers", _FakeContainers())
+    monkeypatch.setattr(app.state.docker, "networks", _FakeNetworks())
+    monkeypatch.setattr(app.state.docker, "info", lambda: {"Runtimes": {"runc": {}, "runsc": {}}})
+    monkeypatch.setattr(app.state.docker.api, "create_endpoint_config", lambda **kw: kw, raising=False)
+    monkeypatch.setattr(sb, "create_isolated_network", fake_ensure_net)
+    monkeypatch.setattr(sb, "attach_tenant_infra_to_network", fake_attach_tenant)
+    monkeypatch.setattr("app.services.sandbox_manager.start_backing_services", fake_start_backing)
+    app.state.docker.images.add(app.state.settings.tap_image)
+    app.state.docker.images.add("bb-app:latest")
+
+    stack = DetectedStack(
+        primary_language="python",
+        mode="standard",
+        primary_web_port=3000,
+        services=[ServiceSpec(name="api", cmd="uvicorn app:app --host 0.0.0.0 --port ${PORT:-3000}", port=3000, is_primary_web=True)],
+    )
+    asyncio.run(
+        sb.start_branch_container(
+            session_id="sess1",
+            instance_id="sess1-0",
+            owner="dev",
+            repo="app",
+            branch_name="main",
+            branch_slug="main",
+            stack=stack,
+            secondary_urls={},
+            public_env={},
+            hydrated_env={"DATABASE_URL": tenant_pg, "REDIS_URL": tenant_redis},
+            backing_reqs=BackingRequirements(needs_postgres=True, needs_redis=True),
+            image_override="bb-app:latest",
+        )
+    )
+    assert attached == [("branchbox-iso-sess1-0", True, True)]
+    assert seen_backing_reqs == []  # postgres and redis sidecars skipped when tenant infra is attached!
+    app_container = created_containers[sb.container_name("sess1-0")]
+    assert app_container.kwargs["environment"]["DATABASE_URL"] == tenant_pg
+    assert app_container.kwargs["environment"]["REDIS_URL"] == tenant_redis

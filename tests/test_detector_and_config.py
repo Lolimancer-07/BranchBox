@@ -121,3 +121,70 @@ def test_detector_routes_standard_python_ml_polyglot_away_from_nixpacks(tmp_path
     nix_stack = detect_stack(nix_repo)
     assert nix_stack.mode == "nixpacks"
     assert can_use_fast_standard(nix_repo, nix_stack) is False
+
+
+def test_build_egress_allowlist_entrypoints_and_builder_signatures(tmp_path: Path) -> None:
+    import importlib.util
+    import inspect
+    import sys
+
+    from app.services import builder as builder_mod
+
+    # 1. Verify Mise & toolchain domains exist in apps/build-egress-proxy DEFAULT_ALLOWLIST
+    proxy_path = Path(__file__).resolve().parents[1] / "apps" / "build-egress-proxy" / "proxy.py"
+    spec = importlib.util.spec_from_file_location("bb_build_egress_proxy_test", proxy_path)
+    assert spec and spec.loader
+    proxy_mod = importlib.util.module_from_spec(spec)
+    sys.modules["bb_build_egress_proxy_test"] = proxy_mod
+    spec.loader.exec_module(proxy_mod)
+
+    allowed = proxy_mod.parse_allowlist()
+    for host in (
+        "mise.jdx.dev",
+        "mise-versions.jdx.dev",
+        "github.com",
+        "objects.githubusercontent.com",
+        "registry.npmjs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "ghcr.io",
+    ):
+        assert host in allowed
+
+    # 2. Verify wsgi.py (gunicorn), asgi.py (uvicorn), and Next/Vite Node start commands bind 0.0.0.0 & ${PORT:-3000}
+    wsgi_repo = tmp_path / "flask-wsgi"
+    wsgi_repo.mkdir()
+    (wsgi_repo / "requirements.txt").write_text("flask\ngunicorn\n", encoding="utf-8")
+    (wsgi_repo / "wsgi.py").write_text("from app_pkg import create_app\napplication = create_app()\n", encoding="utf-8")
+    wsgi_stack = detect_stack(wsgi_repo)
+    assert "gunicorn" in wsgi_stack.services[0].cmd
+    assert "0.0.0.0:${PORT:-" in wsgi_stack.services[0].cmd
+    assert "wsgi:application" in wsgi_stack.services[0].cmd
+
+    asgi_repo = tmp_path / "fastapi-asgi"
+    asgi_repo.mkdir()
+    (asgi_repo / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+    (asgi_repo / "asgi.py").write_text("from api import app\n", encoding="utf-8")
+    asgi_stack = detect_stack(asgi_repo)
+    assert "uvicorn asgi:app --host 0.0.0.0 --port ${PORT:-" in asgi_stack.services[0].cmd
+
+    vite_repo = tmp_path / "vite-node"
+    vite_repo.mkdir()
+    (vite_repo / "package.json").write_text(
+        '{"name":"vite-web","dependencies":{"vite":"6.0.0"},"scripts":{"build":"vite build"}}',
+        encoding="utf-8",
+    )
+    vite_stack = detect_stack(vite_repo)
+    assert "--host 0.0.0.0 --port ${PORT:-3000}" in vite_stack.services[0].cmd
+
+    # 3. Verify uniform static_export_only / root_subdir signatures across builders
+    for fn_name in (
+        "prepare_fast_standard_artifacts",
+        "build_fast_standard_image",
+        "prepare_polyglot_artifacts",
+        "build_polyglot_image",
+        "build_recipe_image",
+    ):
+        sig = inspect.signature(getattr(builder_mod, fn_name))
+        assert "static_export_only" in sig.parameters
+    assert "root_subdir" in inspect.signature(builder_mod.build_with_railpack).parameters

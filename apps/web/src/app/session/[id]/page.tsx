@@ -232,7 +232,14 @@ function SessionWorkspaceView({
   const [retryValidationError, setRetryValidationError] = useState<string | null>(null);
 
   const [viewport, setViewport] = useState<ViewportMode>("full");
-  const [ideMode, setIdeMode] = useState<IdeLayoutMode>("preview");
+  const [ideMode, setIdeMode] = useState<IdeLayoutMode>(() => (ideFile ? "split" : "preview"));
+  const [trackedIdeFile, setTrackedIdeFile] = useState<string | undefined>(ideFile);
+  if (ideFile !== trackedIdeFile) {
+    setTrackedIdeFile(ideFile);
+    if (ideFile && ideMode === "preview") {
+      setIdeMode("split");
+    }
+  }
   const [customWidthPx, setCustomWidthPx] = useState<number>(960);
   const [splitOrientation, setSplitOrientation] = useState<"horizontal" | "vertical">("horizontal");
   const [splitPercent, setSplitPercent] = useState<number>(50);

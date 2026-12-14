@@ -476,7 +476,11 @@ async def authorize_request(method: str, raw_target: str, body: bytes) -> tuple[
                 and TENANT_CONNECTABLE_INFRA_RE.match(c_name) is not None
             )
             if is_connectable_tenant_infra:
-                if not (net_name.startswith("branchbox-deploy-") or net_name.startswith("bb-proj-")):
+                if not (
+                    net_name.startswith("branchbox-deploy-")
+                    or net_name.startswith("bb-proj-")
+                    or net_name.startswith("branchbox-iso-")
+                ):
                     return (
                         False,
                         f"Refusing to attach tenant infra '{c_name}' to non-deploy network '{net_name}'.",

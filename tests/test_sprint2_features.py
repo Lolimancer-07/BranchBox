@@ -1006,3 +1006,115 @@ async def test_prepare_artifact_helpers_and_polyglot_build_support_static_export
     assert captured_calls[0]["export_static"] is False
     assert (poly_dir / ".branchbox" / "Dockerfile.deps").is_file()
     assert (poly_dir / ".branchbox" / "Dockerfile.app").is_file()
+
+
+def test_static_tree_group_permissions_and_fallback_to_container_server(
+    isolated_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import stat
+    import tarfile
+    from app.services.builder import copy_static_tree, safe_extract_static_bundle
+
+    # 1. Verify safe_extract_static_bundle and copy_static_tree enforce 0775 dirs / 0664 files
+    src_dir = tmp_path / "static_src"
+    (src_dir / "assets").mkdir(parents=True)
+    (src_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+    (src_dir / "assets" / "app.js").write_text("console.log(1)", encoding="utf-8")
+
+    copied_dir = tmp_path / "static_copied"
+    assert copy_static_tree(src_dir, copied_dir) == 2
+    assert stat.S_IMODE(copied_dir.stat().st_mode) == 0o775
+    assert stat.S_IMODE((copied_dir / "assets").stat().st_mode) == 0o775
+    assert stat.S_IMODE((copied_dir / "index.html").stat().st_mode) == 0o664
+
+    tar_path = tmp_path / "bundle.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        tf.add(src_dir / "index.html", arcname="index.html")
+        tf.add(src_dir / "assets" / "app.js", arcname="assets/app.js")
+    ext_dir = tmp_path / "static_ext"
+    assert safe_extract_static_bundle(tar_path, ext_dir) == 2
+    assert stat.S_IMODE(ext_dir.stat().st_mode) == 0o775
+    assert stat.S_IMODE((ext_dir / "assets").stat().st_mode) == 0o775
+    assert stat.S_IMODE((ext_dir / "assets" / "app.js").stat().st_mode) == 0o664
+
+    # 2. When a static-capable Node project produces no index.html in static export,
+    # deploy_service falls back cleanly to building and running the web container server.
+    app, test_settings, orchestrator, _, _ = isolated_app
+    test_settings.static_host_dir = tmp_path / "static-host"
+    test_settings.traefik_dynamic_dir = tmp_path / "traefik-dynamic"
+    fake_state = _FakeDeployDockerState(app.state.docker)
+
+    tc = TestClient(app)
+    hdrs = asyncio.run(
+        _seed_user_with_project(
+            app,
+            tc,
+            user_id="usr_stfb",
+            github_id=719,
+            username="stfbuser",
+            project_id="proj-static-fb",
+            project_slug="ssr-fallback",
+        )
+    )
+    assert tc.get("/api/projects/proj-static-fb/deployments", headers=headers_dict(hdrs) if False else hdrs).status_code == 200
+    deploy_svc = app.state.deploy_service
+
+    async def fake_stage(project: Project, staging_dir: Path, log_lines: list[str]) -> str:
+        del project, log_lines
+        (staging_dir / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "ssr-fallback",
+                    "dependencies": {"vite": "6.0.0"},
+                    "scripts": {"build": "vite build", "preview": "vite preview"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return "sha-fb-1"
+
+    async def empty_static_bundle(
+        clone_dir: Path,
+        dest_dir: Path,
+        stack: Any,
+        build_log: Any,
+        sys_log: Any,
+        **kwargs: Any,
+    ) -> Any:
+        del clone_dir, sys_log, kwargs
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        # Intentionally omit index.html to trigger fallback to container server
+        await build_log("Static export produced no index.html")
+        return stack
+
+    prod_builds: list[str] = []
+
+    async def fake_prod_image(**kwargs: Any) -> Any:
+        img = str(kwargs["img_name"])
+        prod_builds.append(img)
+        app.state.docker.images.add(img)
+        assert kwargs["stack"].service_type == "web"
+        assert kwargs["stack"].static_spa_output_dir is None
+        return kwargs["stack"]
+
+    async def fake_wait_ready(**_kwargs: Any) -> int:
+        return 3000
+
+    async def fake_verify_http(**_kwargs: Any) -> tuple[bool, int | None, str]:
+        return True, 200, "ok"
+
+    monkeypatch.setattr(deploy_svc, "_stage_project_source", fake_stage)
+    monkeypatch.setattr(orchestrator, "build_static_bundle", empty_static_bundle)
+    monkeypatch.setattr(orchestrator, "build_production_image", fake_prod_image)
+    monkeypatch.setattr("app.services.deploy_service.wait_for_deploy_ready", fake_wait_ready)
+    monkeypatch.setattr("app.services.deploy_service.verify_live_public_http", fake_verify_http)
+
+    r = tc.post("/api/projects/proj-static-fb/deploy", headers=hdrs, json={"service_type": "static"})
+    assert r.status_code == 201, r.text
+    payload = r.json()
+    assert payload["status"] == "live"
+    assert payload["service_type"] == "web"
+    assert len(prod_builds) == 1
+    assert len(fake_state.created_containers) >= 1

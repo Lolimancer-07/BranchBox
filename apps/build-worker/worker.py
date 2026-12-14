@@ -725,11 +725,42 @@ async def handle_build(request: web.Request) -> web.StreamResponse:
             prepare_env = {**env, **secrets_map}
             prepare_env.setdefault("PORT", "3000")
             cmd = railpack_prepare_command(context_dir, dockerfile_dir, meta, [*secrets_map, "PORT"])
-            rc = await _run_cmd_stream(cmd, env=prepare_env, resp=resp, timeout_seconds=120)
+            prep_err: list[str] = []
+            prep_tail: list[str] = []
+            rc = await _run_cmd_stream(
+                cmd,
+                env=prepare_env,
+                resp=resp,
+                timeout_seconds=120,
+                error_lines_out=prep_err,
+                tail_lines_out=prep_tail,
+                max_tail_lines=40,
+            )
             if rc == 75:
-                rc = await _run_cmd_stream(cmd, env=prepare_env, resp=resp, timeout_seconds=120)
+                prep_err.clear()
+                prep_tail.clear()
+                rc = await _run_cmd_stream(
+                    cmd,
+                    env=prepare_env,
+                    resp=resp,
+                    timeout_seconds=120,
+                    error_lines_out=prep_err,
+                    tail_lines_out=prep_tail,
+                    max_tail_lines=40,
+                )
             if rc != 0:
-                await resp.write((json.dumps({"type": "done", "ok": False, "error": f"Railpack prepare failed ({rc})"}) + "\n").encode())
+                detail = _pick_concise_error_detail(prep_err, prep_tail)
+                err_msg = (
+                    f"Railpack prepare failed ({rc}): {detail}"
+                    if detail
+                    else f"Railpack prepare failed ({rc})"
+                )
+                await resp.write(
+                    (
+                        json.dumps({"type": "done", "ok": False, "error": err_msg, "error_tail": prep_tail})
+                        + "\n"
+                    ).encode("utf-8")
+                )
                 await resp.write_eof()
                 return resp
         else:

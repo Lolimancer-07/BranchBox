@@ -1055,11 +1055,11 @@ def _detect_primary_node_service(
         cmd = (
             f"{next_bin}"
             'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -f .next/BUILD_ID ]; then '
-            'if [ -n "$NEXT_CMD" ]; then NODE_ENV=production "$NEXT_CMD" start -H 0.0.0.0 -p 3000; '
-            f"else NODE_ENV=production {exec_prefix}next start -H 0.0.0.0 -p 3000; fi; "
+            'if [ -n "$NEXT_CMD" ]; then NODE_ENV=production "$NEXT_CMD" start -H 0.0.0.0 -p ${PORT:-3000}; '
+            f"else NODE_ENV=production {exec_prefix}next start -H 0.0.0.0 -p ${{PORT:-3000}}; fi; "
             "else "
-            'if [ -n "$NEXT_CMD" ]; then NODE_ENV=development "$NEXT_CMD" dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p 3000; '
-            f"else NODE_ENV=development {exec_prefix}next dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p 3000; fi; "
+            'if [ -n "$NEXT_CMD" ]; then NODE_ENV=development "$NEXT_CMD" dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p ${PORT:-3000}; '
+            f"else NODE_ENV=development {exec_prefix}next dev $NEXT_DEV_FLAGS -H 0.0.0.0 -p ${{PORT:-3000}}; fi; "
             "fi"
         )
         node_env: dict[str, str] = {
@@ -1075,14 +1075,14 @@ def _detect_primary_node_service(
             f"{bin_path}"
             'VITE_CMD=$(command -v vite || true); '
             'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -d dist ]; then '
-            'if [ -n "$VITE_CMD" ]; then NODE_ENV=production "$VITE_CMD" preview --host 0.0.0.0 --port 3000; '
-            f'else NODE_ENV=production {exec_prefix}vite preview --host 0.0.0.0 --port 3000; fi; '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=production "$VITE_CMD" preview --host 0.0.0.0 --port ${PORT:-3000}; '
+            f'else NODE_ENV=production {exec_prefix}vite preview --host 0.0.0.0 --port ${{PORT:-3000}}; fi; '
             'elif [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -d build ]; then '
-            'if [ -n "$VITE_CMD" ]; then NODE_ENV=production "$VITE_CMD" preview --outDir build --host 0.0.0.0 --port 3000; '
-            f'else NODE_ENV=production {exec_prefix}vite preview --outDir build --host 0.0.0.0 --port 3000; fi; '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=production "$VITE_CMD" preview --outDir build --host 0.0.0.0 --port ${PORT:-3000}; '
+            f'else NODE_ENV=production {exec_prefix}vite preview --outDir build --host 0.0.0.0 --port ${{PORT:-3000}}; fi; '
             'else '
-            'if [ -n "$VITE_CMD" ]; then NODE_ENV=development "$VITE_CMD" --host 0.0.0.0 --port 3000; '
-            f'else NODE_ENV=development {exec_prefix}vite --host 0.0.0.0 --port 3000; fi; '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=development "$VITE_CMD" --host 0.0.0.0 --port ${PORT:-3000}; '
+            f'else NODE_ENV=development {exec_prefix}vite --host 0.0.0.0 --port ${{PORT:-3000}}; fi; '
             'fi'
         )
         node_env = {
@@ -1095,11 +1095,11 @@ def _detect_primary_node_service(
             f"{bin_path}"
             'VITE_CMD=$(command -v vite || true); '
             'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && { [ -d build ] || [ -d .svelte-kit/output ]; }; then '
-            'if [ -n "$VITE_CMD" ]; then NODE_ENV=production "$VITE_CMD" preview --host 0.0.0.0 --port 3000; '
-            f'else NODE_ENV=production {exec_prefix}vite preview --host 0.0.0.0 --port 3000; fi; '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=production "$VITE_CMD" preview --host 0.0.0.0 --port ${PORT:-3000}; '
+            f'else NODE_ENV=production {exec_prefix}vite preview --host 0.0.0.0 --port ${{PORT:-3000}}; fi; '
             'else '
-            'if [ -n "$VITE_CMD" ]; then NODE_ENV=development "$VITE_CMD" dev --host 0.0.0.0 --port 3000; '
-            f'else NODE_ENV=development {exec_prefix}vite dev --host 0.0.0.0 --port 3000; fi; '
+            'if [ -n "$VITE_CMD" ]; then NODE_ENV=development "$VITE_CMD" dev --host 0.0.0.0 --port ${PORT:-3000}; '
+            f'else NODE_ENV=development {exec_prefix}vite dev --host 0.0.0.0 --port ${{PORT:-3000}}; fi; '
             'fi'
         )
         node_env = {
@@ -1114,8 +1114,8 @@ def _detect_primary_node_service(
             'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -f .output/server/index.mjs ]; then '
             'NODE_ENV=production node .output/server/index.mjs; '
             'else '
-            'if [ -n "$NUXT_CMD" ]; then NODE_ENV=development "$NUXT_CMD" dev --host 0.0.0.0 --port 3000; '
-            f'else NODE_ENV=development {exec_prefix}nuxt dev --host 0.0.0.0 --port 3000; fi; '
+            'if [ -n "$NUXT_CMD" ]; then NODE_ENV=development "$NUXT_CMD" dev --host 0.0.0.0 --port ${PORT:-3000}; '
+            f'else NODE_ENV=development {exec_prefix}nuxt dev --host 0.0.0.0 --port ${{PORT:-3000}}; fi; '
             'fi'
         )
         node_env = {
@@ -1131,11 +1131,11 @@ def _detect_primary_node_service(
             f"{bin_path}"
             'ASTRO_CMD=$(command -v astro || true); '
             'if [ "${BRANCHBOX_PREVIEW_MODE:-}" != "fast" ] && [ -d dist ]; then '
-            'if [ -n "$ASTRO_CMD" ]; then NODE_ENV=production "$ASTRO_CMD" preview --host 0.0.0.0 --port 3000; '
-            f'else NODE_ENV=production {exec_prefix}astro preview --host 0.0.0.0 --port 3000; fi; '
+            'if [ -n "$ASTRO_CMD" ]; then NODE_ENV=production "$ASTRO_CMD" preview --host 0.0.0.0 --port ${PORT:-3000}; '
+            f'else NODE_ENV=production {exec_prefix}astro preview --host 0.0.0.0 --port ${{PORT:-3000}}; fi; '
             'else '
-            'if [ -n "$ASTRO_CMD" ]; then NODE_ENV=development "$ASTRO_CMD" dev --host 0.0.0.0 --port 3000; '
-            f'else NODE_ENV=development {exec_prefix}astro dev --host 0.0.0.0 --port 3000; fi; '
+            'if [ -n "$ASTRO_CMD" ]; then NODE_ENV=development "$ASTRO_CMD" dev --host 0.0.0.0 --port ${PORT:-3000}; '
+            f'else NODE_ENV=development {exec_prefix}astro dev --host 0.0.0.0 --port ${{PORT:-3000}}; fi; '
             'fi'
         )
         node_env = {
@@ -1145,7 +1145,7 @@ def _detect_primary_node_service(
         }
     elif "react-scripts" in deps:
         caps.node_spa_output_dir = "build"
-        cmd = f"{bin_path}BROWSER=none HOST=0.0.0.0 PORT=3000 {exec_prefix}react-scripts start"
+        cmd = f"{bin_path}BROWSER=none HOST=0.0.0.0 PORT=${{PORT:-3000}} {exec_prefix}react-scripts start"
         node_env = {
             "PORT": "3000",
             "HOST": "0.0.0.0",
@@ -1173,11 +1173,11 @@ def _detect_primary_node_service(
         else:
             uses_host_port_cli = "vite" in deps or "astro" in deps or "vite" in dev_script or "astro" in dev_script
             if caps.node_pm == "pnpm":
-                cmd = "pnpm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "pnpm run dev"
+                cmd = "pnpm run dev -- --host 0.0.0.0 --port ${PORT:-3000}" if uses_host_port_cli else "pnpm run dev"
             elif caps.node_pm == "yarn":
-                cmd = "yarn dev --host 0.0.0.0 --port 3000" if uses_host_port_cli else "yarn dev"
+                cmd = "yarn dev --host 0.0.0.0 --port ${PORT:-3000}" if uses_host_port_cli else "yarn dev"
             else:
-                cmd = "npm run dev -- --host 0.0.0.0 --port 3000" if uses_host_port_cli else "npm run dev"
+                cmd = "npm run dev -- --host 0.0.0.0 --port ${PORT:-3000}" if uses_host_port_cli else "npm run dev"
         node_env = {
             "PORT": "3000",
             "HOST": "0.0.0.0",
@@ -1309,7 +1309,14 @@ def _detect_heuristic(
         is_streamlit = "streamlit" in txt and ("st." in txt or caps.has_streamlit)
         is_gradio = "gradio" in txt and (".launch(" in txt or caps.has_gradio)
         is_django = f.name == "manage.py" and ("django" in txt.lower() or caps.has_django)
-        is_web_app = is_streamlit or is_gradio or is_django or any(
+        is_wsgi_asgi = (
+            f.name == "wsgi.py"
+            and (caps.has_flask or caps.has_django or "gunicorn" in caps.python_deps or "application" in txt or "app" in txt)
+        ) or (
+            f.name == "asgi.py"
+            and (caps.has_fastapi or "uvicorn" in caps.python_deps or "application" in txt or "app" in txt)
+        )
+        is_web_app = is_streamlit or is_gradio or is_django or is_wsgi_asgi or any(
             fw in txt
             for fw in (
                 "FastAPI(",
@@ -1500,6 +1507,24 @@ def _detect_heuristic(
                 cmd = f"gunicorn -w 2 -b 0.0.0.0:${{PORT:-{port}}} {mod}:{var_name}"
             else:
                 cmd = f"flask --app {mod}:{var_name} run --host 0.0.0.0 --port ${{PORT:-{port}}}"
+        elif f.name == "asgi.py" or ("uvicorn" in caps.python_deps and f.name in {"app.py", "main.py"}):
+            mod = exec_target[:-3].replace("/", ".")
+            app_m = re.search(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=", txt, re.M)
+            var_name = app_m.group(1) if app_m and app_m.group(1) in {"app", "application"} else "app"
+            port = _alloc_py_web_port(port)
+            cmd = f"uvicorn {mod}:{var_name} --host 0.0.0.0 --port ${{PORT:-{port}}}"
+        elif f.name == "wsgi.py" or (
+            "gunicorn" in caps.python_deps and f.name in {"app.py", "main.py", "wsgi.py"}
+        ):
+            mod = exec_target[:-3].replace("/", ".")
+            app_m = re.search(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=", txt, re.M)
+            var_name = (
+                app_m.group(1)
+                if app_m and app_m.group(1) in {"app", "application"}
+                else ("application" if "application" in txt else "app")
+            )
+            port = _alloc_py_web_port(port)
+            cmd = f"gunicorn -w 2 -b 0.0.0.0:${{PORT:-{port}}} {mod}:{var_name}"
         else:
             cmd = f"python3 -u {exec_target}"
             if port is not None:

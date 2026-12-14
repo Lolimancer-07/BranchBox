@@ -24,7 +24,8 @@ from app.services.builder import (
 from app.services.detector import detect_stack
 from app.services.diagnostics import analyze_failure, classify_failure
 from app.services.error_classifier import classify_build_error
-from app.services.health_prober import PolyglotStartupError
+from app.services.health_prober import DeployStartupError, PolyglotStartupError
+from app.services.sandbox_manager import SandboxStartupError
 from app.templates.bb_prune_supervisor import prune_supervisor_conf
 
 
@@ -748,7 +749,7 @@ async def test_autotools_and_cmake_c_library_repos_fail_fast_at_build_stage(
     async def _noop_cb(_msg: str) -> None:
         return None
 
-    with pytest.raises(BuildError, match="C/C\\+\\+ library or CLI repo detected") as exc_info:
+    with pytest.raises(BuildError, match="C/C\\+\\+ library or CLI repository detected") as exc_info:
         await build_polyglot_image(
             clone_dir=im_dir,
             image_name="img-magick:test",
@@ -773,7 +774,7 @@ def test_error_classifier_and_diagnostics_handle_missing_app_bin_exit_127() -> N
         "health check timed out after 120s waiting on container",
     ]
     cls = classify_build_error("\n".join(logs))
-    assert cls["code"] == "missing_compiled_binary"
+    assert cls["code"] == "missing_binary_or_command"
     assert "healthcheck" not in cls["fix"].lower()
 
     detail = classify_failure(
@@ -781,8 +782,111 @@ def test_error_classifier_and_diagnostics_handle_missing_app_bin_exit_127() -> N
         failing_stage="health_probe",
         logs=logs,
     )
-    assert detail.error_code == "missing_compiled_binary"
-    assert detail.code == "missing_compiled_binary"
+    assert detail.error_code == "missing_binary_or_command"
+    assert detail.code == "missing_binary_or_command"
     assert detail.retryable_with_overrides is False
     assert "healthcheck" not in detail.suggested_action.lower()
     assert "timeout" not in detail.suggested_action.lower()
+
+
+def test_error_classifier_python_circular_import_runtime_and_strict_backing_service() -> None:
+    circ_logs = [
+        "Traceback (most recent call last):",
+        '  File "/app/app/main.py", line 2, in <module>',
+        "    from app.routes import router",
+        '  File "/app/app/routes.py", line 14, in <module>',
+        "    from app.main import db",
+        "ImportError: cannot import name 'db' from partially initialized module 'app.main' (most likely due to a circular import)",
+    ]
+    circ_cls = classify_build_error("\n".join(circ_logs))
+    assert circ_cls["code"] == "python_circular_import"
+    assert circ_cls["file"] == "app/routes.py"
+    assert circ_cls["line"] == 14
+
+    circ_diag = classify_failure(
+        SandboxStartupError("Service entered fatal state; crashed repeatedly"),
+        failing_stage="health_probe",
+        logs=circ_logs,
+    )
+    assert circ_diag.error_code == "python_circular_import"
+    assert circ_diag.code == "python_circular_import"
+    assert circ_diag.file == "app/routes.py"
+    assert circ_diag.line == 14
+
+    # ModuleNotFoundError mentioning 'redis' must NOT misclassify as missing_backing_service
+    mod_logs = [
+        "Traceback (most recent call last):",
+        '  File "/workspace/src/cache_client.py", line 7, in <module>',
+        "    import redis",
+        "ModuleNotFoundError: No module named 'redis'",
+    ]
+    mod_cls = classify_build_error("\n".join(mod_logs))
+    assert mod_cls["code"] == "python_runtime_error"
+    assert "redis" in mod_cls["cause"]
+    assert mod_cls["file"] == "src/cache_client.py"
+    assert mod_cls["line"] == 7
+
+    mod_diag = classify_failure(
+        DeployStartupError("Timed out after 120s waiting on health probe"),
+        failing_stage="health",
+        logs=mod_logs,
+    )
+    assert mod_diag.error_code == "python_runtime_error"
+    assert mod_diag.code == "python_runtime_error"
+    assert mod_diag.file == "src/cache_client.py"
+    assert mod_diag.line == 7
+
+    # NameError / AttributeError / SyntaxError in Python tracebacks also classify as python_runtime_error
+    for py_err in ("NameError: name 'settings' is not defined", "AttributeError: 'NoneType' object has no attribute 'url'", "SyntaxError: invalid syntax"):
+        tb = f'Traceback (most recent call last):\n  File "/app/api.py", line 19, in <module>\n    x = y\n{py_err}\n'
+        res = classify_build_error(tb)
+        assert res["code"] == "python_runtime_error"
+        assert res["file"] == "api.py"
+        assert res["line"] == 19
+
+    # Explicit Postgres / Redis connection refusal classifies as missing_backing_service
+    db_logs = [
+        "psycopg.OperationalError: connection failed: connection to server at 'tenant-pgbouncer' (172.18.0.5), port 6432 failed: Connection refused",
+    ]
+    db_cls = classify_build_error("\n".join(db_logs))
+    assert db_cls["code"] == "missing_backing_service"
+    db_diag = classify_failure(
+        DeployStartupError("Container crashed"),
+        failing_stage="health",
+        logs=db_logs,
+    )
+    assert db_diag.error_code == "missing_backing_service"
+
+
+def test_prune_supervisor_strips_any_missing_app_bin_and_fails_fast_when_empty(tmp_path: Path) -> None:
+    conf = tmp_path / "supervisord.conf"
+    bin_dir = tmp_path / "app" / "bin"
+    bin_dir.mkdir(parents=True)
+    conf.write_text(
+        "[supervisord]\nnodaemon=true\n\n"
+        "[program:aux_worker]\ncommand=/app/bin/aux_worker\n\n"
+        "[program:web]\ncommand=uvicorn main:app --host 0.0.0.0 --port 3000\n",
+        encoding="utf-8",
+    )
+    kept, removed = prune_supervisor_conf(
+        conf,
+        failed_services=set(),
+        c_service_names=set(),
+        non_c_runnable_count=1,
+        root_fs=tmp_path,
+    )
+    assert removed == ["aux_worker"]
+    assert kept == ["web"]
+    assert "[program:aux_worker]" not in conf.read_text(encoding="utf-8")
+
+    # When only /app/bin/* programs exist and fail, fail fast with exact repository message
+    only_c_conf = tmp_path / "only_c.conf"
+    only_c_conf.write_text("[program:libtool]\ncommand=/app/bin/libtool\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="C/C\\+\\+ library or CLI repository detected"):
+        prune_supervisor_conf(
+            only_c_conf,
+            failed_services={"libtool"},
+            c_service_names={"libtool"},
+            non_c_runnable_count=0,
+            root_fs=tmp_path,
+        )

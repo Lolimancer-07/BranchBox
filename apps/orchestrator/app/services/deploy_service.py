@@ -67,6 +67,7 @@ from app.schemas import (
     validate_safe_route_prefix,
 )
 from app.services.auth_service import AuthPrincipal, enforce_resource_owner
+from app.services.builder import copy_static_tree
 from app.services.detector import detect_stack
 from app.services.diagnostics import classify_failure
 from app.services.domain_service import DnsLookupFn, lookup_dns_records, validate_custom_domain
@@ -1326,12 +1327,21 @@ class DeployService:
         return self.settings.static_host_dir / project_id
 
     def _atomic_swap_static_symlink(self, project_id: str, release_id: str) -> Path:
+        try:
+            if self.settings.static_host_dir.exists():
+                os.chmod(self.settings.static_host_dir, 0o775)
+        except OSError:
+            pass
         proj_dir = self._static_project_dir(project_id)
         proj_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(proj_dir, 0o755)
+        os.chmod(proj_dir, 0o775)
         target_dir = proj_dir / release_id
         if not target_dir.is_dir():
             raise DeployStartupError(f"Static release directory '{target_dir}' does not exist.")
+        try:
+            os.chmod(target_dir, 0o775)
+        except OSError:
+            pass
         link_path = proj_dir / "current"
         tmp_link = proj_dir / f".current.tmp.{secrets.token_hex(4)}"
         os.symlink(release_id, tmp_link)
@@ -2185,20 +2195,71 @@ class DeployService:
                 static_release_dir: Path | None = None
                 if resolved_service_type == "static":
                     static_release_dir = self._static_project_dir(project.id) / release_id
-                    built_stack = await self.orchestrator.build_static_bundle(
-                        clone_dir=src_dir,
-                        dest_dir=static_release_dir,
-                        stack=stack,
-                        build_log=_build_log,
-                        sys_log=_build_log,
-                        cache_registry=self.settings.build_cache_registry.strip(),
-                        cache_key=clean_proj_cache_id or f"static-{project.id}",
-                        project_cache_id=clean_proj_cache_id,
-                        build_secrets=validated_secrets,
-                    )
-                    if isinstance(built_stack, DetectedStack):
-                        stack = built_stack
-                else:
+                    static_fallback_reason: str | None = None
+                    try:
+                        built_stack = await self.orchestrator.build_static_bundle(
+                            clone_dir=src_dir,
+                            dest_dir=static_release_dir,
+                            stack=stack,
+                            build_log=_build_log,
+                            sys_log=_build_log,
+                            cache_registry=self.settings.build_cache_registry.strip(),
+                            cache_key=clean_proj_cache_id or f"static-{project.id}",
+                            project_cache_id=clean_proj_cache_id,
+                            build_secrets=validated_secrets,
+                        )
+                        if isinstance(built_stack, DetectedStack):
+                            stack = built_stack
+                        if not (static_release_dir / "index.html").is_file():
+                            static_fallback_reason = "Static export did not produce index.html"
+                    except Exception as static_exc:
+                        if stack.mode == "static_html":
+                            raise
+                        static_fallback_reason = str(static_exc) or "Static export failed"
+
+                    if static_fallback_reason is not None and stack.mode != "static_html":
+                        shutil.rmtree(static_release_dir, ignore_errors=True)
+                        static_release_dir = None
+                        resolved_service_type = "web"
+                        stack = stack.model_copy(update={"service_type": "web", "static_spa_output_dir": None})
+                        await self._emit_release_event(
+                            release_id,
+                            line=f"[static-host] {static_fallback_reason}; falling back to container server (web)...",
+                            stage="building",
+                        )
+                        if explicit_data_volume is not False and not active_data_vol and stack.uses_sqlite:
+                            active_data_vol = f"branchbox-data-{project.id}"
+                        if active_data_vol and stack.uses_sqlite and "DATABASE_URL" not in runtime_env:
+                            runtime_env["DATABASE_URL"] = "file:/data/app.db"
+                            secret_vals = [v for v in runtime_env.values() if v]
+                        if single_migration_cmd is None:
+                            mig_dir = (
+                                src_dir
+                                if not stack.root_subdir or stack.root_subdir == "."
+                                else (src_dir / stack.root_subdir)
+                            )
+                            single_migration_cmd = (
+                                dep.release_command
+                                or (proj_services[0].release_command if proj_services else None)
+                                or await asyncio.to_thread(
+                                    detect_staged_release_command,
+                                    mig_dir,
+                                    package_manager=getattr(stack, "node_package_manager", None),
+                                )
+                            )
+                        async with self.db.session() as db_session:
+                            async with db_session.begin():
+                                d_row = (
+                                    await db_session.execute(select(Deployment).where(Deployment.id == dep.id))
+                                ).scalar_one()
+                                d_row.service_type = "web"
+                                d_row.data_volume_name = active_data_vol
+                                dep.service_type = "web"
+                                dep.data_volume_name = active_data_vol
+                    elif static_fallback_reason is not None:
+                        raise DeployStartupError(static_fallback_reason)
+
+                if resolved_service_type != "static":
                     built_stack = await self.orchestrator.build_production_image(
                         clone_dir=src_dir,
                         img_name=image_ref,
@@ -2429,43 +2490,68 @@ class DeployService:
                 static_key = f"{project.id}__{svc.name}"
                 svc_static_dir = self._static_project_dir(static_key) / release_id
                 prev_static = Path(str(prev_st["static_path"])) if prev_st and prev_st.get("static_path") else None
-                if (
-                    prev_st is not None
-                    and prev_st.get("content_hash") == content_hash
-                    and prev_st.get("service_type") == "static"
-                    and prev_static is not None
-                    and prev_static.is_dir()
-                    and any(prev_static.iterdir())
-                ):
-                    shutil.copytree(prev_static, svc_static_dir, dirs_exist_ok=True)
-                    svc_image_ref = str(prev_st.get("image_ref") or f"static-host://{static_key}/{release_id}")
-                    reused_cached = True
+                static_fallback_reason: str | None = None
+                try:
+                    if (
+                        prev_st is not None
+                        and prev_st.get("content_hash") == content_hash
+                        and prev_st.get("service_type") == "static"
+                        and prev_static is not None
+                        and prev_static.is_dir()
+                        and any(prev_static.iterdir())
+                    ):
+                        await asyncio.to_thread(copy_static_tree, prev_static, svc_static_dir)
+                        svc_image_ref = str(prev_st.get("image_ref") or f"static-host://{static_key}/{release_id}")
+                        reused_cached = True
+                        await self._emit_release_event(
+                            release_id,
+                            line=f"[branchbox] [{svc.name}] Unchanged (hash {content_hash[:8]}); reusing cached static bundle",
+                            stage="building",
+                        )
+                    else:
+                        await self._emit_release_event(
+                            release_id,
+                            line=f"[static-host] [{svc.name}] Building static service ({svc_root})...",
+                            stage="building",
+                        )
+                        built_stack = await self.orchestrator.build_static_bundle(
+                            clone_dir=src_dir,
+                            dest_dir=svc_static_dir,
+                            stack=svc_stack,
+                            build_log=build_log,
+                            sys_log=build_log,
+                            cache_registry=self.settings.build_cache_registry.strip(),
+                            cache_key=re.sub(r"[^a-zA-Z0-9._-]", "-", f"{project.id}-{svc.name}").strip(".-")[:48],
+                            project_cache_id=re.sub(r"[^a-zA-Z0-9._-]", "-", f"{project.id}-{svc.name}").strip(".-")[:48],
+                            build_secrets=validated_secrets,
+                        )
+                        if isinstance(built_stack, DetectedStack):
+                            svc_stack = built_stack
+                        svc_image_ref = f"static-host://{static_key}/{release_id}"
+                    if not (svc_static_dir / "index.html").is_file():
+                        static_fallback_reason = "Static export did not produce index.html"
+                except Exception as svc_static_exc:
+                    if svc_stack.mode == "static_html":
+                        raise
+                    static_fallback_reason = str(svc_static_exc) or "Static export failed"
+
+                if static_fallback_reason is not None and svc_stack.mode != "static_html":
+                    shutil.rmtree(svc_static_dir, ignore_errors=True)
+                    svc_static_dir = None
+                    reused_cached = False
+                    svc_type = "web"
+                    svc_stack = svc_stack.model_copy(update={"service_type": "web", "static_spa_output_dir": None})
+                    svc_image_ref = f"branchbox-registry:5000/deploy-{project.id}-{svc.name}:v{release.version}"
+                    any_sqlite = any_sqlite or svc_stack.uses_sqlite
                     await self._emit_release_event(
                         release_id,
-                        line=f"[branchbox] [{svc.name}] Unchanged (hash {content_hash[:8]}); reusing cached static bundle",
+                        line=f"[static-host] [{svc.name}] {static_fallback_reason}; falling back to web container...",
                         stage="building",
                     )
-                else:
-                    await self._emit_release_event(
-                        release_id,
-                        line=f"[static-host] [{svc.name}] Building static service ({svc_root})...",
-                        stage="building",
-                    )
-                    built_stack = await self.orchestrator.build_static_bundle(
-                        clone_dir=src_dir,
-                        dest_dir=svc_static_dir,
-                        stack=svc_stack,
-                        build_log=build_log,
-                        sys_log=build_log,
-                        cache_registry=self.settings.build_cache_registry.strip(),
-                        cache_key=re.sub(r"[^a-zA-Z0-9._-]", "-", f"{project.id}-{svc.name}").strip(".-")[:48],
-                        project_cache_id=re.sub(r"[^a-zA-Z0-9._-]", "-", f"{project.id}-{svc.name}").strip(".-")[:48],
-                        build_secrets=validated_secrets,
-                    )
-                    if isinstance(built_stack, DetectedStack):
-                        svc_stack = built_stack
-                    svc_image_ref = f"static-host://{static_key}/{release_id}"
-            else:
+                elif static_fallback_reason is not None:
+                    raise DeployStartupError(static_fallback_reason)
+
+            if svc_type != "static":
                 prev_img = str(prev_st.get("image_ref") or "") if prev_st else ""
                 if (
                     prev_st is not None

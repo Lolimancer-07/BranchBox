@@ -894,7 +894,7 @@ def test_vite_uses_direct_binary_before_pnpm_exec(tmp_path: Any) -> None:
     stack = detect_stack(tmp_path)
     web_svc = next(s for s in stack.services if s.is_primary_web)
     assert "VITE_CMD=$(command -v vite || true)" in web_svc.cmd
-    assert '"$VITE_CMD" preview --host 0.0.0.0 --port 3000' in web_svc.cmd
+    assert '"$VITE_CMD" preview --host 0.0.0.0 --port ${PORT:-3000}' in web_svc.cmd
     assert "pnpm exec vite preview" in web_svc.cmd
 
 
@@ -964,7 +964,7 @@ def test_diagnostics_does_not_misclassify_sha256_137_as_oom() -> None:
         failing_stage="health_probe",
         logs=["[branchbox] Started safe loopback forwarder (eth0:45815 -> 127.0.0.1:45815)"],
     )
-    assert crash_loop.error_code == "startup_failed"
+    assert crash_loop.error_code == "python_runtime_error"
 
 
 @pytest.mark.asyncio

@@ -102,6 +102,7 @@ export function WorkspaceIdeWorkbench({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastIdeTargetRef = useRef<string | null>(null);
 
   const activeTab = useMemo(
     () => openTabs.find((t) => t.path === activeTabPath) ?? null,
@@ -446,6 +447,33 @@ export function WorkspaceIdeWorkbench({
     },
     [projectId, handleApiError]
   );
+
+  useEffect(() => {
+    const cleanFile = (ideFile || "").trim().replace(/^\/+/, "");
+    if (!cleanFile) return;
+    if (workspaceStatus === "sleeping" || workspaceStatus === "stopped") return;
+    const safeLine =
+      typeof ideLine === "number" && Number.isFinite(ideLine) && ideLine > 0
+        ? Math.floor(ideLine)
+        : undefined;
+    const targetKey = `${projectId}:${cleanFile}:${safeLine ?? ""}`;
+    if (lastIdeTargetRef.current === targetKey) return;
+    lastIdeTargetRef.current = targetKey;
+    void openFile(cleanFile, safeLine);
+    const slashIdx = cleanFile.lastIndexOf("/");
+    if (slashIdx > 0) {
+      const parts = cleanFile.slice(0, slashIdx).split("/").filter(Boolean);
+      setExpandedDirs((prev) => {
+        const next = { ...prev };
+        let cur = "";
+        for (const part of parts) {
+          cur = cur ? `${cur}/${part}` : part;
+          next[cur] = true;
+        }
+        return next;
+      });
+    }
+  }, [projectId, ideFile, ideLine, workspaceStatus, openFile]);
 
   // Auto-save active dirty tab after 1s idle debounce when enabled
   useEffect(() => {

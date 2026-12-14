@@ -6,7 +6,7 @@ import pathlib
 import re
 import sys
 
-FAIL_FAST_MESSAGE = "C/C++ library or CLI repo detected\u2014no runnable web server found"
+FAIL_FAST_MESSAGE = "C/C++ library or CLI repository detected\u2014no runnable web server found"
 _APP_BIN_RE = re.compile(r"(/app/bin/[A-Za-z0-9_.-]+)")
 
 
@@ -38,7 +38,7 @@ def prune_supervisor_conf(
         name = header.group(1).strip()
         bin_match = _APP_BIN_RE.search(section)
         missing_bin = False
-        if bin_match is not None and (name in c_service_names or name in failed_services):
+        if bin_match is not None:
             rel_bin = bin_match.group(1).lstrip("/")
             bin_path = root_fs / rel_bin
             missing_bin = not bin_path.is_file()

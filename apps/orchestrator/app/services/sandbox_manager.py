@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse, urlunparse
@@ -659,6 +660,27 @@ class SandboxManager:
         container_env.update(migration_env(migration_plan))
         apply_runtime_resource_env(container_env, stack, mem_limit_bytes)
         tmpfs_mounts = self._build_runtime_tmpfs(stack, is_persistent=is_persistent)
+
+        pg_host = (self.settings.tenant_pgbouncer_host or "").strip()
+        redis_host = (self.settings.tenant_redis_host or "").strip()
+        attach_tenant_pg = bool(
+            pg_host and any(pg_host in str(val) for val in container_env.values() if val)
+        )
+        attach_tenant_redis = bool(
+            redis_host and any(redis_host in str(val) for val in container_env.values() if val)
+        )
+        if attach_tenant_pg or attach_tenant_redis:
+            await self.attach_tenant_infra_to_network(
+                net_name,
+                attach_pg=attach_tenant_pg,
+                attach_redis=attach_tenant_redis,
+            )
+            if backing_reqs is not None:
+                backing_reqs = replace(
+                    backing_reqs,
+                    needs_postgres=False if attach_tenant_pg else backing_reqs.needs_postgres,
+                    needs_redis=False if attach_tenant_redis else backing_reqs.needs_redis,
+                )
 
         ulimits = [
             Ulimit(

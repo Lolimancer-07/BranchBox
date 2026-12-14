@@ -30,8 +30,10 @@ ERROR_CODES: tuple[str, ...] = (
     "dependency_failed",
     "egress_blocked",
     "build_timeout",
+    "python_circular_import",
+    "python_runtime_error",
+    "missing_binary_or_command",
     "startup_failed",
-    "missing_compiled_binary",
     "port_not_found",
     "health_timeout",
     "loopback_bind",
@@ -81,16 +83,92 @@ _EXIT_127_RE = re.compile(
     re.IGNORECASE,
 )
 _APP_BIN_RE = re.compile(r"/app/bin/[^\s:'\"]+")
+_PY_CIRCULAR_RE = re.compile(
+    r"cannot import name\b[^\n]+\bfrom partially initialized module|most likely due to a circular import",
+    re.IGNORECASE,
+)
+_PY_RUNTIME_RE = re.compile(
+    r"ModuleNotFoundError:\s*No module named\b|ImportError:\s*(?:cannot import name|No module named)\b|"
+    r"NameError:|AttributeError:|IndentationError:|"
+    r'(?:File\s+"[^"]+\.py",\s*line\s+\d+[\s\S]{0,400}SyntaxError:)|'
+    r"SyntaxError:\s*(?:invalid syntax|unterminated|unexpected EOF|cannot assign|positional argument|leading zeros|f-string|non-default argument)|"
+    r"Traceback \(most recent call last\):[\s\S]{0,600}(?:TypeError:|ValueError:|KeyError:|RuntimeError:|ZeroDivisionError:)",
+    re.IGNORECASE,
+)
+_BACKING_TARGET_RE = re.compile(
+    r"(?:postgres(?:ql)?|psycopg|pgbouncer|mysql|pymysql|mariadb|redis|ioredis|mongo(?:db)?|pymongo|"
+    r"database_url|redis_url|prismaclientinitializationerror|:5432\b|:6432\b|:6379\b|:3306\b|:27017\b)",
+    re.IGNORECASE,
+)
+_BACKING_ERR_RE = re.compile(
+    r"(?:econnrefused|connection refused|could not connect|connect etimedout|enotfound|eai_again|"
+    r"name or service not known|could not translate host name|temporary failure in name resolution|"
+    r"password authentication failed|authentication failed|noauth|wrongpass|connection reset|failed to connect|"
+    r"server closed the connection unexpectedly|prismaclientinitializationerror)",
+    re.IGNORECASE,
+)
+_PY_TB_FILE_RE = re.compile(r'File\s+"([^"]+\.py)",\s*line\s+(\d+)')
 
 
-def _has_missing_compiled_binary(text: str) -> bool:
+def _extract_py_traceback_loc(text: str) -> tuple[str | None, int | None, int | None]:
+    """Return (clean_file, line_number, scan_line_idx) from a Python traceback."""
+    lines = (text or "").splitlines()
+    candidates: list[tuple[str, int, int]] = []
+    for idx, ln in enumerate(lines):
+        m = _PY_TB_FILE_RE.search(ln)
+        if m:
+            candidates.append((m.group(1), int(m.group(2)), idx))
+    if not candidates:
+        return None, None, None
+    app_locs = [c for c in candidates if "/site-packages/" not in c[0] and "/usr/lib/" not in c[0]]
+    raw_path, raw_line, raw_idx = (app_locs[-1] if app_locs else candidates[-1])
+    clean_path = re.sub(r"^(?:/app/|/workspace/|\./)", "", raw_path)
+    return clean_path, raw_line, raw_idx
+
+
+def _has_python_circular_import(text: str) -> bool:
+    return bool(_PY_CIRCULAR_RE.search(text or ""))
+
+
+def _has_python_runtime_error(text: str) -> bool:
+    return bool(_PY_RUNTIME_RE.search(text or ""))
+
+
+def _has_explicit_backing_service_failure(text: str) -> bool:
+    hay = text or ""
+    if "prismaclientinitializationerror" in hay.lower():
+        return True
+    for line in hay.splitlines():
+        if _BACKING_TARGET_RE.search(line) and _BACKING_ERR_RE.search(line):
+            return True
+    return bool(
+        _BACKING_TARGET_RE.search(hay)
+        and _BACKING_ERR_RE.search(hay)
+        and not _has_python_runtime_error(hay)
+        and not _has_python_circular_import(hay)
+    )
+
+
+def _has_missing_binary_or_command(text: str) -> bool:
     lower = text.lower()
     has_app_bin = bool(_APP_BIN_RE.search(text))
     has_exit_127 = bool(_EXIT_127_RE.search(text))
-    has_missing_file = ("no such file or directory" in lower) or ("not found" in lower)
-    return (has_app_bin and (has_missing_file or has_exit_127 or "cannot execute" in lower)) or (
-        has_exit_127 and "no such file or directory" in lower
+    has_missing_file = (
+        ("no such file or directory" in lower)
+        or ("command not found" in lower)
+        or (": not found" in lower)
     )
+    return (
+        (has_app_bin and (has_missing_file or has_exit_127 or "cannot execute" in lower))
+        or has_exit_127
+        or (
+            has_missing_file
+            and any(tok in lower for tok in ("/bin/sh", "/bin/bash", "supervisord", "exec ", "/app/bin/"))
+        )
+    )
+
+
+_has_missing_compiled_binary = _has_missing_binary_or_command
 _BUILDKIT_STEP_PREFIX_RE = re.compile(r"^#\d+\s+(?:\d+\.\d+\s+|DONE\s+|ERROR\s+)?")
 _TS_CODE_RE = re.compile(r"\berror\s+TS\d+\s*:\s*.+", re.IGNORECASE)
 _TS_FILE_LOC_RE = re.compile(
@@ -221,9 +299,17 @@ _SUGGESTIONS: dict[str, tuple[str, str]] = {
         "repo_config",
         "Container exited during startup. Check logs and verify start_cmd, port, and required environment variables.",
     ),
-    "missing_compiled_binary": (
+    "python_circular_import": (
         "repo_config",
-        "Compiled binary in /app/bin failed to build or is missing at runtime (exit status 127). Verify compilation or add build_cmd/start_cmd overrides.",
+        "Python circular import detected. Move one import inside a function or break the shared module cycle.",
+    ),
+    "python_runtime_error": (
+        "repo_config",
+        "Python import or runtime error occurred during startup. Install missing dependencies or fix the failing file and line.",
+    ),
+    "missing_binary_or_command": (
+        "repo_config",
+        "Required executable or startup command is missing (exit status 127). Verify compilation and configure build_cmd/start_cmd overrides.",
     ),
     "port_not_found": (
         "user_actionable",
@@ -470,6 +556,8 @@ def _classify_build_failure(
 
     if any(k in lower for k in ("timed out", "timeout", "deadline exceeded")):
         return "build_timeout", safe_msg, None, None, None
+    if _has_explicit_backing_service_failure(haystack):
+        return "missing_backing_service", safe_msg, None, None, None
     if any(
         k in lower
         for k in (
@@ -488,6 +576,22 @@ def _classify_build_failure(
         summary = f"Build out of memory (OOM): {oom_line}"
         return "build_oom", summary, None, oom_line, oom_idx
 
+    if _has_python_circular_import(haystack):
+        py_file, py_line, py_idx = _extract_py_traceback_loc("\n".join(all_lines))
+        loc_desc = f" in {py_file}:{py_line}" if py_file and py_line else (f" in {py_file}" if py_file else "")
+        return "python_circular_import", f"Python circular import detected{loc_desc}", py_file, None, py_idx
+
+    if _has_python_runtime_error(haystack):
+        py_file, py_line, py_idx = _extract_py_traceback_loc("\n".join(all_lines))
+        mod_match = re.search(r"No module named\s+['\"]([^'\"]+)['\"]", haystack)
+        if mod_match:
+            summary = f"Missing Python module '{mod_match.group(1)}'" + (f" ({py_file}:{py_line})" if py_file and py_line else "")
+        elif py_file and py_line:
+            summary = f"Python error in {py_file}:{py_line}"
+        else:
+            summary = safe_msg
+        return "python_runtime_error", summary, py_file, None, py_idx
+
     ts_file, ts_snippet, ts_idx = _extract_typescript_context(all_lines)
     if ts_snippet is not None:
         summary = (
@@ -505,6 +609,9 @@ def _classify_build_failure(
             else f"ESLint error: {eslint_snippet}"
         )
         return "eslint_error", summary, eslint_file, eslint_snippet, eslint_idx
+
+    if _has_missing_binary_or_command(haystack):
+        return "missing_binary_or_command", safe_msg, None, None, None
 
     lock_line, lock_idx = _extract_lockfile_context(all_lines)
     if lock_line is not None:
@@ -583,14 +690,25 @@ def analyze_failure(
                 code = "repo_not_found"
             stage = "clone"
         elif "MigrationError" in exc_name:
-            if any(k in lower for k in ("econnrefused", "could not connect", "connection refused", "database")):
+            if _has_explicit_backing_service_failure(haystack):
                 code = "missing_backing_service"
+            elif _has_python_circular_import(haystack):
+                code = "python_circular_import"
+            elif _has_python_runtime_error(haystack):
+                code = "python_runtime_error"
             else:
                 code = "startup_failed"
             stage = "migrate"
         elif "BuildError" in exc_name:
             stage = "build"
-            if any(tok in lower for tok in ("c/c++ library or cli repo detected", "no runnable web server found")):
+            if any(
+                tok in lower
+                for tok in (
+                    "c/c++ library or cli repo detected",
+                    "c/c++ library or cli repository detected",
+                    "no runnable web server found",
+                )
+            ):
                 code = "unsupported_stack"
             else:
                 code, summary, offending_file, offending_line, focus_idx = _classify_build_failure(
@@ -598,24 +716,40 @@ def analyze_failure(
                 )
                 if focus_idx is not None and focus_idx < len(safe_scan):
                     safe_tail = _slice_relevant_tail(safe_scan, focus_idx)
-        elif "PolyglotStartupError" in exc_name or "SandboxStartupError" in exc_name:
+        elif "PolyglotStartupError" in exc_name or "SandboxStartupError" in exc_name or "DeployStartupError" in exc_name:
             stage = "health_probe"
-            if _has_missing_compiled_binary(haystack):
-                code = "missing_compiled_binary"
-            elif "crashed repeatedly" in safe_msg.lower() or "entered fatal state" in safe_msg.lower():
-                code = "startup_failed"
+            if _has_python_circular_import(haystack):
+                code = "python_circular_import"
+                py_file, py_line, _ = _extract_py_traceback_loc(haystack)
+                if py_file:
+                    offending_file = py_file
+                    summary = f"Python circular import detected in {py_file}" + (f":{py_line}" if py_line else "")
+            elif _has_python_runtime_error(haystack):
+                code = "python_runtime_error"
+                py_file, py_line, _ = _extract_py_traceback_loc(haystack)
+                if py_file:
+                    offending_file = py_file
+                mod_match = re.search(r"No module named\s+['\"]([^'\"]+)['\"]", haystack)
+                if mod_match:
+                    summary = f"Missing Python module '{mod_match.group(1)}'" + (f" ({py_file}:{py_line})" if py_file and py_line else "")
+                elif py_file and py_line:
+                    summary = f"Python runtime error in {py_file}:{py_line}"
+            elif _has_missing_binary_or_command(haystack):
+                code = "missing_binary_or_command"
             elif any(k in lower for k in ("only listening on 127.0.0.1", "must listen on 0.0.0.0", "bound to localhost")):
                 code = "loopback_bind"
             elif _OOM_PATTERN.search(lower):
                 code = "oom_killed"
             elif any(k in lower for k in ("no listening tcp port", "port_not_found", "no web port")):
                 code = "port_not_found"
-            elif any(k in lower for k in ("timed out", "health", "not become ready")):
-                code = "health_timeout"
-            elif any(k in lower for k in ("econnrefused", "database", "postgres", "redis", "mysql", "mongo")):
+            elif _has_explicit_backing_service_failure(haystack):
                 code = "missing_backing_service"
             elif any(k in lower for k in ("missing env", "environment variable", "secret", "key must be set")):
                 code = "missing_env"
+            elif any(k in lower for k in ("timed out", "health", "not become ready")):
+                code = "health_timeout"
+            elif "crashed repeatedly" in safe_msg.lower() or "entered fatal state" in safe_msg.lower():
+                code = "startup_failed"
             else:
                 code = "startup_failed"
         elif isinstance(exc, APIError):
