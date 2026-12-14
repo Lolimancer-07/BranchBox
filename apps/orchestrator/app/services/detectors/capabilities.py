@@ -207,6 +207,7 @@ class _RepoCapabilities:
     node_root_has_build: bool = False
     node_spa_output_dir: str | None = None
     uses_sqlite: bool = False
+    has_prisma: bool = False
     node_deps: dict[str, str] = field(default_factory=dict)
     next_config_text: str = ""
     has_astro_ssr: bool = False
@@ -741,6 +742,7 @@ def _scan_repo_capabilities(
         if low_name.endswith((".db", ".sqlite", ".sqlite3")):
             caps.uses_sqlite = True
         if name == "schema.prisma":
+            caps.has_prisma = True
             if re.search(r"""provider\s*=\s*["']sqlite["']""", _read_text_safe(f), re.IGNORECASE):
                 caps.uses_sqlite = True
         if name in {"next.config.js", "next.config.mjs", "next.config.cjs", "next.config.ts"}:

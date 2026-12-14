@@ -225,6 +225,7 @@ class DetectedStack(BaseModel):
     has_python: bool = False
     has_ml: bool = False
     has_node: bool = False
+    has_prisma: bool = False
     node_package_manager: Literal["npm", "pnpm", "yarn"] = "npm"
     node_workdir: str = "."
     node_install_dir: str = "."

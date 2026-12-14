@@ -84,6 +84,7 @@ from app.services.project_service import ProjectService
 from app.services.repo_cache import fast_clone_with_mirror_cache
 from app.services.sandbox_manager import SandboxManager, SandboxStartupError
 from app.services.session_orchestrator import SessionOrchestrator
+from app.services.sqlite_runtime import default_sqlite_database_url
 
 logger = logging.getLogger("branchbox.deploy")
 
@@ -1696,6 +1697,7 @@ class DeployService:
                     memory_limit_mb=dep.memory_limit_mb,
                     cpu_limit=dep.cpu_limit,
                     data_volume_name=resolved_data_vol,
+                    stack=stack,
                     timeout_seconds=self.settings.deploy_migration_timeout_seconds,
                     log_cb=_mig_log,
                 )
@@ -2139,10 +2141,11 @@ class DeployService:
                         stage="detecting",
                     )
                 if active_data_vol and stack.uses_sqlite and "DATABASE_URL" not in runtime_env:
-                    runtime_env["DATABASE_URL"] = "file:/data/app.db"
+                    sqlite_url = default_sqlite_database_url(stack)
+                    runtime_env["DATABASE_URL"] = sqlite_url
                     await self._emit_release_event(
                         release_id,
-                        line='[branchbox] Auto-injected SQLite DATABASE_URL="file:/data/app.db"',
+                        line=f'[branchbox] Auto-injected SQLite DATABASE_URL="{sqlite_url}"',
                         stage="detecting",
                     )
                 secret_vals = [v for v in runtime_env.values() if v]
@@ -2230,7 +2233,7 @@ class DeployService:
                         if explicit_data_volume is not False and not active_data_vol and stack.uses_sqlite:
                             active_data_vol = f"branchbox-data-{project.id}"
                         if active_data_vol and stack.uses_sqlite and "DATABASE_URL" not in runtime_env:
-                            runtime_env["DATABASE_URL"] = "file:/data/app.db"
+                            runtime_env["DATABASE_URL"] = default_sqlite_database_url(stack)
                             secret_vals = [v for v in runtime_env.values() if v]
                         if single_migration_cmd is None:
                             mig_dir = (
@@ -2652,9 +2655,19 @@ class DeployService:
                 line=f"[branchbox] SQLite detected; provisioning persistent /data volume ({active_data_vol})",
                 stage="detecting",
             )
+        sqlite_stack = next(
+            (
+                plan["stack"]
+                for plan in service_plans
+                if plan.get("service_type") != "static"
+                and isinstance(plan.get("stack"), DetectedStack)
+                and plan["stack"].uses_sqlite
+            ),
+            None,
+        )
         runtime_env = dict(validated_secrets)
         if active_data_vol and any_sqlite and "DATABASE_URL" not in runtime_env:
-            runtime_env["DATABASE_URL"] = "file:/data/app.db"
+            runtime_env["DATABASE_URL"] = default_sqlite_database_url(sqlite_stack)
 
         build_duration_ms = round((time.perf_counter() - build_started) * 1000.0, 2)
         return {
@@ -2746,6 +2759,17 @@ class DeployService:
                     env_key = f"{re.sub(r'[^A-Z0-9]+', '_', str(p['name']).upper()).strip('_')}_INTERNAL_URL"
                     ms_env.setdefault(env_key, f"http://{p['name']}:{p['port']}")
 
+            migration_stack = next(
+                (
+                    p["stack"]
+                    for p in service_plans
+                    if p.get("service_type") != "static"
+                    and isinstance(p.get("stack"), DetectedStack)
+                    and p["stack"].uses_sqlite
+                ),
+                None,
+            )
+
             if migration_command and migration_image_ref:
                 await self._emit_release_event(
                     release.id,
@@ -2764,6 +2788,7 @@ class DeployService:
                     memory_limit_mb=dep.memory_limit_mb,
                     cpu_limit=dep.cpu_limit,
                     data_volume_name=resolved_data_vol,
+                    stack=migration_stack,
                     timeout_seconds=self.settings.deploy_migration_timeout_seconds,
                     log_cb=_mig_log,
                 )
@@ -3705,7 +3730,7 @@ class DeployService:
                 block_reserved=True,
             )
             if dep.data_volume_name and stack.uses_sqlite and "DATABASE_URL" not in runtime_env:
-                runtime_env["DATABASE_URL"] = "file:/data/app.db"
+                runtime_env["DATABASE_URL"] = default_sqlite_database_url(stack)
             is_worker = dep.service_type == "worker" or stack.service_type == "worker"
             return await self._boot_and_cutover_release(
                 project=project,

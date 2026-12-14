@@ -362,6 +362,7 @@ def _finalize_stack(
         has_python=caps.has_python,
         has_ml=caps.has_ml,
         has_node=caps.has_node,
+        has_prisma=caps.has_prisma,
         node_package_manager=caps.node_pm,
         node_workdir=caps.node_workdir,
         node_install_dir=caps.node_install_dir,

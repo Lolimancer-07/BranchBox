@@ -43,6 +43,7 @@ from app.services.health_prober import (
 )
 from app.services.migrations import build_migration_plan, migration_env, run_migration_commands
 from app.services.security_policy import parse_mem_limit_bytes, validate_writable_relative_path
+from app.services.sqlite_runtime import default_sqlite_database_url
 
 if TYPE_CHECKING:
     from app.services.git_credentials import WorkspaceCredentialService
@@ -2117,6 +2118,7 @@ class SandboxManager:
         memory_limit_mb: int = 512,
         cpu_limit: float = 1.0,
         data_volume_name: str | None = None,
+        stack: DetectedStack | None = None,
         timeout_seconds: int = 180,
         log_cb: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[int, list[str]]:
@@ -2137,7 +2139,7 @@ class SandboxManager:
             "BRANCHBOX_PRODUCTION": "1",
         }
         if data_volume_name and "DATABASE_URL" not in run_env:
-            run_env["DATABASE_URL"] = "file:/data/app.db"
+            run_env["DATABASE_URL"] = default_sqlite_database_url(stack)
 
         def _start_migrator() -> Any:
             try:
