@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from app.schemas import DetectedStack
+from app.schemas import DetectedStack, ServiceSpec
 from app.services.detector import detect_stack
 from app.services.sqlite_runtime import default_sqlite_database_url
 
@@ -27,6 +27,24 @@ def test_sqlite_url_keeps_file_url_for_node_and_prisma_stacks() -> None:
         default_sqlite_database_url(DetectedStack(uses_sqlite=True, has_python=True, has_prisma=True))
         == "file:/data/app.db"
     )
+
+
+def test_sqlite_url_follows_primary_service_in_polyglot_repos() -> None:
+    go_primary = DetectedStack(
+        uses_sqlite=True,
+        has_python=True,
+        has_go=True,
+        services=[ServiceSpec(name="server", cmd="/usr/local/bin/bb-go-app -port 3000", kind="go_web")],
+    )
+    assert default_sqlite_database_url(go_primary) == "file:/data/app.db"
+
+    python_primary = DetectedStack(
+        uses_sqlite=True,
+        has_python=True,
+        has_node=True,
+        services=[ServiceSpec(name="web", cmd="gunicorn app:app", kind="python_web")],
+    )
+    assert default_sqlite_database_url(python_primary) == "sqlite:////data/app.db"
 
 
 def test_detector_marks_prisma_sqlite_stack(tmp_path: Path) -> None:
