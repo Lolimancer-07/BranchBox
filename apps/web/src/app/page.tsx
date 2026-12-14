@@ -7,10 +7,12 @@ import {
   ArrowRight,
   Columns2,
   Layers,
+  Mail,
   RefreshCw,
   Shield,
   Square,
 } from "lucide-react";
+import { getSupportMailtoHref, SUPPORT_EMAIL } from "../lib/support";
 import { AuthGate } from "../components/AuthGate";
 import AccountMenu from "../components/AccountMenu";
 import { BrandLogo } from "../components/BrandLogo";
@@ -644,7 +646,117 @@ function HomeDashboard({
             </div>
           </section>
         )}
+
+        {/* 5. Pricing & FAQ */}
+        <section
+          aria-label="Plans and FAQ"
+          className="flex flex-col gap-5 border-t border-[#E5E7EB] pt-6"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-[#111827]">
+                Plans &amp; FAQ
+              </h2>
+              <p className="mt-0.5 text-[12px] text-[#64748B]">
+                Zero-config sandboxes and production hosting with direct founder support.
+              </p>
+            </div>
+            <a
+              href={getSupportMailtoHref("BranchBox Pricing & Plan Question")}
+              className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#0891B2] hover:underline"
+            >
+              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Questions? Email {SUPPORT_EMAIL}</span>
+            </a>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[13px] font-semibold text-[#111827]">Sandbox &amp; Hobby</h3>
+                <span className="rounded-[4px] border border-[#E5E7EB] bg-[#F8FAFC] px-2 py-0.5 font-mono text-[11px] font-medium text-[#111827]">
+                  Free Tier
+                </span>
+              </div>
+              <p className="mt-2 text-[12px] leading-[18px] text-[#64748B]">
+                Isolated gVisor branch previews, local folder &amp; .zip uploads, saved workspaces,
+                and scale-to-zero deployments under your account quota.
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-[#E5E7EB] bg-[#F8FAFC] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[13px] font-semibold text-[#111827]">Teams &amp; Dedicated</h3>
+                <a
+                  href={getSupportMailtoHref("BranchBox Team Quotas")}
+                  className="rounded-[4px] border border-[#0891B2] bg-[#ECFEFF] px-2 py-0.5 font-mono text-[11px] font-medium text-[#0E7490] hover:bg-[#CFFAFE]"
+                >
+                  Contact Support
+                </a>
+              </div>
+              <p className="mt-2 text-[12px] leading-[18px] text-[#64748B]">
+                Need higher active workspace limits, always-on production services, or custom domain
+                assistance? Reach out at{" "}
+                <a
+                  href={getSupportMailtoHref("BranchBox Team Quotas")}
+                  className="font-medium text-[#0891B2] hover:underline"
+                >
+                  {SUPPORT_EMAIL}
+                </a>
+                .
+              </p>
+            </div>
+          </div>
+
+          <div className="divide-y divide-[#E5E7EB] rounded-lg border border-[#E5E7EB] bg-[#FFFFFF]">
+            <div className="px-4 py-3">
+              <h3 className="text-[12px] font-semibold text-[#111827]">
+                How does BranchBox isolate untrusted builds and apps?
+              </h3>
+              <p className="mt-1 text-[12px] leading-[18px] text-[#64748B]">
+                Each preview and deployment runs in a read-only gVisor (runsc) container on an
+                internal network with dropped Linux capabilities and allowlisted egress.
+              </p>
+            </div>
+            <div className="px-4 py-3">
+              <h3 className="text-[12px] font-semibold text-[#111827]">
+                Need onboarding help or want to report a build issue?
+              </h3>
+              <p className="mt-1 text-[12px] leading-[18px] text-[#64748B]">
+                Email our support desk at{" "}
+                <a
+                  href={getSupportMailtoHref("BranchBox Support Request")}
+                  className="font-medium text-[#0891B2] hover:underline"
+                >
+                  {SUPPORT_EMAIL}
+                </a>{" "}
+                with your repository URL or deployment ID and we will help get it live.
+              </p>
+            </div>
+          </div>
+        </section>
       </main>
+
+      <footer className="border-t border-[#E5E7EB] bg-[#F8FAFC]">
+        <div className="mx-auto flex w-full max-w-[840px] flex-wrap items-center justify-between gap-3 px-6 py-4 text-[12px] text-[#64748B]">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-[#111827]">branchbox</span>
+            <span>· Isolated sandboxes &amp; production deployments</span>
+          </div>
+          <div className="flex items-center gap-4">
+            <Link href="/dashboard" className="hover:text-[#111827]">
+              Dashboard
+            </Link>
+            <a
+              href={getSupportMailtoHref("BranchBox Support")}
+              className="inline-flex items-center gap-1.5 font-medium text-[#0891B2] hover:underline"
+            >
+              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{SUPPORT_EMAIL}</span>
+            </a>
+          </div>
+        </div>
+      </footer>
     </div>
   );
 }

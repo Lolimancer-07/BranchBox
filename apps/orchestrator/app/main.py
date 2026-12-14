@@ -38,6 +38,8 @@ from app.mcp_server import mcp, reset_current_mcp_principal, set_current_mcp_pri
 from app.models import User, UserApiToken, utcnow
 from app.schemas import (
     AddCompareBranchRequest,
+    AdminTestEmailRequest,
+    AdminTestEmailResponse,
     ApiTokenCreateRequest,
     ApiTokenCreateResponse,
     ApiTokenItem,
@@ -142,6 +144,7 @@ from app.services.github_auth import (
 from app.services.github_import_service import GitHubImportService
 from app.services.github_service import GitHubAPIError, GitHubValidationError, fetch_branches
 from app.services.logging_utils import configure_structured_logging, request_id_var, session_id_var
+from app.services.mailer import MailerService
 from app.services.project_service import ProjectService
 from app.services.rate_limiter import RateLimiter, extract_client_ip, rate_limit_headers
 from app.services.reaper import SandboxReaper
@@ -284,6 +287,7 @@ async def lifespan(app: FastAPI):
         project_service=project_service,
     )
     warm_pool = WarmPoolManager(settings=settings, docker_client=docker_client)
+    mailer = MailerService(settings=settings)
 
     reaper.start()
     resource_monitor.start()
@@ -310,6 +314,7 @@ async def lifespan(app: FastAPI):
     app.state.rate_limiter = rate_limiter
     app.state.auth_service = auth_service
     app.state.warm_pool = warm_pool
+    app.state.mailer = mailer
 
     try:
         yield
@@ -577,6 +582,14 @@ def get_deploy_service(request: Request) -> DeployService:
         )
         request.app.state.project_service.set_deploy_service(svc)
         request.app.state.deploy_service = svc
+    return svc
+
+
+def get_mailer(request: Request) -> MailerService:
+    svc = getattr(request.app.state, "mailer", None)
+    if svc is None:
+        svc = MailerService(settings=getattr(request.app.state, "settings", settings))
+        request.app.state.mailer = svc
     return svc
 
 
@@ -1211,6 +1224,50 @@ async def prewarm_system_cache(
         )
     warm_pool: WarmPoolManager = request.app.state.warm_pool
     return await warm_pool.run_prewarm(orchestrator=orchestrator)
+
+
+@app.post("/api/admin/test-email", response_model=AdminTestEmailResponse)
+async def send_admin_test_email(
+    request: Request,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    payload: AdminTestEmailRequest | None = Body(default=None),
+    mailer: MailerService = Depends(get_mailer),
+) -> AdminTestEmailResponse:
+    if not principal.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin email test is restricted to admins.",
+        )
+    active_settings = getattr(request.app.state, "settings", settings)
+    body = payload or AdminTestEmailRequest()
+    recipient = (body.to or active_settings.admin_email or "").strip()
+    subject = (body.subject or "").strip() or f"BranchBox SMTP Verification ({active_settings.base_domain})"
+    text_body = (body.message or "").strip() or (
+        f"BranchBox SMTP test message sent by {principal.user_id}.\n"
+        f"Host: {active_settings.base_domain}\n"
+        f"Reply-To: {active_settings.support_email}\n"
+    )
+    try:
+        result = await mailer.send_user_email(
+            to_email=recipient,
+            subject=subject,
+            text_body=text_body,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if result.error:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=result.error)
+
+    return AdminTestEmailResponse(
+        ok=result.ok,
+        sent=result.sent,
+        skipped=result.skipped,
+        to=result.to,
+        from_email=result.from_email,
+        reply_to=result.reply_to,
+        detail=result.detail,
+    )
 
 
 @app.post("/api/repos/branches", response_model=BranchesResponse)

@@ -286,6 +286,8 @@ describe("Track 2 Phase 4 UI & Workspace Flows", () => {
     fireEvent.click(screen.getByRole("button", { name: /account menu for @octocat/i }));
 
     expect(screen.getByRole("menuitem", { name: /my projects/i })).toBeTruthy();
+    const supportLink = screen.getByRole("menuitem", { name: /support/i });
+    expect(supportLink.getAttribute("href")).toContain("mailto:sibani@branchbox.tech");
     const signOutBtn = screen.getByRole("menuitem", { name: /sign out/i });
     fireEvent.click(signOutBtn);
 

@@ -615,6 +615,24 @@ class PrewarmResponse(BaseModel):
     details: list[str] = Field(default_factory=list)
 
 
+class AdminTestEmailRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    to: str | None = Field(default=None, max_length=320)
+    subject: str | None = Field(default=None, max_length=200)
+    message: str | None = Field(default=None, max_length=2000)
+
+
+class AdminTestEmailResponse(BaseModel):
+    ok: bool = True
+    sent: bool = False
+    skipped: bool = False
+    to: str
+    from_email: str
+    reply_to: str | None = None
+    detail: str
+
+
 class SessionServicesResponse(BaseModel):
     session_id: str
     status: BranchStatus

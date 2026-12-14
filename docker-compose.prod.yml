@@ -564,6 +564,15 @@ services:
       TENANT_REDIS_PORT: 6379
       TENANT_NETWORK_NAME: bb-tenants
       TENANT_PG_CONNECTION_LIMIT: ${TENANT_PG_CONNECTION_LIMIT:-15}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_SECURE: ${SMTP_SECURE:-true}
+      SMTP_USER: ${SMTP_USER:-rishi@branchbox.tech}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-BranchBox}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-rishi@branchbox.tech}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-rishi@branchbox.tech}
+      SUPPORT_EMAIL: ${SUPPORT_EMAIL:-sibani@branchbox.tech}
     volumes:
       - sandbox-work:/tmp/branchbox-sandboxes
       - snapshot-data:/data
@@ -604,6 +613,7 @@ services:
       dockerfile: Dockerfile.prod
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+        NEXT_PUBLIC_SUPPORT_EMAIL: ${NEXT_PUBLIC_SUPPORT_EMAIL:-sibani@branchbox.tech}
     container_name: branchbox-web
     restart: unless-stopped
     logging: *default-logging
@@ -616,6 +626,7 @@ services:
     environment:
       NODE_ENV: production
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+      NEXT_PUBLIC_SUPPORT_EMAIL: ${NEXT_PUBLIC_SUPPORT_EMAIL:-sibani@branchbox.tech}
       ORCHESTRATOR_INTERNAL_URL: ${ORCHESTRATOR_INTERNAL_URL:-http://orchestrator:8000}
       NODE_OPTIONS: ${WEB_NODE_OPTIONS:---max-old-space-size=512}
     networks:

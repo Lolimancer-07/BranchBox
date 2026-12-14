@@ -7,12 +7,15 @@ import {
   FolderGit2,
   Github,
   KeyRound,
+  LifeBuoy,
   LogOut,
+  Mail,
   ShieldCheck,
 } from "lucide-react";
 
 import type { AuthConfigResponse, AuthUserResponse } from "./types";
 import { getGitHubLoginUrl, isGitHubAccountUser } from "../lib/projects-client";
+import { getSupportMailtoHref, SUPPORT_EMAIL } from "../lib/support";
 import McpConnectModal from "./McpConnectModal";
 
 interface AccountMenuProps {
@@ -111,6 +114,16 @@ export default function AccountMenu({
             <Github className="h-3.5 w-3.5 shrink-0" />
             <span>GitHub OAuth Off</span>
           </span>
+        )}
+        {isAdminOrPasscode && (
+          <a
+            href={getSupportMailtoHref("BranchBox Support")}
+            className="hidden sm:inline-flex items-center gap-1 rounded-md border border-[#E5E7EB] bg-white px-2 py-1 text-xs font-medium text-[#64748B] hover:border-[#0891B2] hover:text-[#0891B2] transition-colors"
+            title={`Contact support (${SUPPORT_EMAIL})`}
+          >
+            <Mail className="h-3.5 w-3.5" />
+            <span>Support</span>
+          </a>
         )}
         {isAdminOrPasscode && onLogout && (
           <button
@@ -254,6 +267,15 @@ export default function AccountMenu({
                 <KeyRound className="h-3.5 w-3.5 text-[#0891B2]" />
                 <span>Connect AI Agent (MCP)</span>
               </button>
+              <a
+                href={getSupportMailtoHref("BranchBox Support")}
+                role="menuitem"
+                onClick={() => setOpen(false)}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
+              >
+                <LifeBuoy className="h-3.5 w-3.5 text-[#64748B]" />
+                <span className="truncate">Support ({SUPPORT_EMAIL})</span>
+              </a>
             </>
           )}
         </div>

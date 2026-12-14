@@ -662,6 +662,65 @@ def _detect_from_branchbox_yml(
     )
 
 
+def _resolve_python_wrapper_target(cmd: str, repo_dir: Path) -> str:
+    """Resolve a thin sys.path wrapper that otherwise imports its own module.
+
+    Only handle an explicit, literal sibling directory and a matching app
+    definition. Never import repository code during detection.
+    """
+    if not re.search(r"\b(?:gunicorn|uvicorn)\b", cmd):
+        return cmd
+    target = re.search(r"(?<![\w./])([A-Za-z_]\w*):([A-Za-z_]\w*)(?![\w.(])", cmd)
+    if target is None:
+        return cmd
+    module, app_name = target.groups()
+    try:
+        tree = ast.parse(_read_text_safe(repo_dir / f"{module}.py"))
+    except (SyntaxError, ValueError):
+        return cmd
+    if not any(isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == module
+               and any(a.name == app_name for a in n.names) for n in tree.body):
+        return cmd
+    directories = []
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if not isinstance(node, ast.Expr):
+            return cmd
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue
+        call = node.value
+        if not (isinstance(call, ast.Call) and ast.unparse(call.func) == "sys.path.insert"
+                and len(call.args) == 2 and not call.keywords
+                and isinstance(call.args[0], ast.Constant) and call.args[0].value == 0):
+            return cmd
+        join = call.args[1]
+        if not (isinstance(join, ast.Call) and ast.unparse(join.func) == "os.path.join"
+                and len(join.args) == 2 and not join.keywords
+                and ast.unparse(join.args[0]) == "os.path.dirname(__file__)"
+                and isinstance(join.args[1], ast.Constant) and isinstance(join.args[1].value, str)):
+            return cmd
+        directory = join.args[1].value
+        if not directory.isidentifier():
+            return cmd
+        directories.append(directory)
+    if len(directories) != 1:
+        return cmd
+    candidate = repo_dir / directories[0] / f"{module}.py"
+    if not candidate.resolve().is_relative_to(repo_dir.resolve()):
+        return cmd
+    try:
+        nested = ast.parse(_read_text_safe(candidate))
+    except (SyntaxError, ValueError):
+        return cmd
+    if not any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == app_name for t in n.targets)
+               and isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)
+               and n.value.func.id in {"Flask", "Quart", "FastAPI", "Starlette"} for n in nested.body):
+        return cmd
+    replacement = f"{directories[0]}.{module}:{app_name}"
+    return cmd[:target.start()] + replacement + cmd[target.end():]
+
+
 def _detect_from_procfile(
     procfile_path: Path,
     repo_dir: Path,
@@ -686,6 +745,7 @@ def _detect_from_procfile(
     services: list[ServiceSpec] = []
 
     for raw_name, cmd in entries:
+        cmd = _resolve_python_wrapper_target(cmd, repo_dir)
         name = _sanitize_service_name(raw_name, seen_names)
         lower_name = name.lower()
         lower_cmd = cmd.lower()

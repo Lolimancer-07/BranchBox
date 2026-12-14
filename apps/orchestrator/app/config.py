@@ -354,6 +354,17 @@ class Settings(BaseSettings):
     tenant_redis_admin_password: str = Field(default="", alias="TENANT_REDIS_ADMIN_PASSWORD")
     tenant_network_name: str = Field(default="bb-tenants", alias="TENANT_NETWORK_NAME")
 
+    # Transactional & Admin SMTP (Titan Mail / standard SMTP)
+    smtp_host: str = Field(default="", alias="SMTP_HOST")
+    smtp_port: int = Field(default=465, ge=1, le=65535, alias="SMTP_PORT")
+    smtp_secure: bool = Field(default=True, alias="SMTP_SECURE")
+    smtp_user: str = Field(default="", alias="SMTP_USER")
+    smtp_password: str = Field(default="", alias="SMTP_PASSWORD")
+    smtp_from_name: str = Field(default="BranchBox", alias="SMTP_FROM_NAME")
+    smtp_from_email: str = Field(default="rishi@branchbox.tech", alias="SMTP_FROM_EMAIL")
+    admin_email: str = Field(default="rishi@branchbox.tech", alias="ADMIN_EMAIL")
+    support_email: str = Field(default="sibani@branchbox.tech", alias="SUPPORT_EMAIL")
+
     # Redis (control-plane + restricted tap credentials)
     redis_url: str = Field(default="redis://redis:6379/0", alias="REDIS_URL")
     tap_redis_url: str = Field(default="", alias="TAP_REDIS_URL")

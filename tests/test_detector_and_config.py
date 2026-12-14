@@ -12,6 +12,35 @@ from app.services.security_policy import (
 )
 
 
+@pytest.mark.parametrize("server", ["gunicorn", "uvicorn"])
+def test_procfile_resolves_self_importing_python_wrapper(tmp_path: Path, server: str) -> None:
+    (tmp_path / "Procfile").write_text(f"web: {server} --workers 2 app:app\n")
+    (tmp_path / "requirements.txt").write_text(f"Flask\n{server}\n")
+    (tmp_path / "app.py").write_text(
+        "import sys\nimport os\nsys.path.insert(0, os.path.join(os.path.dirname(__file__), 'inventory_app'))\n"
+        "from app import app\n"
+    )
+    (tmp_path / "inventory_app").mkdir()
+    (tmp_path / "inventory_app/app.py").write_text("from flask import Flask\napp = Flask(__name__)\n")
+    stack = detect_stack(tmp_path)
+    assert stack.source == "procfile"
+    assert stack.services[0].cmd == f"{server} --workers 2 inventory_app.app:app"
+
+
+@pytest.mark.parametrize("wrapper", [
+    "from app import app\n",
+    "import sys\nimport os\nsys.path.insert(0, os.path.join(os.path.dirname(__file__), '../outside'))\nfrom app import app\n",
+    "import sys\nimport os\nsys.path.insert(0, os.path.join(os.path.dirname(__file__), 'inventory_app'))\nfrom app import app\napp.config['DEBUG'] = True\n",
+])
+def test_python_wrapper_recovery_preserves_ambiguous_or_custom_entrypoints(tmp_path: Path, wrapper: str) -> None:
+    from app.services.detector import _resolve_python_wrapper_target
+
+    (tmp_path / "app.py").write_text(wrapper)
+    (tmp_path / "inventory_app").mkdir()
+    (tmp_path / "inventory_app/app.py").write_text("from flask import Flask\napp = Flask(__name__)\n")
+    assert _resolve_python_wrapper_target("gunicorn app:app", tmp_path) == "gunicorn app:app"
+
+
 def test_branchbox_yml_strict_schema_rejects_unknown_keys(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

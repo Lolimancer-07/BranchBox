@@ -11,6 +11,7 @@ import {
   Github,
   HardDrive,
   KeyRound,
+  LifeBuoy,
   Moon,
   Play,
   Plus,
@@ -23,6 +24,7 @@ import {
 import AccountMenu from "./AccountMenu";
 import { BrandLogo } from "./BrandLogo";
 import GitHubRepoImportPanel from "./GitHubRepoImportPanel";
+import { getSupportMailtoHref, SUPPORT_EMAIL } from "../lib/support";
 import ProjectDeploymentsModal from "./ProjectDeploymentsModal";
 import ProjectSecretsModal from "./ProjectSecretsModal";
 import { RepoForm } from "./RepoForm";
@@ -291,6 +293,14 @@ export default function ProjectsDashboard({
           </div>
 
           <div className="flex items-center gap-2">
+            <a
+              href={getSupportMailtoHref("BranchBox Workspace Help")}
+              title={`Email support (${SUPPORT_EMAIL})`}
+              className="hidden sm:inline-flex h-7 items-center gap-1 rounded-md border border-[#E5E7EB] bg-white px-2.5 text-xs font-medium text-[#64748B] hover:border-[#0891B2] hover:text-[#0891B2] transition-colors"
+            >
+              <LifeBuoy className="h-3.5 w-3.5" />
+              <span>Help</span>
+            </a>
             <Link
               href="/"
               className="hidden sm:inline-flex h-7 items-center rounded-md border border-[#E5E7EB] bg-white px-2.5 text-xs font-medium text-[#64748B] hover:text-[#111827] transition-colors"
