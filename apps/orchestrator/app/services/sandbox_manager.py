@@ -1679,7 +1679,7 @@ class SandboxManager:
                         fh.write(chunk)
                 with tarfile.open(tmp_tar, "r:*") as tf:
                     for member in tf.getmembers():
-                        if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                        if member.islnk() or not (member.isfile() or member.isdir() or member.issym()):
                             continue
                         raw_parts = [p for p in Path(member.name).parts if p not in {"", "."}]
                         if raw_parts and raw_parts[0] == "workspace":
@@ -1692,8 +1692,26 @@ class SandboxManager:
                             continue
                         if raw_parts[-1] in _DEPLOY_ARCHIVE_SKIP_FILES or raw_parts[-1].startswith(".env.") and raw_parts[-1] not in {".env.example", ".env.sample", ".env.template"}:
                             continue
-                        target = (dest_root / Path(*raw_parts)).resolve()
+                        raw_target = dest_root / Path(*raw_parts)
+                        target = raw_target.resolve(strict=False)
                         if not target.is_relative_to(dest_root) or target == dest_root:
+                            continue
+                        if member.issym():
+                            linkname = (member.linkname or "").strip()
+                            if not linkname or "\\" in linkname or ":" in linkname:
+                                continue
+                            link_path = Path(linkname)
+                            if link_path.is_absolute():
+                                continue
+                            resolved_link = (raw_target.parent / link_path).resolve(strict=False)
+                            if not resolved_link.is_relative_to(dest_root) or resolved_link == dest_root:
+                                continue
+                            if raw_target.exists() or raw_target.is_symlink():
+                                continue
+                            raw_target.parent.mkdir(parents=True, exist_ok=True)
+                            raw_target.symlink_to(linkname)
+                            continue
+                        if raw_target.is_symlink():
                             continue
                         if member.isdir():
                             target.mkdir(parents=True, exist_ok=True)
@@ -1745,6 +1763,8 @@ class SandboxManager:
             run_env.setdefault("PORT", str(primary_port))
         run_env["BRANCHBOX_PRODUCTION"] = "1"
         run_env["NODE_ENV"] = "production"
+        if stack.use_workspace_copy:
+            run_env["BRANCHBOX_WORKSPACE_COPY"] = "1"
         apply_runtime_resource_env(run_env, stack, mem_limit_bytes)
 
         tmpfs_mounts = self._build_runtime_tmpfs(stack, is_persistent=False)
@@ -2308,6 +2328,8 @@ class SandboxManager:
         }
         if not is_worker:
             app_env["PORT"] = str(app_port)
+        if stack.use_workspace_copy:
+            app_env["BRANCHBOX_WORKSPACE_COPY"] = "1"
         apply_runtime_resource_env(app_env, stack, mem_bytes)
         if data_volume_name and "DATABASE_URL" not in app_env:
             app_env["DATABASE_URL"] = "file:/data/app.db"

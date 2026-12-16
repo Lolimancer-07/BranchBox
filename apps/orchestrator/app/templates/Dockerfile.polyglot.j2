@@ -332,6 +332,9 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     pnpm_config_manage_package_manager_versions=false \
     npm_config_manage_package_manager_versions=false
 
+{% if stack.use_workspace_copy %}
+ENV BRANCHBOX_WORKSPACE_COPY=1
+{% endif %}
 LABEL branchbox.mode="polyglot_supervisor"
 {% if unify_workspace %}
 RUN rm -rf /opt/branchbox-app && mv /app /opt/branchbox-app && ln -s /workspace /app && mkdir -p /workspace
