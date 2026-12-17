@@ -71,6 +71,10 @@ async def _seed_user_with_project(
     project_id: str,
     project_slug: str,
     access_token: str = "ghu_valid_tok",
+    runtime: str = "node20",
+    build_command: str | None = None,
+    start_command: str | None = "npm start",
+    output_directory: str | None = None,
 ) -> dict[str, str]:
     now = datetime.now(UTC)
     async with app.state.db.session() as s:
@@ -99,6 +103,12 @@ async def _seed_user_with_project(
                         workspace_volume_name=f"branchbox-ws-{project_id}",
                         workspace_status="stopped",
                         last_active_at=now,
+                        deploy_mode="manual",
+                        runtime=runtime,
+                        build_command=build_command,
+                        start_command=start_command,
+                        output_directory=output_directory,
+                        app_port=80 if runtime == "static" else 3000,
                         created_at=now,
                     )
                 )
@@ -479,6 +489,10 @@ def test_sprint2_static_hosting_export_cutover_rollback_and_delete(
             username="staticuser",
             project_id="proj-static-1",
             project_slug="vite-docs",
+            runtime="static",
+            build_command="npm run build",
+            start_command=None,
+            output_directory="dist",
         )
     )
     assert tc.get("/api/projects/proj-static-1/deployments").status_code == 200
@@ -665,7 +679,7 @@ def test_sprint2_sqlite_auto_data_volume_and_docker_proxy_bb_data(
     monkeypatch.setattr(orchestrator, "build_production_image", fake_build_prod)
     monkeypatch.setattr("app.services.deploy_service.wait_for_deploy_ready", fake_wait_ready)
 
-    resp = tc.post("/api/projects/proj-sql-1/deploy", headers=hdrs, json={})
+    resp = tc.post("/api/projects/proj-sql-1/deploy", headers=hdrs, json={"enable_data_volume": True})
     assert resp.status_code == 201, resp.text
     dep = resp.json()
     assert dep["service_type"] == "web"
@@ -770,6 +784,8 @@ def test_sprint2_worker_mode_isolation_and_stability_probe(
             username="wrkuser",
             project_id="proj-wrk-1",
             project_slug="discord-bot",
+            runtime="python312",
+            start_command="python bot.py",
         )
     )
     assert tc.get("/api/projects/proj-wrk-1/deployments").status_code == 200
@@ -787,7 +803,7 @@ def test_sprint2_worker_mode_isolation_and_stability_probe(
     monkeypatch.setattr(deploy_svc, "_stage_project_source", fake_stage)
     monkeypatch.setattr(orchestrator, "build_production_image", fake_build_prod)
 
-    resp = tc.post("/api/projects/proj-wrk-1/deploy", headers=hdrs, json={})
+    resp = tc.post("/api/projects/proj-wrk-1/deploy", headers=hdrs, json={"service_type": "worker", "runtime": "python312", "install_command": "pip install -r requirements.txt", "start_command": "python bot.py"})
     assert resp.status_code == 201, resp.text
     dep = resp.json()
     assert dep["service_type"] == "worker"
@@ -1056,6 +1072,10 @@ def test_static_tree_group_permissions_and_fallback_to_container_server(
             username="stfbuser",
             project_id="proj-static-fb",
             project_slug="ssr-fallback",
+            runtime="static",
+            build_command="npm run build",
+            start_command="vite preview --host 0.0.0.0 --port $PORT",
+            output_directory="dist",
         )
     )
     assert tc.get("/api/projects/proj-static-fb/deployments", headers=headers_dict(hdrs) if False else hdrs).status_code == 200
@@ -1111,7 +1131,17 @@ def test_static_tree_group_permissions_and_fallback_to_container_server(
     monkeypatch.setattr("app.services.deploy_service.wait_for_deploy_ready", fake_wait_ready)
     monkeypatch.setattr("app.services.deploy_service.verify_live_public_http", fake_verify_http)
 
-    r = tc.post("/api/projects/proj-static-fb/deploy", headers=hdrs, json={"service_type": "static"})
+    r = tc.post(
+        "/api/projects/proj-static-fb/deploy",
+        headers=hdrs,
+        json={
+            "service_type": "static",
+            "runtime": "static",
+            "build_command": "npm run build",
+            "start_command": "vite preview --host 0.0.0.0 --port $PORT",
+            "output_directory": "dist",
+        },
+    )
     assert r.status_code == 201, r.text
     payload = r.json()
     assert payload["status"] == "live"

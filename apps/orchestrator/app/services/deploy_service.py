@@ -53,33 +53,43 @@ from app.schemas import (
     DeploymentRollbackRequest,
     DeploymentStatus,
     DeploymentUpdateRequest,
+    DeployMode,
     DeployProjectRequest,
     DetectedStack,
     DiagnosticDetail,
     GitHubWebhookResponse,
+    HostingMode,
+    ManualRuntime,
     ProjectDeploymentsResponse,
     ProjectServiceInput,
     ProjectServiceResponse,
     ServiceType,
     SessionOverrides,
+    SourceMode,
     SubdomainCheckResponse,
     validate_env_mapping,
     validate_safe_route_prefix,
 )
 from app.services.auth_service import AuthPrincipal, enforce_resource_owner
 from app.services.builder import copy_static_tree
-from app.services.detector import detect_stack
 from app.services.diagnostics import classify_failure
 from app.services.domain_service import DnsLookupFn, lookup_dns_records, validate_custom_domain
 from app.services.env_hydrator import hydrate_env_file, mask_secrets
 from app.services.github_service import resolve_clone_source, validate_branch_name
 from app.services.health_prober import (
     DeployStartupError,
+    check_tcp_port,
+    discover_listening_ports_in_container,
     verify_live_public_http,
     wait_for_deploy_ready,
     wait_for_worker_stable,
 )
+from app.services.manual_builder import (
+    build_manual_detected_stack,
+    validate_manual_deploy_config,
+)
 from app.services.migrations import detect_staged_release_command
+from app.services.preflight_scanner import detect_sqlite_usage
 from app.services.project_service import ProjectService
 from app.services.repo_cache import fast_clone_with_mirror_cache
 from app.services.sandbox_manager import SandboxManager, SandboxStartupError
@@ -1020,6 +1030,50 @@ class DeployService:
             raw_services = list(getattr(project, "services", []) or [])
             raw_services.sort(key=lambda s: (s.sort_order or 0, s.created_at or utcnow()))
             proj_services = [self._service_to_response(s) for s in raw_services]
+        eff_deploy_mode: DeployMode = "manual"
+        raw_runtime = str(
+            getattr(dep, "runtime", None)
+            or (getattr(project, "runtime", None) if project is not None else None)
+            or "node20"
+        )
+        eff_runtime: ManualRuntime = (
+            raw_runtime  # type: ignore[assignment]
+            if raw_runtime in {"node20", "python312", "polyglot", "static", "dockerfile"}
+            else "node20"
+        )
+        eff_df_path = getattr(dep, "dockerfile_path", None)
+        if eff_df_path is None and project is not None:
+            eff_df_path = getattr(project, "dockerfile_path", "Dockerfile")
+        eff_app_port = int(
+            getattr(dep, "app_port", None)
+            or (getattr(project, "app_port", None) if project is not None else None)
+            or 3000
+        )
+        eff_hc_path = str(
+            getattr(dep, "healthcheck_path", None)
+            or (getattr(project, "healthcheck_path", None) if project is not None else None)
+            or "/"
+        )
+        raw_source_mode = str(
+            getattr(dep, "source_mode", None)
+            or (getattr(project, "source_mode", None) if project is not None else None)
+            or "git"
+        )
+        eff_source_mode: SourceMode = "workspace" if raw_source_mode == "workspace" else "git"
+        raw_hosting_mode = str(
+            getattr(dep, "hosting_mode", None)
+            or (getattr(project, "hosting_mode", None) if project is not None else None)
+            or ("scale_to_zero" if dep.scale_to_zero else "always_on")
+        )
+        eff_hosting_mode: HostingMode = "always_on" if raw_hosting_mode == "always_on" else "scale_to_zero"
+        eff_idle_mins = max(
+            1,
+            int(
+                getattr(dep, "idle_sleep_minutes", None)
+                or (getattr(project, "idle_sleep_minutes", None) if project is not None else None)
+                or max(1, round((dep.idle_timeout_seconds or 900) / 60))
+            ),
+        )
         return DeploymentResponse(
             id=dep.id,
             project_id=dep.project_id,
@@ -1037,7 +1091,7 @@ class DeployService:
             data_volume_name=dep.data_volume_name,
             detected_port=dep.detected_port,
             last_error=dep.last_error,
-            auto_deploy=bool(dep.auto_deploy),
+            auto_deploy=False,
             branch=dep.branch,
             root_dir=dep.root_dir or ".",
             framework_preset=dep.framework_preset,
@@ -1046,6 +1100,14 @@ class DeployService:
             start_cmd=dep.start_cmd,
             output_dir=dep.output_dir,
             release_command=dep.release_command,
+            deploy_mode="manual",
+            runtime=eff_runtime,
+            dockerfile_path=eff_df_path,
+            app_port=eff_app_port,
+            healthcheck_path=eff_hc_path,
+            source_mode=eff_source_mode,
+            hosting_mode=eff_hosting_mode,
+            idle_sleep_minutes=eff_idle_mins,
             managed_pg_enabled=bool(getattr(project, "managed_pg_enabled", False)) if project is not None else False,
             managed_redis_enabled=bool(getattr(project, "managed_redis_enabled", False)) if project is not None else False,
             services=proj_services,
@@ -1190,8 +1252,15 @@ class DeployService:
             if deploy_log_cb is not None:
                 await deploy_log_cb(line)
 
+        deploy_source_mode = (
+            getattr(project, "_deploy_source_mode", None)
+            or getattr(project, "source_mode", None)
+            or "workspace"
+        )
+        prefer_workspace = (project.source_type == "upload") or (deploy_source_mode == "workspace")
         if (
-            project.active_session_id
+            prefer_workspace
+            and project.active_session_id
             and not getattr(project, "_deploy_from_git", False)
             and project.workspace_status == "running"
             and target_branch == project.default_branch
@@ -1240,6 +1309,39 @@ class DeployService:
                 enabled=self.settings.git_mirror_cache_enabled,
                 timeout_seconds=self.settings.clone_timeout_seconds,
             )
+            requested_sha = str(getattr(project, "_deploy_commit_sha", "") or "").strip()
+            if requested_sha and re.fullmatch(r"[0-9a-fA-F]{4,64}", requested_sha) and (staging_dir / ".git").exists():
+                chk = await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "-C", str(staging_dir), "checkout", "--detach", requested_sha],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if chk.returncode != 0:
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        ["git", "-C", str(staging_dir), "fetch", "--depth=1", "origin", requested_sha],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        ["git", "-C", str(staging_dir), "checkout", "--detach", "FETCH_HEAD"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                rev = await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "-C", str(staging_dir), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if rev.returncode == 0 and rev.stdout.strip():
+                    sha = rev.stdout.strip()
             return sha[:16] if sha else None
 
         raise HTTPException(
@@ -1396,8 +1498,11 @@ class DeployService:
         domain: str,
         paths: list[str] | None = None,
         secret_values: list[str] | tuple[str, ...] = (),
+        app_container_id: str | None = None,
+        tap_container_name: str | None = None,
+        app_port: int | None = None,
     ) -> None:
-        """Verify live routed URL returns HTTP 2xx/3xx (or non-gateway on secondary paths) before marking Live."""
+        """Verify live routed URL returns HTTP 2xx/3xx (or TCP fallback on 401/404) before marking Live."""
         check_paths = paths or ["/"]
         await self._emit_release_event(
             release_id,
@@ -1405,6 +1510,27 @@ class DeployService:
             stage="verifying",
             secret_values=secret_values,
         )
+
+        async def _tcp_check() -> bool:
+            if app_container_id:
+                try:
+                    disc = await asyncio.to_thread(
+                        discover_listening_ports_in_container,
+                        self.docker,
+                        app_container_id,
+                        preferred_ports=[app_port] if app_port else None,
+                    )
+                    if disc.exec_supported:
+                        if app_port and app_port in disc.reachable_ports:
+                            return True
+                        if not app_port and disc.reachable_ports:
+                            return True
+                except Exception:
+                    pass
+            if tap_container_name:
+                return await check_tcp_port(tap_container_name, 8081)
+            return False
+
         for idx, check_path in enumerate(check_paths):
             ok, status_code, msg = await verify_live_public_http(
                 traefik_proxy_url=self.settings.traefik_proxy_url,
@@ -1412,6 +1538,9 @@ class DeployService:
                 timeout_seconds=self.settings.deploy_public_verify_timeout_seconds,
                 path=check_path,
                 allow_4xx_non_gateway=(idx > 0 or check_path != "/"),
+                tcp_fallback_host=tap_container_name,
+                tcp_fallback_port=8081 if tap_container_name else None,
+                tcp_fallback_check=_tcp_check if (app_container_id or tap_container_name) else None,
             )
             if not ok:
                 raise DeployStartupError(
@@ -1781,6 +1910,9 @@ class DeployService:
                     domain=domain,
                     paths=[health_path or "/"],
                     secret_values=tuple(env_vars.values()),
+                    app_container_id=app_cid,
+                    tap_container_name=tap_cname,
+                    app_port=resolved_port,
                 )
         except Exception as exc:
             if route_written:
@@ -1996,17 +2128,29 @@ class DeployService:
             )
             await self._flush_release_logs_to_db(release_id, stage="cloning")
 
-            # Attach branch/log callback cleanly without altering the 3-arg _stage_project_source signature
+            # Attach branch/commit/log callback cleanly without altering the 3-arg _stage_project_source signature
+            dep_source_mode = (
+                getattr(dep, "source_mode", None)
+                or getattr(project, "source_mode", None)
+                or ("workspace" if project.source_type == "upload" else "git")
+            )
             setattr(project, "_deploy_target_branch", target_branch)
-            setattr(project, "_deploy_from_git", release.trigger_type == "webhook")
+            setattr(project, "_deploy_commit_sha", release.commit_sha)
+            setattr(project, "_deploy_from_git", dep_source_mode == "git" and project.source_type == "git")
+            setattr(project, "_deploy_source_mode", dep_source_mode)
             setattr(project, "_deploy_log_cb", _build_log)
             try:
                 commit_sha = await self._stage_project_source(project, src_dir, log_lines)
             finally:
-                if hasattr(project, "_deploy_target_branch"):
-                    delattr(project, "_deploy_target_branch")
-                if hasattr(project, "_deploy_log_cb"):
-                    delattr(project, "_deploy_log_cb")
+                for attr_name in (
+                    "_deploy_target_branch",
+                    "_deploy_commit_sha",
+                    "_deploy_from_git",
+                    "_deploy_source_mode",
+                    "_deploy_log_cb",
+                ):
+                    if hasattr(project, attr_name):
+                        delattr(project, attr_name)
 
             # Ensure any log_lines pushed directly inside _stage_project_source are reflected in stream buffer
             if log_lines and len(self._release_logs.get(release_id, [])) < len(log_lines):
@@ -2042,35 +2186,12 @@ class DeployService:
                             r_row.commit_message = detected_msg
 
             current_stage = "detecting"
-            await self._emit_release_event(
-                release_id,
-                line="[branchbox] Detecting framework, root directory, and build plan...",
-                stage="detecting",
-            )
-            await self._flush_release_logs_to_db(release_id, stage="detecting")
-
             parsed_settings = ProjectService._parse_settings(project.settings_json)
             saved_overrides = (
                 SessionOverrides.model_validate(parsed_settings["overrides"])
                 if isinstance(parsed_settings.get("overrides"), dict)
                 else SessionOverrides()
             )
-            prod_overrides = self._build_deploy_overrides_from_deployment(saved_overrides, dep)
-            stack = await asyncio.to_thread(
-                detect_stack,
-                src_dir,
-                overrides=prod_overrides,
-                default_preview_mode="production",
-            )
-            if stack.preview_mode != "production" and stack.mode != "native_dockerfile":
-                stack = stack.model_copy(update={"preview_mode": "production"})
-
-            if (explicit_service_type or getattr(dep, "_explicit_service_type", False)) and dep.service_type in {"web", "static", "worker"}:
-                resolved_service_type: ServiceType = dep.service_type  # type: ignore[assignment]
-            else:
-                resolved_service_type = stack.service_type
-                if dep.start_cmd and resolved_service_type == "static":
-                    resolved_service_type = "web"
 
             # Reload fresh project + services inside lock
             async with self.db.session() as db_session:
@@ -2088,6 +2209,9 @@ class DeployService:
                 key=lambda s: (s.sort_order or 0, s.created_at or utcnow()),
             )
 
+            eff_deploy_mode = "manual"
+            use_manual_mode = len(proj_services) < 2
+
             decrypted_secrets = await self.project_service._decrypt_project_secrets(project.id)
             validated_secrets = validate_env_mapping(
                 decrypted_secrets,
@@ -2099,74 +2223,125 @@ class DeployService:
             secret_vals = [v for v in runtime_env.values() if v]
             public_env: dict[str, str] = {}
 
-            if len(proj_services) >= 2:
-                ms_plan = await self._prepare_multiservice_release_artifacts(
-                    project=project,
-                    dep=dep,
-                    release=release,
-                    proj_services=proj_services,
-                    src_dir=src_dir,
-                    target_branch=target_branch,
-                    public_env=public_env,
-                    validated_secrets=validated_secrets,
-                    explicit_data_volume=explicit_data_volume,
-                    build_log=_build_log,
+            if use_manual_mode:
+                manual_runtime: ManualRuntime = (
+                    getattr(dep, "runtime", None)
+                    or getattr(project, "runtime", "node20")
+                    or "node20"
+                )  # type: ignore[assignment]
+                manual_root = dep.root_dir or getattr(project, "root_directory", ".") or "."
+                manual_install = (
+                    dep.install_cmd
+                    if dep.install_cmd is not None
+                    else getattr(project, "install_command", None)
                 )
-                current_stage = "starting"
-                await self._flush_release_logs_to_db(release_id, stage="starting")
-                ms_result_ready = True
-            else:
+                manual_build = (
+                    dep.build_cmd
+                    if dep.build_cmd is not None
+                    else getattr(project, "build_command", None)
+                )
+                manual_start = (
+                    dep.start_cmd
+                    if dep.start_cmd is not None
+                    else getattr(project, "start_command", None)
+                )
+                manual_output = (
+                    dep.output_dir
+                    if dep.output_dir is not None
+                    else getattr(project, "output_directory", None)
+                )
+                manual_df = (
+                    getattr(dep, "dockerfile_path", None)
+                    or getattr(project, "dockerfile_path", "Dockerfile")
+                    or "Dockerfile"
+                )
+                manual_port = int(
+                    getattr(dep, "app_port", None)
+                    or getattr(project, "app_port", 3000)
+                    or 3000
+                )
+                manual_hc = str(
+                    getattr(dep, "healthcheck_path", None)
+                    or getattr(project, "healthcheck_path", "/")
+                    or "/"
+                )
+                manual_svc_type: ServiceType = (
+                    "static"
+                    if manual_runtime == "static"
+                    else (
+                        dep.service_type  # type: ignore[assignment]
+                        if explicit_service_type and dep.service_type in {"web", "worker"}
+                        else "web"
+                    )
+                )
+                await self._emit_release_event(
+                    release_id,
+                    line=(
+                        f"[branchbox] Manual deploy mode (runtime={manual_runtime}, root={manual_root}, "
+                        f"port={manual_port}); skipping auto-detection..."
+                    ),
+                    stage="detecting",
+                )
+                await self._flush_release_logs_to_db(release_id, stage="detecting")
+                stack = build_manual_detected_stack(
+                    runtime=manual_runtime,
+                    root_directory=manual_root,
+                    install_command=manual_install,
+                    build_command=manual_build,
+                    start_command=manual_start,
+                    output_directory=manual_output,
+                    dockerfile_path=manual_df,
+                    app_port=manual_port,
+                    healthcheck_path=manual_hc,
+                    service_type=manual_svc_type,
+                    preview_mode="production",
+                    strip_amd64_platform=bool(saved_overrides.strip_amd64_platform),
+                )
+                resolved_service_type = manual_svc_type
                 ms_result_ready = False
                 ms_plan = None
-
-                if resolved_service_type == "static" and not stack.static_spa_output_dir and stack.mode != "static_html":
-                    default_out = dep.output_dir or stack.output_dir or "dist"
-                    stack = stack.model_copy(
-                        update={"static_spa_output_dir": default_out, "service_type": "static"}
-                    )
-                elif resolved_service_type != stack.service_type:
-                    stack = stack.model_copy(update={"service_type": resolved_service_type})
-
                 active_data_vol = None if resolved_service_type == "static" else dep.data_volume_name
-                if (
-                    resolved_service_type != "static"
-                    and explicit_data_volume is not False
-                    and not active_data_vol
-                    and stack.uses_sqlite
-                ):
+                if explicit_data_volume is True and resolved_service_type != "static" and not active_data_vol:
                     active_data_vol = f"branchbox-data-{project.id}"
-                    await self._emit_release_event(
-                        release_id,
-                        line=f"[branchbox] SQLite detected; provisioning persistent /data volume ({active_data_vol})",
-                        stage="detecting",
-                    )
-                if active_data_vol and stack.uses_sqlite and "DATABASE_URL" not in runtime_env:
-                    sqlite_url = default_sqlite_database_url(stack)
-                    runtime_env["DATABASE_URL"] = sqlite_url
-                    await self._emit_release_event(
-                        release_id,
-                        line=f'[branchbox] Auto-injected SQLite DATABASE_URL="{sqlite_url}"',
-                        stage="detecting",
-                    )
-                secret_vals = [v for v in runtime_env.values() if v]
+                if resolved_service_type != "static" and active_data_vol and not stack.uses_sqlite:
+                    eff_src = src_dir if manual_root in {"", "."} else (src_dir / manual_root)
+                    if eff_src.is_dir():
+                        def _check_sqlite_dir() -> bool:
+                            pkg_deps: dict[str, str] = {}
+                            pkg_f = eff_src / "package.json"
+                            if pkg_f.is_file():
+                                try:
+                                    pkg_data = json.loads(pkg_f.read_text(encoding="utf-8", errors="replace"))
+                                    if isinstance(pkg_data, dict):
+                                        for sec in ("dependencies", "devDependencies"):
+                                            if isinstance(pkg_data.get(sec), dict):
+                                                pkg_deps.update({str(k): str(v) for k, v in pkg_data[sec].items()})
+                                except Exception:
+                                    pass
+                            prisma_txt = ""
+                            prisma_f = eff_src / "prisma" / "schema.prisma"
+                            if prisma_f.is_file():
+                                try:
+                                    prisma_txt = prisma_f.read_text(encoding="utf-8", errors="replace")
+                                except Exception:
+                                    prisma_txt = ""
+                            tree = [
+                                str(p.relative_to(eff_src))
+                                for p in eff_src.rglob("*")
+                                if p.is_file()
+                            ][:500]
+                            return detect_sqlite_usage(
+                                tree_paths=tree,
+                                node_deps=pkg_deps,
+                                prisma_schema_text=prisma_txt,
+                            )
 
-                single_migration_cmd: str | None = None
-                if resolved_service_type != "static":
-                    mig_dir = (
-                        src_dir
-                        if not stack.root_subdir or stack.root_subdir == "."
-                        else (src_dir / stack.root_subdir)
-                    )
-                    single_migration_cmd = (
-                        dep.release_command
-                        or (proj_services[0].release_command if proj_services else None)
-                        or await asyncio.to_thread(
-                            detect_staged_release_command,
-                            mig_dir,
-                            package_manager=getattr(stack, "node_package_manager", None),
-                        )
-                    )
-
+                        if await asyncio.to_thread(_check_sqlite_dir):
+                            stack = stack.model_copy(update={"uses_sqlite": True})
+                single_migration_cmd = (
+                    dep.release_command
+                    or (proj_services[0].release_command if proj_services else None)
+                )
                 async with self.db.session() as db_session:
                     async with db_session.begin():
                         d_row = (
@@ -2184,86 +2359,60 @@ class DeployService:
                 current_stage = "building"
                 await self._emit_release_event(
                     release_id,
-                    line=(
-                        f"[static-host] Building static site release v{release.version} ({target_branch})..."
-                        if resolved_service_type == "static"
-                        else f"[branchbox] Detected mode={stack.mode} (root={stack.root_subdir}). Starting production build..."
-                    ),
+                    line=f"[manual:{manual_runtime}] Starting deterministic build for release v{release.version} ({target_branch})...",
                     stage="building",
                 )
                 await self._flush_release_logs_to_db(release_id, stage="building")
 
                 clean_proj_cache_id = re.sub(r"[^a-zA-Z0-9._-]", "-", project.id).strip(".-")[:48]
                 build_started = time.perf_counter()
-                static_release_dir: Path | None = None
-                if resolved_service_type == "static":
-                    static_release_dir = self._static_project_dir(project.id) / release_id
-                    static_fallback_reason: str | None = None
-                    try:
-                        built_stack = await self.orchestrator.build_static_bundle(
-                            clone_dir=src_dir,
-                            dest_dir=static_release_dir,
-                            stack=stack,
-                            build_log=_build_log,
-                            sys_log=_build_log,
-                            cache_registry=self.settings.build_cache_registry.strip(),
-                            cache_key=clean_proj_cache_id or f"static-{project.id}",
-                            project_cache_id=clean_proj_cache_id,
-                            build_secrets=validated_secrets,
-                        )
-                        if isinstance(built_stack, DetectedStack):
-                            stack = built_stack
-                        if not (static_release_dir / "index.html").is_file():
-                            static_fallback_reason = "Static export did not produce index.html"
-                    except Exception as static_exc:
-                        if stack.mode == "static_html":
-                            raise
-                        static_fallback_reason = str(static_exc) or "Static export failed"
-
-                    if static_fallback_reason is not None and stack.mode != "static_html":
-                        shutil.rmtree(static_release_dir, ignore_errors=True)
-                        static_release_dir = None
-                        resolved_service_type = "web"
-                        stack = stack.model_copy(update={"service_type": "web", "static_spa_output_dir": None})
-                        await self._emit_release_event(
-                            release_id,
-                            line=f"[static-host] {static_fallback_reason}; falling back to container server (web)...",
-                            stage="building",
-                        )
-                        if explicit_data_volume is not False and not active_data_vol and stack.uses_sqlite:
-                            active_data_vol = f"branchbox-data-{project.id}"
-                        if active_data_vol and stack.uses_sqlite and "DATABASE_URL" not in runtime_env:
-                            runtime_env["DATABASE_URL"] = default_sqlite_database_url(stack)
-                            secret_vals = [v for v in runtime_env.values() if v]
-                        if single_migration_cmd is None:
-                            mig_dir = (
-                                src_dir
-                                if not stack.root_subdir or stack.root_subdir == "."
-                                else (src_dir / stack.root_subdir)
-                            )
-                            single_migration_cmd = (
-                                dep.release_command
-                                or (proj_services[0].release_command if proj_services else None)
-                                or await asyncio.to_thread(
-                                    detect_staged_release_command,
-                                    mig_dir,
-                                    package_manager=getattr(stack, "node_package_manager", None),
-                                )
-                            )
-                        async with self.db.session() as db_session:
-                            async with db_session.begin():
-                                d_row = (
-                                    await db_session.execute(select(Deployment).where(Deployment.id == dep.id))
-                                ).scalar_one()
-                                d_row.service_type = "web"
-                                d_row.data_volume_name = active_data_vol
-                                dep.service_type = "web"
-                                dep.data_volume_name = active_data_vol
-                    elif static_fallback_reason is not None:
-                        raise DeployStartupError(static_fallback_reason)
-
+                static_release_dir: Path | None = (
+                    self._static_project_dir(project.id) / release_id
+                    if resolved_service_type == "static"
+                    else None
+                )
+                if resolved_service_type == "static" and static_release_dir is not None:
+                    static_ret = await self.orchestrator.build_static_bundle(
+                        clone_dir=src_dir,
+                        dest_dir=static_release_dir,
+                        stack=stack,
+                        build_log=_build_log,
+                        sys_log=_build_log,
+                        cache_registry=self.settings.build_cache_registry.strip(),
+                        cache_key=clean_proj_cache_id or f"deploy-{project.id}",
+                        project_cache_id=clean_proj_cache_id,
+                        build_secrets=validated_secrets,
+                    )
+                    if isinstance(static_ret, DetectedStack):
+                        stack = static_ret
+                    if not (static_release_dir / "index.html").is_file():
+                        if manual_start and manual_start.strip():
+                            shutil.rmtree(static_release_dir, ignore_errors=True)
+                            static_release_dir = None
+                            resolved_service_type = "web"
+                            stack = build_manual_detected_stack(
+                                runtime="node20",
+                                root_directory=manual_root,
+                                install_command=manual_install,
+                                build_command=manual_build,
+                                start_command=manual_start,
+                                app_port=manual_port or 3000,
+                                healthcheck_path=manual_hc,
+                                service_type="web",
+                                preview_mode="production",
+                                strip_amd64_platform=bool(saved_overrides.strip_amd64_platform),
+                            ).model_copy(update={"static_spa_output_dir": None, "output_dir": None})
+                            async with self.db.session() as db_session:
+                                async with db_session.begin():
+                                    d_row = (
+                                        await db_session.execute(select(Deployment).where(Deployment.id == dep.id))
+                                    ).scalar_one()
+                                    d_row.service_type = "web"
+                                    dep.service_type = "web"
+                        else:
+                            raise DeployStartupError("Static build did not produce index.html")
                 if resolved_service_type != "static":
-                    built_stack = await self.orchestrator.build_production_image(
+                    built_ret = await self.orchestrator.build_production_image(
                         clone_dir=src_dir,
                         img_name=image_ref,
                         stack=stack,
@@ -2277,8 +2426,41 @@ class DeployService:
                         export_cache_mode="max",
                         build_secrets=validated_secrets,
                     )
-                    if isinstance(built_stack, DetectedStack):
-                        stack = built_stack
+                    if isinstance(built_ret, DetectedStack):
+                        stack = built_ret
+                    static_release_dir = None
+            else:
+                # Multi-service projects build deterministically from saved service configs (zero auto-detection).
+                resolved_service_type = (
+                    dep.service_type  # type: ignore[assignment]
+                    if dep.service_type in {"web", "static", "worker"}
+                    else "web"
+                )
+                ms_plan = await self._prepare_multiservice_release_artifacts(
+                    project=project,
+                    dep=dep,
+                    release=release,
+                    proj_services=proj_services,
+                    src_dir=src_dir,
+                    target_branch=target_branch,
+                    public_env=public_env,
+                    validated_secrets=validated_secrets,
+                    explicit_data_volume=explicit_data_volume,
+                    build_log=_build_log,
+                )
+                stack = ms_plan["plans"][0]["stack"] if ms_plan["plans"] else build_manual_detected_stack(
+                    runtime="node20",
+                    start_command=dep.start_cmd or "npm start",
+                    app_port=int(getattr(dep, "app_port", 3000) or 3000),
+                )
+                current_stage = "starting"
+                await self._flush_release_logs_to_db(release_id, stage="starting")
+                ms_result_ready = True
+                active_data_vol = ms_plan["active_data_vol"]
+                single_migration_cmd = ms_plan["migration_command"]
+                static_release_dir = None
+
+            if not ms_result_ready:
                 build_duration_ms = round((time.perf_counter() - build_started) * 1000.0, 2)
 
                 async with self.db.session() as db_session:
@@ -2366,6 +2548,8 @@ class DeployService:
                     build_duration_ms=build_duration_ms,
                     log_lines=log_lines,
                 )
+            if active_data_vol and stack.uses_sqlite and "DATABASE_URL" not in runtime_env:
+                runtime_env["DATABASE_URL"] = default_sqlite_database_url(stack)
             return await self._boot_and_cutover_release(
                 project=project,
                 dep=dep,
@@ -2435,32 +2619,29 @@ class DeployService:
                 else "web"
             )
             svc_root = svc.root_dir or "."
-            svc_overrides = SessionOverrides(
-                preview_mode="production",
-                root_subdir=None if svc_root == "." else svc_root,
-                framework_preset=svc.framework_preset,
-                install_cmd=svc.install_cmd,
-                build_cmd=svc.build_cmd,
-                start_cmd=svc.start_cmd,
-                output_dir=svc.output_dir,
-                service_type=svc_type,
-            )
-            svc_stack = await asyncio.to_thread(
-                detect_stack,
-                src_dir,
-                overrides=svc_overrides,
-                default_preview_mode="production",
-            )
-            if svc_stack.preview_mode != "production" and svc_stack.mode != "native_dockerfile":
-                svc_stack = svc_stack.model_copy(update={"preview_mode": "production"})
-            if svc_type == "static" and not svc_stack.static_spa_output_dir and svc_stack.mode != "static_html":
-                svc_stack = svc_stack.model_copy(
-                    update={"static_spa_output_dir": svc.output_dir or svc_stack.output_dir or "dist", "service_type": "static"}
+            svc_port = svc.detected_port or (8080 if svc_type == "static" else 3000)
+            svc_cmd_str = (svc.start_cmd or "").lower()
+            svc_runtime: ManualRuntime = (
+                "static"
+                if svc_type == "static"
+                else (
+                    "python312"
+                    if any(tok in svc_cmd_str or tok in (svc.install_cmd or "").lower() for tok in ("python", "uvicorn", "gunicorn", "flask", "streamlit", "pip"))
+                    else "node20"
                 )
-            elif svc_stack.service_type != svc_type:
-                svc_stack = svc_stack.model_copy(update={"service_type": svc_type})
-            if svc.detected_port and svc_type == "web":
-                svc_stack = svc_stack.model_copy(update={"primary_web_port": svc.detected_port})
+            )
+            svc_stack = build_manual_detected_stack(
+                runtime=svc_runtime,
+                root_directory=svc_root,
+                install_command=svc.install_cmd,
+                build_command=svc.build_cmd,
+                start_command=svc.start_cmd or ("npm start" if svc_runtime == "node20" else "python main.py"),
+                output_directory=svc.output_dir or ("dist" if svc_runtime == "static" else None),
+                app_port=svc_port,
+                healthcheck_path="/",
+                service_type=svc_type,
+                preview_mode="production",
+            )
 
             if svc_type != "static" and svc_stack.uses_sqlite:
                 any_sqlite = True
@@ -2514,44 +2695,30 @@ class DeployService:
                     else:
                         await self._emit_release_event(
                             release_id,
-                            line=f"[static-host] [{svc.name}] Building static service ({svc_root})...",
+                            line=f"[static-host] [{svc.name}] Building manual static service ({svc_root})...",
                             stage="building",
                         )
-                        built_stack = await self.orchestrator.build_static_bundle(
+                        clean_ms_cache = re.sub(r"[^a-zA-Z0-9._-]", "-", f"{project.id}-{svc.name}").strip(".-")[:48]
+                        ms_static_ret = await self.orchestrator.build_static_bundle(
                             clone_dir=src_dir,
                             dest_dir=svc_static_dir,
                             stack=svc_stack,
                             build_log=build_log,
                             sys_log=build_log,
                             cache_registry=self.settings.build_cache_registry.strip(),
-                            cache_key=re.sub(r"[^a-zA-Z0-9._-]", "-", f"{project.id}-{svc.name}").strip(".-")[:48],
-                            project_cache_id=re.sub(r"[^a-zA-Z0-9._-]", "-", f"{project.id}-{svc.name}").strip(".-")[:48],
+                            cache_key=clean_ms_cache or f"deploy-{project.id}-{svc.name}",
+                            project_cache_id=clean_ms_cache,
                             build_secrets=validated_secrets,
                         )
-                        if isinstance(built_stack, DetectedStack):
-                            svc_stack = built_stack
+                        if isinstance(ms_static_ret, DetectedStack):
+                            svc_stack = ms_static_ret
                         svc_image_ref = f"static-host://{static_key}/{release_id}"
                     if not (svc_static_dir / "index.html").is_file():
                         static_fallback_reason = "Static export did not produce index.html"
                 except Exception as svc_static_exc:
-                    if svc_stack.mode == "static_html":
-                        raise
                     static_fallback_reason = str(svc_static_exc) or "Static export failed"
 
-                if static_fallback_reason is not None and svc_stack.mode != "static_html":
-                    shutil.rmtree(svc_static_dir, ignore_errors=True)
-                    svc_static_dir = None
-                    reused_cached = False
-                    svc_type = "web"
-                    svc_stack = svc_stack.model_copy(update={"service_type": "web", "static_spa_output_dir": None})
-                    svc_image_ref = f"branchbox-registry:5000/deploy-{project.id}-{svc.name}:v{release.version}"
-                    any_sqlite = any_sqlite or svc_stack.uses_sqlite
-                    await self._emit_release_event(
-                        release_id,
-                        line=f"[static-host] [{svc.name}] {static_fallback_reason}; falling back to web container...",
-                        stage="building",
-                    )
-                elif static_fallback_reason is not None:
+                if static_fallback_reason is not None:
                     raise DeployStartupError(static_fallback_reason)
 
             if svc_type != "static":
@@ -2582,7 +2749,7 @@ class DeployService:
                         stage="building",
                     )
                     clean_cache = re.sub(r"[^a-zA-Z0-9._-]", "-", f"{project.id}-{svc.name}").strip(".-")[:48]
-                    built_stack = await self.orchestrator.build_production_image(
+                    ms_built_ret = await self.orchestrator.build_production_image(
                         clone_dir=src_dir,
                         img_name=svc_image_ref,
                         stack=svc_stack,
@@ -2596,8 +2763,8 @@ class DeployService:
                         export_cache_mode="max",
                         build_secrets=validated_secrets,
                     )
-                    if isinstance(built_stack, DetectedStack):
-                        svc_stack = built_stack
+                    if isinstance(ms_built_ret, DetectedStack):
+                        svc_stack = ms_built_ret
 
                 if migration_image_ref is None:
                     migration_image_ref = svc_image_ref
@@ -3201,6 +3368,75 @@ class DeployService:
                     )
                 ).scalar_one()
 
+            if req.env_vars:
+                await self.project_service.upsert_secrets(
+                    project_id=project_id,
+                    principal=principal,
+                    secrets_map=(
+                        dict(req.env_vars)
+                        if isinstance(req.env_vars, dict)
+                        else {item.key: item.value for item in req.env_vars}
+                    ),
+                )
+
+            deploy_mode = "manual"
+            runtime = (
+                req.runtime
+                if req.runtime is not None
+                else (
+                    existing_dep.runtime
+                    if existing_dep is not None
+                    and getattr(existing_dep, "runtime", None) in {"node20", "python312", "polyglot", "static", "dockerfile"}
+                    else getattr(project, "runtime", "node20") or "node20"
+                )
+            )
+            source_mode: SourceMode = (
+                req.source_mode
+                if req.source_mode is not None
+                else (
+                    existing_dep.source_mode  # type: ignore[assignment]
+                    if existing_dep is not None and getattr(existing_dep, "source_mode", None) in {"git", "workspace"}
+                    else (
+                        project.source_mode  # type: ignore[assignment]
+                        if getattr(project, "source_mode", None) in {"git", "workspace"}
+                        else ("workspace" if project.source_type == "upload" else "git")
+                    )
+                )
+            )
+            hosting_mode: HostingMode = (
+                req.hosting_mode
+                if req.hosting_mode is not None
+                else (
+                    "always_on"
+                    if req.scale_to_zero is False
+                    else (
+                        "scale_to_zero"
+                        if req.scale_to_zero is True
+                        else (
+                            existing_dep.hosting_mode  # type: ignore[assignment]
+                            if existing_dep is not None and getattr(existing_dep, "hosting_mode", None) in {"scale_to_zero", "always_on"}
+                            else (
+                                project.hosting_mode  # type: ignore[assignment]
+                                if getattr(project, "hosting_mode", None) in {"scale_to_zero", "always_on"}
+                                else "scale_to_zero"
+                            )
+                        )
+                    )
+                )
+            )
+            idle_sleep_minutes = (
+                int(req.idle_sleep_minutes)
+                if req.idle_sleep_minutes is not None
+                else (
+                    max(1, round(int(req.idle_timeout_seconds) / 60))
+                    if req.idle_timeout_seconds is not None
+                    else (
+                        int(getattr(existing_dep, "idle_sleep_minutes", 0) or 0)
+                        if existing_dep is not None and getattr(existing_dep, "idle_sleep_minutes", None)
+                        else int(getattr(project, "idle_sleep_minutes", 15) or 15)
+                    )
+                )
+            )
             explicit_service_type = req.service_type is not None or (
                 existing_dep is not None and getattr(existing_dep, "service_type", None) in {"web", "static", "worker"}
             )
@@ -3215,15 +3451,23 @@ class DeployService:
                 req.service_type
                 if req.service_type is not None
                 else (
-                    existing_dep.service_type  # type: ignore[assignment]
-                    if existing_dep is not None and getattr(existing_dep, "service_type", None) in {"web", "static", "worker"}
+                    "static"
+                    if deploy_mode == "manual" and runtime == "static"
                     else (
-                        default_from_services
-                        if proj_svc_list
+                        "web"
+                        if deploy_mode == "manual" and not proj_svc_list
                         else (
-                            "static"
-                            if (req.framework_preset or "").strip().lower() in {"vite", "cra", "static"} and not req.start_cmd
-                            else "web"
+                            existing_dep.service_type  # type: ignore[assignment]
+                            if existing_dep is not None and getattr(existing_dep, "service_type", None) in {"web", "static", "worker"}
+                            else (
+                                default_from_services
+                                if proj_svc_list
+                                else (
+                                    "static"
+                                    if (req.framework_preset or "").strip().lower() in {"vite", "cra", "static"} and not (req.start_command or req.start_cmd)
+                                    else "web"
+                                )
+                            )
                         )
                     )
                 )
@@ -3231,7 +3475,7 @@ class DeployService:
             scale_to_zero = (
                 req.scale_to_zero
                 if req.scale_to_zero is not None
-                else (existing_dep.scale_to_zero if existing_dep is not None else True)
+                else (hosting_mode == "scale_to_zero")
             )
             if resolved_prelim_type in {"static", "worker"}:
                 scale_to_zero = False
@@ -3247,9 +3491,13 @@ class DeployService:
                 req.idle_timeout_seconds
                 if req.idle_timeout_seconds is not None
                 else (
-                    existing_dep.idle_timeout_seconds
-                    if existing_dep is not None
-                    else self.settings.default_idle_timeout_seconds
+                    int(idle_sleep_minutes) * 60
+                    if req.idle_sleep_minutes is not None
+                    else (
+                        existing_dep.idle_timeout_seconds
+                        if existing_dep is not None
+                        else (int(idle_sleep_minutes) * 60 or self.settings.default_idle_timeout_seconds)
+                    )
                 )
             )
             memory_mb = (
@@ -3287,10 +3535,19 @@ class DeployService:
                 if req.branch is not None and req.branch.strip()
                 else ((existing_dep.branch if existing_dep and existing_dep.branch else None) or project.default_branch)
             )
+            req_fields = req.model_fields_set
             root_dir = (
-                req.root_dir
-                if req.root_dir is not None
-                else (existing_dep.root_dir if existing_dep is not None and existing_dep.root_dir else ".")
+                req.root_directory
+                if "root_directory" in req_fields and req.root_directory is not None
+                else (
+                    req.root_dir
+                    if "root_dir" in req_fields and req.root_dir is not None
+                    else (
+                        existing_dep.root_dir
+                        if existing_dep is not None and existing_dep.root_dir
+                        else (getattr(project, "root_directory", ".") or ".")
+                    )
+                )
             )
             framework_preset = (
                 req.framework_preset.strip() or None
@@ -3298,37 +3555,112 @@ class DeployService:
                 else (existing_dep.framework_preset if existing_dep is not None else None)
             )
             install_cmd = (
-                req.install_cmd.strip() or None
-                if req.install_cmd is not None
-                else (existing_dep.install_cmd if existing_dep is not None else None)
+                req.install_command
+                if "install_command" in req_fields
+                else (
+                    req.install_cmd
+                    if "install_cmd" in req_fields
+                    else (
+                        existing_dep.install_cmd
+                        if existing_dep is not None
+                        else getattr(project, "install_command", None)
+                    )
+                )
             )
             build_cmd = (
-                req.build_cmd.strip() or None
-                if req.build_cmd is not None
-                else (existing_dep.build_cmd if existing_dep is not None else None)
+                req.build_command
+                if "build_command" in req_fields
+                else (
+                    req.build_cmd
+                    if "build_cmd" in req_fields
+                    else (
+                        existing_dep.build_cmd
+                        if existing_dep is not None
+                        else getattr(project, "build_command", None)
+                    )
+                )
             )
             start_cmd = (
-                req.start_cmd.strip() or None
-                if req.start_cmd is not None
-                else (existing_dep.start_cmd if existing_dep is not None else None)
+                req.start_command
+                if "start_command" in req_fields
+                else (
+                    req.start_cmd
+                    if "start_cmd" in req_fields
+                    else (
+                        existing_dep.start_cmd
+                        if existing_dep is not None
+                        else getattr(project, "start_command", None)
+                    )
+                )
             )
             output_dir = (
-                req.output_dir.strip() or None
-                if req.output_dir is not None
-                else (existing_dep.output_dir if existing_dep is not None else None)
+                req.output_directory
+                if "output_directory" in req_fields
+                else (
+                    req.output_dir
+                    if "output_dir" in req_fields
+                    else (
+                        existing_dep.output_dir
+                        if existing_dep is not None
+                        else getattr(project, "output_directory", None)
+                    )
+                )
+            )
+            dockerfile_path = (
+                req.dockerfile_path
+                if "dockerfile_path" in req_fields
+                else (
+                    existing_dep.dockerfile_path
+                    if existing_dep is not None and getattr(existing_dep, "dockerfile_path", None)
+                    else (getattr(project, "dockerfile_path", "Dockerfile") or "Dockerfile")
+                )
+            )
+            app_port = int(
+                req.app_port
+                if req.app_port is not None
+                else (
+                    existing_dep.app_port
+                    if existing_dep is not None and getattr(existing_dep, "app_port", None)
+                    else (getattr(project, "app_port", 3000) or 3000)
+                )
+            )
+            healthcheck_path = str(
+                req.healthcheck_path
+                if req.healthcheck_path is not None
+                else (
+                    existing_dep.healthcheck_path
+                    if existing_dep is not None and getattr(existing_dep, "healthcheck_path", None)
+                    else (getattr(project, "healthcheck_path", "/") or "/")
+                )
             )
             release_command = (
                 req.release_command.strip() or None
                 if req.release_command is not None
                 else (existing_dep.release_command if existing_dep is not None else None)
             )
-            auto_deploy = (
-                req.auto_deploy
-                if req.auto_deploy is not None
-                else (bool(existing_dep.auto_deploy) if existing_dep is not None else False)
-            )
+            auto_deploy = False
             trigger_type = (req.trigger_type or "manual").strip() or "manual"
             commit_message = req.commit_message.strip() if req.commit_message else None
+            requested_commit_sha = req.commit_sha.strip()[:64] if req.commit_sha and req.commit_sha.strip() else None
+
+            if len(proj_svc_list) < 2:
+                try:
+                    validate_manual_deploy_config(
+                        runtime=runtime,  # type: ignore[arg-type]
+                        root_directory=root_dir or ".",
+                        install_command=install_cmd,
+                        build_command=build_cmd,
+                        start_command=start_cmd,
+                        output_directory=output_dir,
+                        dockerfile_path=dockerfile_path,
+                        app_port=app_port,
+                        healthcheck_path=healthcheck_path,
+                    )
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=str(exc),
+                    ) from exc
 
             next_version = (max((r.version for r in existing_releases), default=0)) + 1
             release_id = f"rel_{secrets.token_hex(6)}"
@@ -3361,6 +3693,14 @@ class DeployService:
                             start_cmd=start_cmd,
                             output_dir=output_dir,
                             release_command=release_command,
+                            deploy_mode="manual",
+                            runtime=runtime,
+                            dockerfile_path=dockerfile_path,
+                            app_port=app_port,
+                            healthcheck_path=healthcheck_path,
+                            source_mode=source_mode,
+                            hosting_mode=hosting_mode,
+                            idle_sleep_minutes=idle_sleep_minutes,
                             created_at=now,
                             updated_at=now,
                         )
@@ -3380,7 +3720,7 @@ class DeployService:
                         dep_row.memory_limit_mb = memory_mb
                         dep_row.cpu_limit = cpu_limit
                         dep_row.data_volume_name = data_vol_name
-                        dep_row.auto_deploy = auto_deploy
+                        dep_row.auto_deploy = False
                         dep_row.branch = target_branch
                         dep_row.root_dir = root_dir or "."
                         dep_row.framework_preset = framework_preset
@@ -3389,6 +3729,14 @@ class DeployService:
                         dep_row.start_cmd = start_cmd
                         dep_row.output_dir = output_dir
                         dep_row.release_command = release_command
+                        dep_row.deploy_mode = "manual"
+                        dep_row.runtime = runtime
+                        dep_row.dockerfile_path = dockerfile_path
+                        dep_row.app_port = app_port
+                        dep_row.healthcheck_path = healthcheck_path
+                        dep_row.source_mode = source_mode
+                        dep_row.hosting_mode = hosting_mode
+                        dep_row.idle_sleep_minutes = idle_sleep_minutes
                         if not dep_row.active_release_id:
                             dep_row.status = "building"
                         dep_row.updated_at = now
@@ -3398,6 +3746,7 @@ class DeployService:
                         deployment_id=dep_row.id,
                         project_id=project.id,
                         version=next_version,
+                        commit_sha=requested_commit_sha,
                         image_ref=image_ref,
                         status="building",
                         branch=target_branch,
@@ -3408,10 +3757,24 @@ class DeployService:
                     )
                     db_session.add(rel_row)
 
-                    # Keep Project.settings_json overrides synchronized for IDE / future rebuilds
+                    # Keep Project manual fields + settings_json synchronized
                     proj_row = (
                         await db_session.execute(select(Project).where(Project.id == project.id))
                     ).scalar_one()
+                    proj_row.deploy_mode = "manual"
+                    proj_row.auto_deploy_on_push = False
+                    proj_row.runtime = runtime
+                    proj_row.root_directory = root_dir or "."
+                    proj_row.install_command = install_cmd
+                    proj_row.build_command = build_cmd
+                    proj_row.start_command = start_cmd
+                    proj_row.output_directory = output_dir
+                    proj_row.dockerfile_path = dockerfile_path
+                    proj_row.app_port = app_port
+                    proj_row.healthcheck_path = healthcheck_path
+                    proj_row.source_mode = source_mode
+                    proj_row.hosting_mode = hosting_mode
+                    proj_row.idle_sleep_minutes = idle_sleep_minutes
                     cfg = ProjectService._parse_settings(proj_row.settings_json)
                     ov_dict = cfg.get("overrides") if isinstance(cfg.get("overrides"), dict) else {}
                     if root_dir and root_dir != ".":
@@ -4119,25 +4482,89 @@ class DeployService:
                         dep_row.scale_to_zero = req.scale_to_zero
                     if req.idle_timeout_seconds is not None:
                         dep_row.idle_timeout_seconds = req.idle_timeout_seconds
-                    if req.auto_deploy is not None:
-                        dep_row.auto_deploy = req.auto_deploy
+                    req_fields = req.model_fields_set
+                    dep_row.auto_deploy = False
+                    dep_row.deploy_mode = "manual"
+                    if req.runtime is not None:
+                        dep_row.runtime = req.runtime
+                        if req.runtime == "static":
+                            dep_row.service_type = "static"
+                            dep_row.scale_to_zero = False
+                        elif dep_row.service_type == "static":
+                            dep_row.service_type = "web"
+                    if req.source_mode is not None:
+                        dep_row.source_mode = req.source_mode
+                    if req.hosting_mode is not None:
+                        dep_row.hosting_mode = req.hosting_mode
+                        if dep_row.service_type not in {"static", "worker"}:
+                            dep_row.scale_to_zero = req.hosting_mode == "scale_to_zero"
+                    if req.idle_sleep_minutes is not None:
+                        dep_row.idle_sleep_minutes = int(req.idle_sleep_minutes)
+                        dep_row.idle_timeout_seconds = int(req.idle_sleep_minutes) * 60
                     if req.branch is not None:
                         dep_row.branch = validate_branch_name(req.branch) if req.branch.strip() else None
-                    if req.root_dir is not None:
+                    if "root_directory" in req_fields:
+                        dep_row.root_dir = (req.root_directory or "").strip() or "."
+                    elif req.root_dir is not None:
                         dep_row.root_dir = req.root_dir.strip() or "."
                     if req.framework_preset is not None:
                         dep_row.framework_preset = req.framework_preset.strip() or None
-                    if req.install_cmd is not None:
-                        dep_row.install_cmd = req.install_cmd.strip() or None
-                    if req.build_cmd is not None:
-                        dep_row.build_cmd = req.build_cmd.strip() or None
-                    if req.start_cmd is not None:
-                        dep_row.start_cmd = req.start_cmd.strip() or None
-                    if req.output_dir is not None:
-                        dep_row.output_dir = req.output_dir.strip() or None
+                    if "install_command" in req_fields:
+                        dep_row.install_cmd = req.install_command
+                    elif req.install_cmd is not None:
+                        dep_row.install_cmd = req.install_cmd
+                    if "build_command" in req_fields:
+                        dep_row.build_cmd = req.build_command
+                    elif req.build_cmd is not None:
+                        dep_row.build_cmd = req.build_cmd
+                    if "start_command" in req_fields:
+                        dep_row.start_cmd = req.start_command
+                    elif req.start_cmd is not None:
+                        dep_row.start_cmd = req.start_cmd
+                    if "output_directory" in req_fields:
+                        dep_row.output_dir = req.output_directory
+                    elif req.output_dir is not None:
+                        dep_row.output_dir = req.output_dir
+                    if "dockerfile_path" in req_fields:
+                        dep_row.dockerfile_path = req.dockerfile_path
+                    if req.app_port is not None:
+                        dep_row.app_port = int(req.app_port)
+                    if req.healthcheck_path is not None:
+                        dep_row.healthcheck_path = req.healthcheck_path
                     if req.release_command is not None:
                         dep_row.release_command = req.release_command.strip() or None
                     dep_row.updated_at = utcnow()
+
+                    # Sync updated deployment config onto parent Project row
+                    proj_row = (
+                        await db_session.execute(select(Project).where(Project.id == project_id))
+                    ).scalar_one()
+                    proj_row.auto_deploy_on_push = False
+                    proj_row.deploy_mode = "manual"
+                    if req.source_mode is not None:
+                        proj_row.source_mode = dep_row.source_mode
+                    if req.hosting_mode is not None:
+                        proj_row.hosting_mode = dep_row.hosting_mode
+                    if req.idle_sleep_minutes is not None:
+                        proj_row.idle_sleep_minutes = dep_row.idle_sleep_minutes
+                    if req.runtime is not None:
+                        proj_row.runtime = dep_row.runtime
+                    if "root_directory" in req_fields or req.root_dir is not None:
+                        proj_row.root_directory = dep_row.root_dir
+                    if "install_command" in req_fields or req.install_cmd is not None:
+                        proj_row.install_command = dep_row.install_cmd
+                    if "build_command" in req_fields or req.build_cmd is not None:
+                        proj_row.build_command = dep_row.build_cmd
+                    if "start_command" in req_fields or req.start_cmd is not None:
+                        proj_row.start_command = dep_row.start_cmd
+                    if "output_directory" in req_fields or req.output_dir is not None:
+                        proj_row.output_directory = dep_row.output_dir
+                    if "dockerfile_path" in req_fields:
+                        proj_row.dockerfile_path = dep_row.dockerfile_path
+                    if req.app_port is not None:
+                        proj_row.app_port = dep_row.app_port
+                    if req.healthcheck_path is not None:
+                        proj_row.healthcheck_path = dep_row.healthcheck_path
 
             await self._sync_live_deploy_route(project_id)
             return await self._reload_deployment_response(dep.id)
@@ -4831,67 +5258,65 @@ class DeployService:
         if repo_html_url.endswith(".git"):
             repo_html_url = repo_html_url[:-4]
         head_commit = payload.get("head_commit") if isinstance(payload.get("head_commit"), dict) else {}
+        commit_sha = str(head_commit.get("id") or payload.get("after") or "").strip()[:64] or None
+        if commit_sha and set(commit_sha) == {"0"}:
+            commit_sha = None
         commit_msg = str(head_commit.get("message") or "").splitlines()[0][:400] if head_commit.get("message") else None
 
         if not repo_full_name and not repo_html_url:
             return GitHubWebhookResponse(
                 ok=True,
+                status="ignored",
                 event="push",
                 ignored_reason="Webhook payload omitted repository identifier.",
             )
 
         async with self.db.session() as db_session:
-            rows = (
-                await db_session.execute(
-                    select(Project, Deployment)
-                    .join(Deployment, Deployment.project_id == Project.id)
-                    .where(Deployment.auto_deploy.is_(True))
-                )
-            ).all()
+            async with db_session.begin():
+                rows = (
+                    await db_session.execute(
+                        select(Project, Deployment)
+                        .outerjoin(Deployment, Deployment.project_id == Project.id)
+                    )
+                ).all()
 
-        triggered_projects: list[str] = []
-        deployment_ids: list[str] = []
-        for proj, dep in rows:
-            proj_url = (proj.repo_url or "").strip().lower().rstrip("/")
-            if proj_url.endswith(".git"):
-                proj_url = proj_url[:-4]
-            matched_repo = (
-                (repo_html_url and proj_url == repo_html_url)
-                or (repo_full_name and proj_url.endswith(f"/{repo_full_name}"))
-            )
-            if not matched_repo:
-                continue
-            target_branch = (dep.branch or proj.default_branch or "main").strip()
-            if target_branch != pushed_branch:
-                continue
+                skipped_projects: list[str] = []
+                now = utcnow()
+                for proj, dep in rows:
+                    proj_url = (proj.repo_url or "").strip().lower().rstrip("/")
+                    if proj_url.endswith(".git"):
+                        proj_url = proj_url[:-4]
+                    matched_repo = (
+                        (repo_html_url and proj_url == repo_html_url)
+                        or (repo_full_name and proj_url.endswith(f"/{repo_full_name}"))
+                    )
+                    if not matched_repo:
+                        continue
+                    target_branch = ((dep.branch if dep is not None and dep.branch else None) or proj.default_branch or "main").strip()
+                    if target_branch != pushed_branch:
+                        continue
 
-            internal_principal = AuthPrincipal(
-                user_id=proj.user_id,
-                role="user",
-                scopes=("sessions", "terminal"),
-                csrf_token="",
-                auth_method="bearer",
-            )
-            dep_resp = await self.deploy_project(
-                project_id=proj.id,
-                principal=internal_principal,
-                payload=DeployProjectRequest(
-                    branch=pushed_branch,
-                    async_mode=True,
-                    commit_message=commit_msg,
-                    trigger_type="webhook",
-                ),
-            )
-            triggered_projects.append(proj.id)
-            if dep_resp.releases:
-                deployment_ids.append(dep_resp.releases[0].id)
+                    if commit_sha:
+                        proj.latest_commit_sha = commit_sha
+                    if commit_msg:
+                        proj.latest_commit_message = commit_msg
+                    proj.latest_commit_branch = pushed_branch
+                    proj.latest_commit_at = now
+                    if proj.id not in skipped_projects:
+                        skipped_projects.append(proj.id)
 
         return GitHubWebhookResponse(
             ok=True,
+            status="manual_deploy_required",
             event="push",
-            triggered_projects=triggered_projects,
-            deployment_ids=deployment_ids,
-            ignored_reason=None if triggered_projects else "No matching auto-deploy project for repository/branch.",
+            triggered_projects=[],
+            deployment_ids=[],
+            skipped_projects=skipped_projects,
+            ignored_reason=(
+                "Auto-deploy on push is disabled (manual deploy mode); recorded latest remote commit."
+                if skipped_projects
+                else "No matching project for repository/branch; manual deploy required."
+            ),
         )
 
     async def sync_deployment_health_states(self) -> int:

@@ -60,7 +60,11 @@ async def _seed_user_and_project(
                     workspace_volume_name=f"branchbox-ws-{project_id}",
                     workspace_status="sleeping",
                     last_active_at=now,
-                    settings_json=json.dumps({"overrides": {"preview_mode": "fast"}}),
+                    settings_json=json.dumps({"overrides": {"preview_mode": "production"}}),
+                    deploy_mode="manual",
+                    runtime="node20",
+                    start_command="npm start",
+                    app_port=3000,
                     created_at=now,
                 )
             )
@@ -113,7 +117,6 @@ def _patch_fast_deploy(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         return 3000
 
     monkeypatch.setattr(svc, "_stage_project_source", fake_stage_source)
-    monkeypatch.setattr(deploy_service_mod, "detect_stack", fake_detect_stack)
     monkeypatch.setattr(svc.orchestrator, "build_production_image", fake_build_prod_image)
     monkeypatch.setattr(svc.sandbox_manager, "start_deploy_release", fake_start_deploy_release)
     monkeypatch.setattr(svc.sandbox_manager, "remove_deploy_release_resources", fake_remove_resources)

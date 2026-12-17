@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -33,11 +33,20 @@ import type {
   AuthUserResponse,
   GitHubInspectEnvVarHint,
   GitHubInspectResponse,
+  ManualRuntime,
   ProjectServiceInput,
   ServiceType,
   SessionOverrides,
   SubdomainCheckResponse,
 } from "./types";
+import ManualDeployConfigForm from "./ManualDeployConfigForm";
+import {
+  createEmptyManualDraft,
+  inferManualRuntimeFromInspect,
+  manualDraftToConfig,
+  validateManualDeployDraft,
+  type ManualDeployConfigDraft,
+} from "./ManualDeployPresets";
 import {
   checkSubdomainAvailability,
   createGitProject,
@@ -104,7 +113,7 @@ const FRAMEWORK_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "python", label: "Python" },
   { value: "static", label: "Static HTML" },
   { value: "dockerfile", label: "Dockerfile" },
-  { value: "generic", label: "Auto / Generic" },
+  { value: "generic", label: "Custom / Generic" },
 ];
 
 export function parseDotEnvBlock(raw: string): Array<{ key: string; value: string }> {
@@ -190,6 +199,9 @@ export default function NewDeployConfigurator({
     useState<SubdomainCheckResponse | null>(null);
   const [checkingSubdomain, setCheckingSubdomain] = useState(false);
 
+  const [runtime, setRuntime] = useState<ManualRuntime>(() =>
+    initialInspect ? inferManualRuntimeFromInspect(initialInspect) : "node20"
+  );
   const [branch, setBranch] = useState(
     initialInspect?.branch || initialBranch || "main"
   );
@@ -203,6 +215,11 @@ export default function NewDeployConfigurator({
   const [buildCmd, setBuildCmd] = useState(initialInspect?.build_cmd || "");
   const [startCmd, setStartCmd] = useState(initialInspect?.start_cmd || "");
   const [outputDir, setOutputDir] = useState(initialInspect?.output_dir || "");
+  const [dockerfilePath, setDockerfilePath] = useState("Dockerfile");
+  const [appPort, setAppPort] = useState<number>(
+    initialInspect?.service_type === "static" ? 80 : 3000
+  );
+  const [healthcheckPath, setHealthcheckPath] = useState("/");
   const [releaseCommand, setReleaseCommand] = useState(
     initialInspect?.detected_release_command || ""
   );
@@ -223,9 +240,6 @@ export default function NewDeployConfigurator({
   );
   const [stripAmd64Platform, setStripAmd64Platform] = useState(false);
 
-  const [buildSectionOpen, setBuildSectionOpen] = useState(
-    Boolean(initialInspect?.detected_release_command)
-  );
   const [envSectionOpen, setEnvSectionOpen] = useState(
     Boolean(
       initialInspect &&
@@ -255,9 +269,70 @@ export default function NewDeployConfigurator({
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
 
   const [scaleToZero, setScaleToZero] = useState(true);
-  const [autoDeploy, setAutoDeploy] = useState(true);
   const [isDeploying, setIsDeploying] = useState(false);
+  const [isSavingOnly, setIsSavingOnly] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
+
+  const manualDraft: ManualDeployConfigDraft = useMemo(
+    () =>
+      createEmptyManualDraft({
+        runtime,
+        branch: branch || inspectData?.default_branch || "main",
+        source_mode: "git",
+        hosting_mode: scaleToZero ? "scale_to_zero" : "always_on",
+        idle_sleep_minutes: 15,
+        root_directory: rootDir || ".",
+        install_command: installCmd,
+        build_command: buildCmd,
+        start_command: startCmd,
+        output_directory: outputDir || (runtime === "static" ? "dist" : ""),
+        dockerfile_path: dockerfilePath || "Dockerfile",
+        app_port: appPort || (runtime === "static" ? 80 : 3000),
+        healthcheck_path: healthcheckPath || "/",
+      }),
+    [
+      runtime,
+      branch,
+      inspectData?.default_branch,
+      scaleToZero,
+      rootDir,
+      installCmd,
+      buildCmd,
+      startCmd,
+      outputDir,
+      dockerfilePath,
+      appPort,
+      healthcheckPath,
+    ]
+  );
+
+  const handleManualDraftChange = useCallback(
+    (next: ManualDeployConfigDraft) => {
+      setRuntime(next.runtime);
+      if (next.root_directory !== undefined) setRootDir(next.root_directory);
+      setInstallCmd(next.install_command);
+      setBuildCmd(next.build_command);
+      setStartCmd(next.start_command);
+      setOutputDir(next.output_directory);
+      setDockerfilePath(next.dockerfile_path || "Dockerfile");
+      const parsedPort = Number(next.app_port);
+      if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+        setAppPort(parsedPort);
+      }
+      setHealthcheckPath(next.healthcheck_path || "/");
+      if (next.runtime === "static") {
+        setServiceType("static");
+      } else if (serviceType === "static") {
+        setServiceType("web");
+      }
+    },
+    [serviceType]
+  );
+
+  const manualValidationError = useMemo(() => {
+    if (services.length >= 2) return null;
+    return validateManualDeployDraft(manualDraft);
+  }, [manualDraft, services.length]);
 
   const applyInspectionResult = useCallback(
     (res: GitHubInspectResponse, preserveTouchedNames: boolean) => {
@@ -266,6 +341,8 @@ export default function NewDeployConfigurator({
       setRootDir(res.root_dir);
       setFrameworkPreset(res.framework);
       setServiceType(res.service_type || "web");
+      setRuntime(inferManualRuntimeFromInspect(res));
+      setAppPort(res.service_type === "static" ? 80 : 3000);
       setEnableDataVolume(Boolean(res.uses_sqlite));
       setStripAmd64Platform(false);
       setInstallCmd(res.install_cmd);
@@ -276,9 +353,6 @@ export default function NewDeployConfigurator({
       setAttachManagedPg(Boolean(res.needs_postgres));
       setAttachManagedRedis(Boolean(res.needs_redis));
       setServices(buildEditableServices(res));
-      if (res.detected_release_command) {
-        setBuildSectionOpen(true);
-      }
 
       if (!preserveTouchedNames || !projectNameTouched) {
         setProjectName(
@@ -457,19 +531,10 @@ export default function NewDeployConfigurator({
     setPasteFeedback(`Imported ${parsed.length} variable${parsed.length === 1 ? "" : "s"}.`);
   }
 
-  async function handleDeploySubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!inspectData || isInspecting) {
-      setDeployError("Inspect a repository before deploying.");
-      return;
+  async function createConfiguredProject() {
+    if (!inspectData) {
+      throw new Error("Inspect a repository first.");
     }
-    if (subdomainCheck && !subdomainCheck.available) {
-      setDeployError(
-        subdomainCheck.reason || "Selected subdomain is unavailable."
-      );
-      return;
-    }
-
     const secrets: Record<string, string> = {};
     for (const row of envRows) {
       const k = row.key.trim();
@@ -477,13 +542,30 @@ export default function NewDeployConfigurator({
       secrets[k] = row.value;
     }
 
+    const effectiveInstall = installCmd.trim();
+    const effectiveBuild = buildCmd.trim();
+    const effectiveStart = startCmd.trim();
+    const effectiveOutput = outputDir.trim();
+    const effectiveDockerfile = dockerfilePath.trim() || "Dockerfile";
+    const effectivePort = Number.isFinite(Number(appPort)) && Number(appPort) >= 1 && Number(appPort) <= 65535
+      ? Number(appPort)
+      : 3000;
+    const effectiveHc = healthcheckPath.trim() || "/";
+
+    const manualConfig = manualDraftToConfig(manualDraft);
+
     const overrides: SessionOverrides = {
+      deploy_mode: "manual",
+      runtime,
       root_subdir: rootDir && rootDir !== "." ? rootDir : null,
       framework_preset: frameworkPreset || null,
-      install_cmd: installCmd.trim() !== inspectData.install_cmd ? installCmd.trim() || null : null,
-      build_cmd: buildCmd.trim() !== inspectData.build_cmd ? buildCmd.trim() || null : null,
-      start_cmd: startCmd.trim() !== inspectData.start_cmd ? startCmd.trim() || null : null,
-      output_dir: outputDir.trim() !== inspectData.output_dir ? outputDir.trim() || null : null,
+      install_cmd: effectiveInstall || null,
+      build_cmd: effectiveBuild || null,
+      start_cmd: effectiveStart || null,
+      output_dir: effectiveOutput || null,
+      dockerfile_path: runtime === "dockerfile" ? effectiveDockerfile : null,
+      port: effectivePort,
+      healthcheck_path: effectiveHc,
       ...(stripAmd64Platform ? { strip_amd64_platform: true } : {}),
     };
 
@@ -510,33 +592,131 @@ export default function NewDeployConfigurator({
             }))
         : [];
 
+    const project = createdProject.current
+      ? { id: createdProject.current }
+      : await createGitProject({
+          repoUrl: inspectData.html_url,
+          name: projectName.trim() || inspectData.name,
+          branch: branch || inspectData.default_branch,
+          overrides,
+          secrets,
+          autoStart: false,
+          deployImmediately: false,
+          deployMode: "manual",
+          autoDeployOnPush: false,
+          runtime,
+          rootDirectory: rootDir || ".",
+          installCommand: effectiveInstall || undefined,
+          buildCommand: effectiveBuild || undefined,
+          startCommand: effectiveStart || undefined,
+          outputDirectory: effectiveOutput || undefined,
+          dockerfilePath: effectiveDockerfile,
+          appPort: effectivePort,
+          healthcheckPath: effectiveHc,
+          sourceMode: "git",
+          hostingMode: scaleToZero ? "scale_to_zero" : "always_on",
+          idleSleepMinutes: 15,
+          manualConfig,
+          attachManagedPg,
+          attachManagedRedis,
+          services: serviceInputs,
+        });
+    createdProject.current = project.id;
+    return {
+      project,
+      overrides,
+      serviceInputs,
+      effectiveInstall,
+      effectiveBuild,
+      effectiveStart,
+      effectiveOutput,
+      effectiveDockerfile,
+      effectivePort,
+      effectiveHc,
+    };
+  }
+
+  async function handleSaveWithoutDeploying() {
+    if (!inspectData || isInspecting) {
+      setDeployError("Inspect a repository before saving.");
+      return;
+    }
+    if (manualValidationError) {
+      setDeployError(manualValidationError);
+      return;
+    }
+    setIsSavingOnly(true);
+    setDeployError(null);
+    try {
+      const { project } = await createConfiguredProject();
+      navigate(`/projects/${project.id}`);
+    } catch (err) {
+      setDeployError(
+        err instanceof Error ? err.message : "Failed to save project configuration."
+      );
+    } finally {
+      setIsSavingOnly(false);
+    }
+  }
+
+  async function handleDeploySubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!inspectData || isInspecting) {
+      setDeployError("Inspect a repository before deploying.");
+      return;
+    }
+    if (subdomainCheck && !subdomainCheck.available) {
+      setDeployError(
+        subdomainCheck.reason || "Selected subdomain is unavailable."
+      );
+      return;
+    }
+    if (manualValidationError) {
+      setDeployError(manualValidationError);
+      return;
+    }
+
     setIsDeploying(true);
     setDeployError(null);
     try {
-      const project = createdProject.current ? { id: createdProject.current } : await createGitProject({
-        repoUrl: inspectData.html_url,
-        name: projectName.trim() || inspectData.name,
-        branch: branch || inspectData.default_branch,
-        overrides,
-        secrets,
-        autoStart: false,
-        attachManagedPg,
-        attachManagedRedis,
-        services: serviceInputs,
-      });
-      createdProject.current = project.id;
+      const {
+        project,
+        serviceInputs,
+        effectiveInstall,
+        effectiveBuild,
+        effectiveStart,
+        effectiveOutput,
+        effectiveDockerfile,
+        effectivePort,
+        effectiveHc,
+      } = await createConfiguredProject();
       const dep = await triggerProjectDeploy(project.id, {
         subdomain: subdomain.trim() || undefined,
         branch: branch || inspectData.default_branch,
         service_type: serviceInputs.length >= 2 ? undefined : serviceType,
+        deploy_mode: "manual",
+        runtime,
         root_dir: rootDir || ".",
+        root_directory: rootDir || ".",
         framework_preset: frameworkPreset,
-        install_cmd: overrides.install_cmd || undefined,
-        build_cmd: overrides.build_cmd || undefined,
-        start_cmd: overrides.start_cmd || undefined,
-        output_dir: overrides.output_dir || undefined,
+        install_cmd: effectiveInstall || undefined,
+        install_command: effectiveInstall || undefined,
+        build_cmd: effectiveBuild || undefined,
+        build_command: effectiveBuild || undefined,
+        start_cmd: effectiveStart || undefined,
+        start_command: effectiveStart || undefined,
+        output_dir: effectiveOutput || undefined,
+        output_directory: effectiveOutput || undefined,
+        dockerfile_path: runtime === "dockerfile" ? effectiveDockerfile : undefined,
+        app_port: effectivePort,
+        healthcheck_path: effectiveHc,
+        source_mode: "git",
+        hosting_mode: scaleToZero ? "scale_to_zero" : "always_on",
+        idle_sleep_minutes: 15,
+        manual_config: manualDraftToConfig(manualDraft),
         release_command: releaseCommand.trim() || undefined,
-        auto_deploy: autoDeploy,
+        auto_deploy: false,
+        auto_deploy_on_push: false,
         scale_to_zero:
           serviceInputs.length >= 2
             ? (serviceInputs.some((s) => s.service_type === "web") ? scaleToZero : false)
@@ -610,8 +790,8 @@ export default function NewDeployConfigurator({
               You&apos;re almost done.
             </h1>
             <p className="mt-1 text-xs text-[#64748B]">
-              Review auto-detected framework settings, environment variables, and
-              custom production domain before launching.
+              Configure manual build settings, environment variables, and custom
+              production domain before launching.
             </p>
           </div>
         </div>
@@ -729,6 +909,25 @@ export default function NewDeployConfigurator({
           </div>
         ) : inspectData ? (
           <form onSubmit={(e) => void handleDeploySubmit(e)} className="mt-6 space-y-5">
+            {/* 100% Manual Deterministic Build Banner */}
+            <div className="rounded-lg border border-[#E5E7EB] bg-white p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center rounded border border-[#A5F3FC] bg-[#ECFEFF] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-[#0E7490]">
+                      Deterministic Manual Mode
+                    </span>
+                    <span className="text-xs font-semibold text-[#111827]">
+                      Explicit Command &amp; Runtime Execution
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[#64748B]">
+                    Builds directly from your configured runtime, install/build/start commands, and pre-warmed base images. Suggestions below pre-fill editable fields—nothing is auto-detected behind your back.
+                  </p>
+                </div>
+              </div>
+            </div>
+
             {/* Core Project & Domain Configuration */}
             <div className="rounded-lg border border-[#E5E7EB] bg-white p-5 space-y-4">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -1074,7 +1273,14 @@ export default function NewDeployConfigurator({
                             key={opt.value}
                             type="button"
                             aria-pressed={active}
-                            onClick={() => setServiceType(opt.value)}
+                            onClick={() => {
+                              setServiceType(opt.value);
+                              if (opt.value === "static") {
+                                setRuntime("static");
+                              } else if (runtime === "static") {
+                                setRuntime("node20");
+                              }
+                            }}
                             className={`flex items-start gap-2.5 rounded-md border p-2.5 text-left transition-colors ${
                               active
                                 ? "border-[#0891B2] bg-[#ECFEFF] text-[#0E7490]"
@@ -1189,119 +1395,34 @@ export default function NewDeployConfigurator({
               );
             })()}
 
-            {/* Collapsible Build & Output Overrides */}
-            <div className="overflow-hidden rounded-lg border border-[#E5E7EB] bg-white">
-              <button
-                type="button"
-                onClick={() => setBuildSectionOpen((prev) => !prev)}
-                className="flex w-full items-center justify-between px-5 py-3.5 text-left hover:bg-[#F8FAFC]"
-              >
-                <div className="flex items-center gap-2">
-                  {buildSectionOpen ? (
-                    <ChevronDown className="h-3.5 w-3.5 text-[#64748B]" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 text-[#64748B]" />
-                  )}
-                  <span className="text-xs font-semibold text-[#111827]">
-                    Build &amp; Output Settings
-                  </span>
-                </div>
-                <span className="font-mono text-[11px] text-[#64748B]">
-                  {inspectData.package_manager}
-                  {outputDir ? ` · ${outputDir}` : ""}
-                </span>
-              </button>
+            {/* Manual Build, Runtime & Execution Configuration */}
+            <div className="space-y-4">
+              <ManualDeployConfigForm
+                title="Manual Build & Runtime Configuration"
+                value={manualDraft}
+                onChange={handleManualDraftChange}
+                showBranch={false}
+                showSourceMode={false}
+                showEnvVars={false}
+                validationError={manualValidationError}
+              />
 
-              {buildSectionOpen && (
-                <div className="border-t border-[#E5E7EB] bg-[#F8FAFC]/50 p-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div>
-                    <label
-                      htmlFor="deploy-install-cmd"
-                      className="block text-[11px] font-medium text-[#64748B]"
-                    >
-                      Install Command
-                    </label>
-                    <input
-                      id="deploy-install-cmd"
-                      type="text"
-                      value={installCmd}
-                      onChange={(e) => setInstallCmd(e.target.value)}
-                      placeholder="Auto-detected from lockfile"
-                      className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] bg-white px-2.5 font-mono text-xs text-[#111827] focus:border-[#0891B2] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="deploy-build-cmd"
-                      className="block text-[11px] font-medium text-[#64748B]"
-                    >
-                      Build Command
-                    </label>
-                    <input
-                      id="deploy-build-cmd"
-                      type="text"
-                      value={buildCmd}
-                      onChange={(e) => setBuildCmd(e.target.value)}
-                      placeholder="Auto-detected from package.json"
-                      className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] bg-white px-2.5 font-mono text-xs text-[#111827] focus:border-[#0891B2] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="deploy-start-cmd"
-                      className="block text-[11px] font-medium text-[#64748B]"
-                    >
-                      Start Command
-                    </label>
-                    <input
-                      id="deploy-start-cmd"
-                      type="text"
-                      value={startCmd}
-                      onChange={(e) => setStartCmd(e.target.value)}
-                      placeholder={
-                        ["vite", "cra", "astro", "static"].includes(
-                          frameworkPreset
-                        )
-                          ? "Served via static Nginx"
-                          : "Auto-detected start command"
-                      }
-                      className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] bg-white px-2.5 font-mono text-xs text-[#111827] focus:border-[#0891B2] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="deploy-output-dir"
-                      className="block text-[11px] font-medium text-[#64748B]"
-                    >
-                      Output Directory
-                    </label>
-                    <input
-                      id="deploy-output-dir"
-                      type="text"
-                      value={outputDir}
-                      onChange={(e) => setOutputDir(e.target.value)}
-                      placeholder="dist / build / .next"
-                      className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] bg-white px-2.5 font-mono text-xs text-[#111827] focus:border-[#0891B2] focus:outline-none"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label
-                      htmlFor="deploy-release-cmd"
-                      className="block text-[11px] font-medium text-[#64748B]"
-                    >
-                      Pre-Cutover Release Command (Database Migrations)
-                    </label>
-                    <input
-                      id="deploy-release-cmd"
-                      type="text"
-                      value={releaseCommand}
-                      onChange={(e) => setReleaseCommand(e.target.value)}
-                      placeholder="Auto-detected (e.g. npx prisma migrate deploy / alembic upgrade head)"
-                      className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] bg-white px-2.5 font-mono text-xs text-[#111827] focus:border-[#0891B2] focus:outline-none"
-                    />
-                  </div>
-                </div>
-              )}
+              <div className="rounded-lg border border-[#E5E7EB] bg-white p-4">
+                <label
+                  htmlFor="deploy-release-cmd"
+                  className="block text-[11px] font-medium text-[#64748B]"
+                >
+                  Pre-Cutover Release Command (Database Migrations)
+                </label>
+                <input
+                  id="deploy-release-cmd"
+                  type="text"
+                  value={releaseCommand}
+                  onChange={(e) => setReleaseCommand(e.target.value)}
+                  placeholder="Optional (e.g. npx prisma migrate deploy / alembic upgrade head)"
+                  className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] bg-white px-2.5 font-mono text-xs text-[#111827] focus:border-[#0891B2] focus:outline-none"
+                />
+              </div>
             </div>
 
             {/* Collapsible Environment Variables */}
@@ -1578,38 +1699,52 @@ export default function NewDeployConfigurator({
                   </label>
                 )}
 
-                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#111827]">
-                  <input
-                    type="checkbox"
-                    checked={autoDeploy}
-                    onChange={(e) => setAutoDeploy(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-[#CBD5E1] text-[#0891B2]"
-                  />
-                  <span>Auto-deploy on Git push</span>
-                </label>
+                <span className="inline-flex items-center rounded border border-[#E5E7EB] bg-white px-2 py-1 font-mono text-[10.5px] text-[#64748B]">
+                  Manual deploy trigger only
+                </span>
               </div>
 
-              <button
-                type="submit"
-                disabled={
-                  isDeploying ||
-                  (serviceType !== "worker" &&
-                    Boolean(subdomainCheck && !subdomainCheck.available))
-                }
-                className="inline-flex h-9 items-center gap-2 rounded-md bg-[#111827] px-5 text-xs font-semibold text-white hover:bg-[#1F2937] disabled:opacity-50"
-              >
-                {isDeploying ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    <span>Starting Deployment...</span>
-                  </>
-                ) : (
-                  <>
-                    <Rocket className="h-3.5 w-3.5" />
-                    <span>Deploy</span>
-                  </>
-                )}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isDeploying || isSavingOnly}
+                  onClick={() => void handleSaveWithoutDeploying()}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-white px-4 text-xs font-medium text-[#111827] hover:bg-[#F1F5F9] disabled:opacity-50"
+                >
+                  {isSavingOnly ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Saving...</span>
+                    </>
+                  ) : (
+                    <span>Save Project</span>
+                  )}
+                </button>
+
+                <button
+                  type="submit"
+                  disabled={
+                    isDeploying ||
+                    isSavingOnly ||
+                    Boolean(manualValidationError) ||
+                    (serviceType !== "worker" &&
+                      Boolean(subdomainCheck && !subdomainCheck.available))
+                  }
+                  className="inline-flex h-9 items-center gap-2 rounded-md bg-[#111827] px-5 text-xs font-semibold text-white hover:bg-[#1F2937] disabled:opacity-50"
+                >
+                  {isDeploying ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Starting Deployment...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Rocket className="h-3.5 w-3.5" />
+                      <span>Save &amp; Deploy</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
 
             {deployError && (

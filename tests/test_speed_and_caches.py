@@ -1251,23 +1251,25 @@ async def test_polyglot_does_not_retry_cold_on_user_build_command_error(tmp_path
         sandbox_manager=object(),  # type: ignore[arg-type]
     )
 
-    calls: list[bool] = []
+    calls: list[dict[str, Any]] = []
 
-    async def fake_build_polyglot(**kwargs: Any) -> None:
-        calls.append(bool(kwargs.get("force_cold")))
+    async def fake_build_manual(**kwargs: Any) -> tuple[Any, bool]:
+        calls.append(kwargs)
         raise BuildError(
             'buildctl failed with exit code 1: error: failed to solve: process "/bin/sh -c cd /app && (cargo build --release)" did not complete successfully: exit code: 127'
         )
 
-    monkeypatch.setattr(session_orchestrator, "build_polyglot_image", fake_build_polyglot)
+    monkeypatch.setattr(session_orchestrator, "build_manual_artifact", fake_build_manual)
 
     async def noop_log(_m: str) -> None:
         pass
 
     stack = DetectedStack(
-        mode="polyglot_supervisor",
+        mode="manual",
         has_node=True,
         has_python=True,
+        manual_runtime="polyglot",
+        start_cmd="npm start",
         services=[ServiceSpec(name="web", cmd="npm start", port=3000, is_primary_web=True, kind="node_web")],
     )
     with pytest.raises(BuildError):
@@ -1280,7 +1282,7 @@ async def test_polyglot_does_not_retry_cold_on_user_build_command_error(tmp_path
             sys_log=noop_log,
             cache_registry="registry:5000",
         )
-    assert calls == [False]
+    assert len(calls) == 1
 
 
 def test_detector_streamlit_disables_cors_xsrf_and_skips_pages_and_nested_helpers(tmp_path: Any) -> None:

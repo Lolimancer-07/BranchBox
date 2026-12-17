@@ -265,13 +265,14 @@ describe("Vercel-style GitHub Auto-Import & Deploy Pipeline UI", () => {
       screen.getByRole("button", { name: /parse & add variables/i })
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /^deploy$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /save & deploy/i }));
 
     await waitFor(() => {
       expect(projectsClientMocks.createGitProject).toHaveBeenCalledWith(
         expect.objectContaining({
           repoUrl: "https://github.com/devuser/mono-store",
           autoStart: false,
+          deployImmediately: false,
           secrets: {
             DATABASE_URL: "postgresql://db/prod",
             STRIPE_KEY: "sk_live_123",
@@ -283,7 +284,7 @@ describe("Vercel-style GitHub Auto-Import & Deploy Pipeline UI", () => {
         expect.objectContaining({
           subdomain: "mono-store-web",
           root_dir: "apps/web",
-          auto_deploy: true,
+          auto_deploy: false,
           async_mode: true,
         })
       );
@@ -532,8 +533,10 @@ describe("Vercel-style GitHub Auto-Import & Deploy Pipeline UI", () => {
       expect(screen.getByRole("button", { name: /Static Site/i }).getAttribute("aria-pressed")).toBe("true");
     });
 
-    // Switch to Web Service -> exposes Persistent /data volume checked by SQLite auto-detect
+    // Switch to Web Service + node20 runtime with Start Command -> exposes Persistent /data volume
     fireEvent.click(screen.getByRole("button", { name: /Web Service/i }));
+    fireEvent.change(screen.getByLabelText(/Runtime/i), { target: { value: "node20" } });
+    fireEvent.change(screen.getByLabelText(/Start Command/i), { target: { value: "npm start" } });
     const dataVolCheckbox = screen.getByLabelText(/Persistent \/data volume/i) as HTMLInputElement;
     expect(dataVolCheckbox.checked).toBe(true);
 
@@ -544,7 +547,7 @@ describe("Vercel-style GitHub Auto-Import & Deploy Pipeline UI", () => {
     const stripCheckbox = screen.getByLabelText(/Strip --platform=linux\/amd64/i) as HTMLInputElement;
     fireEvent.click(stripCheckbox);
 
-    fireEvent.click(screen.getByRole("button", { name: /^deploy$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /save & deploy/i }));
 
     await waitFor(() => {
       expect(projectsClientMocks.triggerProjectDeploy).toHaveBeenCalledWith(
@@ -769,7 +772,7 @@ describe("Vercel-style GitHub Auto-Import & Deploy Pipeline UI", () => {
       (screen.getByLabelText(/Pre-Cutover Release Command/i) as HTMLInputElement).value
     ).toBe("npx prisma migrate deploy");
 
-    fireEvent.click(screen.getByRole("button", { name: /^deploy$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /save & deploy/i }));
 
     await waitFor(() => {
       expect(projectsClientMocks.createGitProject).toHaveBeenCalledWith(

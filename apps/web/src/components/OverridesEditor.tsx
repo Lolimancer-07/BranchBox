@@ -2,11 +2,14 @@
 
 import {
   BackingServiceKind,
+  DeployMode,
+  ManualRuntime,
   MonorepoAppCandidate,
   PreviewMode,
   ResourceProfile,
   SessionOverrides,
 } from "./types";
+import { MANUAL_RUNTIME_OPTIONS } from "./ManualDeployPresets";
 
 const BACKING_KINDS: { kind: BackingServiceKind; label: string }[] = [
   { kind: "postgres", label: "Postgres" },
@@ -24,9 +27,13 @@ const RESOURCE_PROFILES: { value: ResourceProfile; label: string }[] = [
 ];
 
 export interface OverridesDraft {
+  deploy_mode: "" | DeployMode;
+  runtime: "" | ManualRuntime;
+  healthcheck_path: string;
   root_subdir: string;
   selected_apps: string[];
   dockerfile_path: string;
+  install_cmd: string;
   start_cmd: string;
   build_cmd: string;
   migrate_cmd: string;
@@ -57,9 +64,13 @@ export function createEmptyOverridesDraft(initial?: Partial<SessionOverrides> | 
     : [];
 
   return {
+    deploy_mode: initial?.deploy_mode ?? "",
+    runtime: initial?.runtime ?? "",
+    healthcheck_path: initial?.healthcheck_path ?? "",
     root_subdir: initial?.root_subdir ?? "",
     selected_apps: initial?.selected_apps ? [...initial.selected_apps] : [],
     dockerfile_path: initial?.dockerfile_path ?? "",
+    install_cmd: initial?.install_cmd ?? "",
     start_cmd: initial?.start_cmd ?? "",
     build_cmd: initial?.build_cmd ?? "",
     migrate_cmd: initial?.migrate_cmd ?? "",
@@ -85,9 +96,13 @@ export function serializeOverridesDraft(draft: OverridesDraft): {
 } {
   const out: SessionOverrides = {};
 
+  if (draft.deploy_mode) out.deploy_mode = draft.deploy_mode;
+  if (draft.runtime) out.runtime = draft.runtime;
+  if (draft.healthcheck_path.trim()) out.healthcheck_path = draft.healthcheck_path.trim();
   if (draft.root_subdir.trim()) out.root_subdir = draft.root_subdir.trim();
   if (draft.selected_apps.length > 0) out.selected_apps = draft.selected_apps;
   if (draft.dockerfile_path.trim()) out.dockerfile_path = draft.dockerfile_path.trim();
+  if (draft.install_cmd.trim()) out.install_cmd = draft.install_cmd.trim();
   if (draft.start_cmd.trim()) out.start_cmd = draft.start_cmd.trim();
   if (draft.build_cmd.trim()) out.build_cmd = draft.build_cmd.trim();
   if (draft.migrate_cmd.trim()) out.migrate_cmd = draft.migrate_cmd.trim();
@@ -257,6 +272,64 @@ export function OverridesEditor({
 
       <div className={`grid grid-cols-1 gap-2.5 ${compact ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
         <div>
+          <label
+            htmlFor="bb-override-deploy-mode"
+            className="mb-1 block text-[10.5px] font-medium text-[#52525B]"
+          >
+            Deploy Mode
+          </label>
+          <select
+            id="bb-override-deploy-mode"
+            aria-label="Override deploy mode"
+            value={draft.deploy_mode}
+            onChange={(e) =>
+              onChange({ ...draft, deploy_mode: e.target.value as "" | DeployMode })
+            }
+            className="h-8 w-full rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 font-mono text-[11px] text-[#18181B]"
+          >
+            <option value="manual">Manual (Deterministic)</option>
+          </select>
+        </div>
+
+        <div>
+          <label
+            htmlFor="bb-override-runtime"
+            className="mb-1 block text-[10.5px] font-medium text-[#52525B]"
+          >
+            Manual Runtime
+          </label>
+          <select
+            id="bb-override-runtime"
+            aria-label="Override manual runtime"
+            value={draft.runtime}
+            onChange={(e) =>
+              onChange({ ...draft, runtime: e.target.value as "" | ManualRuntime })
+            }
+            className="h-8 w-full rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 font-mono text-[11px] text-[#18181B]"
+          >
+            <option value="">Explicit override...</option>
+            {MANUAL_RUNTIME_OPTIONS.map((rt) => (
+              <option key={rt.value} value={rt.value}>
+                {rt.value}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div>
+          <label className="mb-1 block text-[10.5px] font-medium text-[#52525B]">
+            Install Command
+          </label>
+          <input
+            type="text"
+            value={draft.install_cmd}
+            onChange={(e) => onChange({ ...draft, install_cmd: e.target.value })}
+            placeholder="e.g. npm install"
+            className="h-8 w-full rounded border border-[#E4E4E7] px-2 font-mono text-[11px] text-[#18181B]"
+          />
+        </div>
+
+        <div>
           <label className="mb-1 block text-[10.5px] font-medium text-[#52525B]">
             Root Subdir
           </label>
@@ -297,6 +370,19 @@ export function OverridesEditor({
           />
         </div>
 
+        <div>
+          <label className="mb-1 block text-[10.5px] font-medium text-[#52525B]">
+            Healthcheck Path
+          </label>
+          <input
+            type="text"
+            value={draft.healthcheck_path}
+            onChange={(e) => onChange({ ...draft, healthcheck_path: e.target.value })}
+            placeholder="/"
+            className="h-8 w-full rounded border border-[#E4E4E7] px-2 font-mono text-[11px] text-[#18181B]"
+          />
+        </div>
+
         <div className={compact ? "sm:col-span-2" : "sm:col-span-2"}>
           <label className="mb-1 block text-[10.5px] font-medium text-[#52525B]">
             Start Command
@@ -321,7 +407,7 @@ export function OverridesEditor({
             }
             className="h-8 w-full rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 font-mono text-[11px] text-[#18181B]"
           >
-            <option value="">Auto-detect</option>
+            <option value="">Default profile</option>
             {RESOURCE_PROFILES.map((p) => (
               <option key={p.value} value={p.value}>
                 {p.label}
@@ -346,7 +432,7 @@ export function OverridesEditor({
             }
             className="h-8 w-full rounded border border-[#E4E4E7] bg-[#FFFFFF] px-2 font-mono text-[11px] text-[#18181B]"
           >
-            <option value="">Auto (Fast Preview)</option>
+            <option value="">Default preview mode</option>
             <option value="fast">Fast Preview (Dev Server)</option>
             <option value="production">Production Build</option>
           </select>

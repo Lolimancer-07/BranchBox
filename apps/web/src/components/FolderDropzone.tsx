@@ -21,12 +21,13 @@ import {
   packFolderToZip,
   uploadProjectArchive,
 } from "../lib/folder-upload";
+import ManualDeployConfigForm from "./ManualDeployConfigForm";
 import {
-  OverridesDraft,
-  OverridesEditor,
-  createEmptyOverridesDraft,
-  serializeOverridesDraft,
-} from "./OverridesEditor";
+  createEmptyManualDraft,
+  manualDraftToSessionOverrides,
+  validateManualDeployDraft,
+  type ManualDeployConfigDraft,
+} from "./ManualDeployPresets";
 import {
   ProjectResponse,
   SandboxSession,
@@ -56,19 +57,30 @@ export function FolderDropzone({
   const [packProgress, setPackProgress] = useState<{ processed: number; total: number } | null>(null);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const defaultFolderManualDraft = () =>
+    createEmptyManualDraft({
+      runtime: "node20",
+      branch: "local",
+      source_mode: "git",
+      root_directory: ".",
+      install_command: "npm ci || npm install",
+      build_command: "",
+      start_command: "npm run dev || npm start",
+      app_port: 3000,
+      healthcheck_path: "/",
+    });
+
   const [showOverrides, setShowOverrides] = useState(false);
-  const [overridesDraft, setOverridesDraft] = useState<OverridesDraft>(() =>
-    createEmptyOverridesDraft()
-  );
+  const [manualDraft, setManualDraft] = useState<ManualDeployConfigDraft>(defaultFolderManualDraft);
 
   const dragDepthRef = useRef(0);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  const hasCustomOverrides = useMemo(
-    () => serializeOverridesDraft(overridesDraft).overrides !== null,
-    [overridesDraft]
+  const manualValidationError = useMemo(
+    () => validateManualDeployDraft(manualDraft),
+    [manualDraft]
   );
 
   const isBusy = phase !== "idle";
@@ -97,7 +109,7 @@ export function FolderDropzone({
     setUploadPercent(0);
     setError(null);
     setShowOverrides(false);
-    setOverridesDraft(createEmptyOverridesDraft());
+    setManualDraft(defaultFolderManualDraft());
     if (folderInputRef.current) folderInputRef.current.value = "";
     if (zipInputRef.current) zipInputRef.current.value = "";
   };
@@ -195,11 +207,12 @@ export function FolderDropzone({
   const handleLaunchLocal = async () => {
     if (!selection || isBusy) return;
 
-    const serialized = serializeOverridesDraft(overridesDraft);
-    if (serialized.error) {
-      setError(serialized.error);
+    if (manualValidationError) {
+      setError(manualValidationError);
+      setShowOverrides(true);
       return;
     }
+    const serializedOverrides = manualDraftToSessionOverrides(manualDraft);
 
     const effectiveName = projectName.trim() || selection.projectName || "local-project";
     const controller = new AbortController();
@@ -231,7 +244,7 @@ export function FolderDropzone({
         const project = await uploadProjectArchive<ProjectResponse>({
           archive: archiveBlob,
           projectName: effectiveName,
-          overrides: serialized.overrides,
+          overrides: serializedOverrides,
           onProgress: (pct) => setUploadPercent(pct),
           signal: controller.signal,
           endpoint: "/api/projects",
@@ -243,7 +256,7 @@ export function FolderDropzone({
       const session = await uploadProjectArchive({
         archive: archiveBlob,
         projectName: effectiveName,
-        overrides: serialized.overrides,
+        overrides: serializedOverrides,
         onProgress: (pct) => setUploadPercent(pct),
         signal: controller.signal,
       });
@@ -500,13 +513,13 @@ export function FolderDropzone({
               onClick={() => setShowOverrides((v) => !v)}
               disabled={isBusy}
               className={`inline-flex items-center gap-1 rounded-sm text-[11.5px] font-medium transition-colors hover:underline ${
-                hasCustomOverrides || showOverrides
+                showOverrides || Boolean(manualValidationError)
                   ? "text-[#0E7490]"
                   : "text-[#64748B] hover:text-[#111827]"
               }`}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{hasCustomOverrides ? "Local Overrides active" : "Build & Env Overrides"}</span>
+              <span>Manual Config ({manualDraft.runtime})</span>
               {showOverrides ? (
                 <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
@@ -518,10 +531,15 @@ export function FolderDropzone({
       )}
 
       {selection && showOverrides && (
-        <OverridesEditor
-          draft={overridesDraft}
-          onChange={setOverridesDraft}
+        <ManualDeployConfigForm
+          title="Local Workspace Manual Config"
+          value={manualDraft}
+          onChange={setManualDraft}
+          showBranch={false}
+          showSourceMode={false}
+          showEnvVars={true}
           compact={compact}
+          validationError={manualValidationError}
         />
       )}
 

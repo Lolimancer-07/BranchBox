@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -31,32 +31,47 @@ import {
   deleteProjectDeployment,
   getDeploymentLogs,
   getDeploymentMetrics,
+  getProject,
   getProjectDeployment,
   listCustomDomains,
   restartProjectDeployment,
   rollbackProjectDeployment,
   stopProjectDeployment,
   triggerProjectDeploy,
+  updateProject,
   updateProjectDeploymentSettings,
   verifyCustomDomain,
 } from "../lib/projects-client";
+import ManualDeployConfigForm from "./ManualDeployConfigForm";
+import {
+  createEmptyManualDraft,
+  manualDraftToConfig,
+  validateManualDeployDraft,
+  type ManualDeployConfigDraft,
+  type ManualEnvRowDraft,
+} from "./ManualDeployPresets";
 import type {
   CustomDomainResponse,
   DeploymentLogsResponse,
   DeploymentMetricsResponse,
+  SourceMode,
   DeploymentResponse,
+  ManualRuntime,
+  ProjectResponse,
 } from "./types";
 
 interface ProjectDeploymentsModalProps {
   projectId: string;
   projectName: string;
   defaultBranch?: string;
+  project?: ProjectResponse | null;
   isOpen: boolean;
   onClose: () => void;
   onDeploymentChanged?: (deployment: DeploymentResponse | null) => void;
+  onProjectUpdated?: (project: ProjectResponse) => void;
 }
 
-type DeployTab = "releases" | "domains" | "observability";
+type DeployTab = "releases" | "settings" | "domains" | "observability";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
@@ -123,20 +138,60 @@ export default function ProjectDeploymentsModal({
   projectId,
   projectName,
   defaultBranch = "main",
+  project: initialProject = null,
   isOpen,
   onClose,
   onDeploymentChanged,
+  onProjectUpdated,
 }: ProjectDeploymentsModalProps) {
   const [activeTab, setActiveTab] = useState<DeployTab>("releases");
   const [deployBaseDomain, setDeployBaseDomain] = useState<string>("");
+  const [projectState, setProjectState] = useState<ProjectResponse | null>(initialProject);
   const [deployment, setDeployment] = useState<DeploymentResponse | null>(null);
   const [domains, setDomains] = useState<CustomDomainResponse[]>([]);
   const [metrics, setMetrics] = useState<DeploymentMetricsResponse | null>(null);
   const [logs, setLogs] = useState<DeploymentLogsResponse | null>(null);
 
   const [subdomainInput, setSubdomainInput] = useState<string>("");
-  const [scaleToZeroInput, setScaleToZeroInput] = useState<boolean>(true);
-  const [idleTimeoutInput, setIdleTimeoutInput] = useState<number>(900);
+  const [branchInput, setBranchInput] = useState<string>(defaultBranch);
+  const [runtimeInput, setRuntimeInput] = useState<ManualRuntime>(
+    initialProject?.runtime ?? "node20"
+  );
+  const [sourceModeInput, setSourceModeInput] = useState<SourceMode>(
+    initialProject?.source_mode ?? "git"
+  );
+  const [rootDirInput, setRootDirInput] = useState<string>(
+    initialProject?.root_directory ?? "."
+  );
+  const [installCmdInput, setInstallCmdInput] = useState<string>(
+    initialProject?.install_command ?? ""
+  );
+  const [buildCmdInput, setBuildCmdInput] = useState<string>(
+    initialProject?.build_command ?? ""
+  );
+  const [startCmdInput, setStartCmdInput] = useState<string>(
+    initialProject?.start_command ?? ""
+  );
+  const [outputDirInput, setOutputDirInput] = useState<string>(
+    initialProject?.output_directory ?? ""
+  );
+  const [dockerfilePathInput, setDockerfilePathInput] = useState<string>(
+    initialProject?.dockerfile_path ?? "Dockerfile"
+  );
+  const [appPortInput, setAppPortInput] = useState<number>(
+    initialProject?.app_port ?? 3000
+  );
+  const [healthcheckPathInput, setHealthcheckPathInput] = useState<string>(
+    initialProject?.healthcheck_path ?? "/"
+  );
+  const [envRowsInput, setEnvRowsInput] = useState<ManualEnvRowDraft[]>([]);
+  const [manualEdited, setManualEdited] = useState(false);
+  const [scaleToZeroInput, setScaleToZeroInput] = useState<boolean>(
+    initialProject?.hosting_mode ? initialProject.hosting_mode !== "always_on" : true
+  );
+  const [idleTimeoutInput, setIdleTimeoutInput] = useState<number>(
+    initialProject?.idle_sleep_minutes ? initialProject.idle_sleep_minutes * 60 : 900
+  );
   const [newDomainInput, setNewDomainInput] = useState<string>("");
 
   const [isLoading, setIsLoading] = useState(true);
@@ -160,15 +215,53 @@ export default function ProjectDeploymentsModal({
   const loadAll = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [depRes, domRes] = await Promise.all([
+      const [depRes, domRes, projRes] = await Promise.all([
         getProjectDeployment(projectId),
         listCustomDomains(projectId),
+        initialProject
+          ? Promise.resolve(initialProject)
+          : typeof getProject === "function"
+          ? Promise.resolve()
+              .then(() => getProject(projectId))
+              .catch(() => null)
+          : Promise.resolve(null),
       ]);
       setDeployBaseDomain(depRes.deploy_base_domain);
       const dep = depRes.deployment ?? null;
       setDeployment(dep);
+      if (projRes) {
+        setProjectState(projRes);
+        setRuntimeInput(projRes.runtime ?? "node20");
+        setSourceModeInput(projRes.source_mode ?? "git");
+        setRootDirInput(projRes.root_directory ?? ".");
+        setInstallCmdInput(projRes.install_command ?? "");
+        setBuildCmdInput(projRes.build_command ?? "");
+        setStartCmdInput(projRes.start_command ?? "");
+        setOutputDirInput(projRes.output_directory ?? "");
+        setDockerfilePathInput(projRes.dockerfile_path ?? "Dockerfile");
+        setAppPortInput(projRes.app_port ?? 3000);
+        setHealthcheckPathInput(projRes.healthcheck_path ?? "/");
+        if (projRes.hosting_mode) {
+          setScaleToZeroInput(projRes.hosting_mode !== "always_on");
+        }
+        if (projRes.idle_sleep_minutes) {
+          setIdleTimeoutInput(projRes.idle_sleep_minutes * 60);
+        }
+        setBranchInput((prev) => prev || projRes.default_branch || defaultBranch);
+      }
       if (dep) {
         setSubdomainInput((prev) => prev || dep.subdomain);
+        if (dep.branch) setBranchInput(dep.branch);
+        if (dep.runtime) setRuntimeInput(dep.runtime);
+        if (dep.source_mode) setSourceModeInput(dep.source_mode);
+        if (dep.root_dir) setRootDirInput(dep.root_dir);
+        if (dep.install_cmd !== undefined) setInstallCmdInput(dep.install_cmd ?? "");
+        if (dep.build_cmd !== undefined) setBuildCmdInput(dep.build_cmd ?? "");
+        if (dep.start_cmd !== undefined) setStartCmdInput(dep.start_cmd ?? "");
+        if (dep.output_dir !== undefined) setOutputDirInput(dep.output_dir ?? "");
+        if (dep.dockerfile_path) setDockerfilePathInput(dep.dockerfile_path);
+        if (dep.app_port) setAppPortInput(dep.app_port);
+        if (dep.healthcheck_path) setHealthcheckPathInput(dep.healthcheck_path);
         setScaleToZeroInput(dep.scale_to_zero);
         setIdleTimeoutInput(dep.idle_timeout_seconds);
       }
@@ -180,7 +273,7 @@ export default function ProjectDeploymentsModal({
     } finally {
       setIsLoading(false);
     }
-  }, [onDeploymentChanged, projectId]);
+  }, [defaultBranch, initialProject, onDeploymentChanged, projectId]);
 
   const loadObservability = useCallback(async () => {
     if (!deployment) {
@@ -237,16 +330,139 @@ export default function ProjectDeploymentsModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [isOpen, onClose]);
 
+  const manualDraft: ManualDeployConfigDraft = useMemo(
+    () => ({
+      ...createEmptyManualDraft({
+        runtime: runtimeInput,
+        branch: branchInput.trim() || defaultBranch,
+        source_mode: sourceModeInput,
+        hosting_mode: scaleToZeroInput ? "scale_to_zero" : "always_on",
+        idle_sleep_minutes: Math.max(1, Math.round(idleTimeoutInput / 60)),
+        root_directory: rootDirInput || ".",
+        install_command: installCmdInput,
+        build_command: buildCmdInput,
+        start_command: startCmdInput,
+        output_directory: outputDirInput || (runtimeInput === "static" ? "dist" : ""),
+        dockerfile_path: dockerfilePathInput || "Dockerfile",
+        app_port: appPortInput || (runtimeInput === "static" ? 80 : 3000),
+        healthcheck_path: healthcheckPathInput || "/",
+      }),
+      env_rows: envRowsInput,
+    }),
+    [
+      runtimeInput,
+      branchInput,
+      defaultBranch,
+      sourceModeInput,
+      scaleToZeroInput,
+      idleTimeoutInput,
+      rootDirInput,
+      installCmdInput,
+      buildCmdInput,
+      startCmdInput,
+      outputDirInput,
+      dockerfilePathInput,
+      appPortInput,
+      healthcheckPathInput,
+      envRowsInput,
+    ]
+  );
+
+  const manualValidationError = useMemo(
+    () => validateManualDeployDraft(manualDraft),
+    [manualDraft]
+  );
+
   if (!isOpen) return null;
 
-  const handleDeploy = async () => {
+  const handleManualDraftChange = (next: ManualDeployConfigDraft) => {
+    setManualEdited(true);
+    setRuntimeInput(next.runtime);
+    setSourceModeInput(next.source_mode);
+    setRootDirInput(next.root_directory);
+    setInstallCmdInput(next.install_command);
+    setBuildCmdInput(next.build_command);
+    setStartCmdInput(next.start_command);
+    setOutputDirInput(next.output_directory);
+    setDockerfilePathInput(next.dockerfile_path || "Dockerfile");
+    const parsedPort = Number(next.app_port);
+    if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+      setAppPortInput(parsedPort);
+    }
+    setHealthcheckPathInput(next.healthcheck_path || "/");
+    setEnvRowsInput(next.env_rows);
+  };
+
+  const handleSaveProjectSettings = async () => {
+    if (manualValidationError) {
+      setError(manualValidationError);
+      return;
+    }
+    setBusyAction("save-settings");
+    setError(null);
+    setNotice(null);
+    try {
+      const manualConfig = manualDraftToConfig(manualDraft);
+      const idleSleepMin = Math.max(1, Math.round(idleTimeoutInput / 60));
+      const updatedProj = await updateProject(projectId, {
+        default_branch: branchInput.trim() || defaultBranch,
+        deploy_mode: "manual",
+        auto_deploy_on_push: false,
+        source_mode: manualConfig.source_mode,
+        hosting_mode: scaleToZeroInput ? "scale_to_zero" : "always_on",
+        idle_sleep_minutes: idleSleepMin,
+        runtime: manualConfig.runtime,
+        root_directory: manualConfig.root_directory,
+        install_command: manualConfig.install_command ?? "",
+        build_command: manualConfig.build_command ?? "",
+        start_command: manualConfig.start_command ?? "",
+        output_directory: manualConfig.output_directory ?? "",
+        dockerfile_path: manualConfig.dockerfile_path ?? "Dockerfile",
+        app_port: manualConfig.app_port,
+        healthcheck_path: manualConfig.healthcheck_path,
+        manual_config: manualConfig,
+      });
+      setProjectState(updatedProj);
+      onProjectUpdated?.(updatedProj);
+      setNotice("Saved project build & runtime config.");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save project settings.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeploy = async (fromSettings = false) => {
+    if ((fromSettings || manualEdited || !deployment) && manualValidationError) {
+      setError(manualValidationError);
+      return;
+    }
     setIsDeploying(true);
     setError(null);
     setNotice(null);
     try {
+      const manualConfig = manualDraftToConfig(manualDraft);
+      const idleSleepMin = Math.max(1, Math.round(idleTimeoutInput / 60));
       const dep = await triggerProjectDeploy(projectId, {
         subdomain: subdomainInput || undefined,
-        branch: defaultBranch,
+        branch: branchInput.trim() || defaultBranch,
+        deploy_mode: "manual",
+        source_mode: manualConfig.source_mode,
+        hosting_mode: scaleToZeroInput ? "scale_to_zero" : "always_on",
+        idle_sleep_minutes: idleSleepMin,
+        runtime: runtimeInput,
+        root_directory: rootDirInput.trim() || ".",
+        install_command: installCmdInput.trim() || null,
+        build_command: buildCmdInput.trim() || null,
+        start_command: startCmdInput.trim() || null,
+        output_directory: outputDirInput.trim() || null,
+        dockerfile_path: runtimeInput === "dockerfile" ? (dockerfilePathInput.trim() || "Dockerfile") : undefined,
+        app_port: appPortInput,
+        healthcheck_path: healthcheckPathInput.trim() || "/",
+        env_vars: manualConfig.env_vars,
+        manual_config: manualValidationError ? undefined : manualConfig,
+        auto_deploy_on_push: false,
         scale_to_zero: scaleToZeroInput,
         idle_timeout_seconds: idleTimeoutInput,
       });
@@ -480,6 +696,15 @@ export default function ProjectDeploymentsModal({
                 )}
               </div>
 
+              <input
+                type="text"
+                value={branchInput}
+                onChange={(e) => setBranchInput(e.target.value)}
+                placeholder={defaultBranch}
+                aria-label="Deployment branch"
+                className="h-8 w-28 rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-2.5 font-mono text-xs text-[#111827] placeholder:text-[#94A3B8] focus:border-[#0891B2] focus:outline-none"
+              />
+
               <button
                 type="button"
                 disabled={isDeploying || busyAction !== null}
@@ -670,6 +895,34 @@ export default function ProjectDeploymentsModal({
           </div>
         </div>
 
+        {/* New Commit Available Banner (Manual mode) */}
+        {(projectState?.latest_remote_sha || projectState?.latest_commit_sha) &&
+          (projectState.latest_remote_sha || projectState.latest_commit_sha) !==
+            deployment?.releases?.[0]?.commit_sha && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#A5F3FC] bg-[#ECFEFF] px-5 py-2 text-xs text-[#0E7490]">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="font-semibold">New commit available on GitHub</span>
+                <span className="rounded border border-[#A5F3FC] bg-white px-1.5 py-0.5 font-mono text-[11px]">
+                  @{(projectState.latest_remote_sha || projectState.latest_commit_sha || "").slice(0, 7)}
+                </span>
+                {(projectState.latest_remote_commit_msg || projectState.latest_commit_message) && (
+                  <span className="truncate max-w-md text-[#111827]">
+                    {projectState.latest_remote_commit_msg || projectState.latest_commit_message}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={isDeploying || busyAction !== null}
+                onClick={() => void handleDeploy(false)}
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-[#0891B2] px-2.5 text-[11px] font-medium text-white hover:bg-[#0E7490] disabled:opacity-50"
+              >
+                <Rocket className="h-3 w-3" />
+                <span>Deploy Now</span>
+              </button>
+            </div>
+          )}
+
         {/* Alerts */}
         {(error || notice) && (
           <div className="border-b border-[#E5E7EB] px-5 py-2">
@@ -706,6 +959,20 @@ export default function ProjectDeploymentsModal({
                 {deployment.releases.length}
               </span>
             )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("settings")}
+            className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium ${
+              activeTab === "settings"
+                ? "border-[#0891B2] text-[#0E7490]"
+                : "border-transparent text-[#64748B] hover:text-[#111827]"
+            }`}
+          >
+            <span>Settings</span>
+            <span className="rounded bg-[#F8FAFC] px-1.5 font-mono text-[10px] text-[#64748B]">
+              {runtimeInput}
+            </span>
           </button>
           <button
             type="button"
@@ -1026,7 +1293,8 @@ export default function ProjectDeploymentsModal({
                 </div>
               )}
             </div>
-          ) : !deployment ? (
+          ) : activeTab === "observability" ? (
+            !deployment ? (
             <div className="rounded-md border border-dashed border-[#E5E7EB] bg-[#F8FAFC] p-6 text-center text-xs text-[#64748B]">
               Deploy the project first to view live metrics and container logs.
             </div>
@@ -1114,6 +1382,61 @@ export default function ProjectDeploymentsModal({
                     ? logs.lines.join("\n")
                     : "No deployment runtime logs available yet."}
                 </pre>
+              </div>
+            </div>
+          )) : (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#E5E7EB] bg-[#F8FAFC] p-3">
+                <div>
+                  <div className="text-xs font-semibold text-[#111827]">
+                    Deterministic Manual Deploy Config
+                  </div>
+                  <div className="text-[11px] text-[#64748B]">
+                    Executes your exact runtime, commands, source mode, and hosting policy—never auto-detected.
+                  </div>
+                </div>
+                <span className="rounded border border-[#A5F3FC] bg-[#ECFEFF] px-2 py-0.5 font-mono text-[10px] font-medium text-[#0E7490]">
+                  Manual Only
+                </span>
+              </div>
+
+              <ManualDeployConfigForm
+                value={manualDraft}
+                onChange={handleManualDraftChange}
+                showBranch={false}
+                showSourceMode={true}
+                showEnvVars={true}
+                compact={true}
+                validationError={manualValidationError}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E5E7EB] pt-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#64748B]">
+                  <span>Hosting:</span>
+                  <span className="font-mono text-[#111827]">
+                    {scaleToZeroInput ? `Scale-to-Zero (${Math.round(idleTimeoutInput / 60)}m)` : "Always-On"}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busyAction !== null || isDeploying}
+                    onClick={() => void handleSaveProjectSettings()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+                  >
+                    {busyAction === "save-settings" ? "Saving..." : "Save Config"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isDeploying || busyAction !== null || Boolean(manualValidationError)}
+                    onClick={() => void handleDeploy(true)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#0891B2] px-3 text-xs font-medium text-white hover:bg-[#0E7490] disabled:opacity-50"
+                  >
+                    <Rocket className="h-3.5 w-3.5" />
+                    <span>Deploy Live</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}

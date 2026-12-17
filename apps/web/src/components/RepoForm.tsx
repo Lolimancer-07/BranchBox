@@ -19,12 +19,14 @@ import {
 import { apiFetch } from "../lib/auth-client";
 import { createGitProject, getGitHubLoginUrl } from "../lib/projects-client";
 import { FolderDropzone } from "./FolderDropzone";
+import ManualDeployConfigForm from "./ManualDeployConfigForm";
 import {
-  OverridesDraft,
-  OverridesEditor,
-  createEmptyOverridesDraft,
-  serializeOverridesDraft,
-} from "./OverridesEditor";
+  createEmptyManualDraft,
+  manualDraftToConfig,
+  manualDraftToSessionOverrides,
+  validateManualDeployDraft,
+  type ManualDeployConfigDraft,
+} from "./ManualDeployPresets";
 import {
   BranchInfo,
   BranchesResponse,
@@ -75,8 +77,18 @@ export function RepoForm({
   const [showTokenInput, setShowTokenInput] = useState(false);
   const [gitToken, setGitToken] = useState("");
   const [showOverrides, setShowOverrides] = useState(false);
-  const [overridesDraft, setOverridesDraft] = useState<OverridesDraft>(() =>
-    createEmptyOverridesDraft()
+  const [manualDraft, setManualDraft] = useState<ManualDeployConfigDraft>(() =>
+    createEmptyManualDraft({
+      runtime: "node20",
+      branch: "main",
+      source_mode: "git",
+      root_directory: ".",
+      install_command: "npm ci || npm install",
+      build_command: "",
+      start_command: "npm run dev || npm start",
+      app_port: 3000,
+      healthcheck_path: "/",
+    })
   );
   const [isLaunching, setIsLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -86,9 +98,9 @@ export function RepoForm({
     repoUrl.trim().replace(/\/+$/, "").replace(/\.git$/, "") ===
       loadedRepoUrl.replace(/\/+$/, "").replace(/\.git$/, "");
 
-  const hasCustomOverrides = useMemo(
-    () => serializeOverridesDraft(overridesDraft).overrides !== null,
-    [overridesDraft]
+  const manualValidationError = useMemo(
+    () => validateManualDeployDraft(manualDraft),
+    [manualDraft]
   );
 
   function buildAuthHeaders(includeJson = true): Record<string, string> {
@@ -185,11 +197,12 @@ export function RepoForm({
       setError("Enter a repository URL first.");
       return;
     }
-    const serialized = serializeOverridesDraft(overridesDraft);
-    if (serialized.error) {
-      setError(serialized.error);
+    if (manualValidationError) {
+      setError(manualValidationError);
+      setShowOverrides(true);
       return;
     }
+    const serializedOverrides = manualDraftToSessionOverrides(manualDraft);
     setError(null);
     setIsInspecting(true);
     try {
@@ -199,7 +212,7 @@ export function RepoForm({
         body: JSON.stringify({
           repo_url: candidate,
           branch: baseBranch || undefined,
-          overrides: serialized.overrides,
+          overrides: serializedOverrides,
         }),
       });
       const report = await readApiJson<CompatibilityReport>(
@@ -225,11 +238,19 @@ export function RepoForm({
       return;
     }
 
-    const serialized = serializeOverridesDraft(overridesDraft);
-    if (serialized.error) {
-      setError(serialized.error);
+    if (manualValidationError) {
+      setError(manualValidationError);
+      setShowOverrides(true);
       return;
     }
+    const manualConfig = manualDraftToConfig({
+      ...manualDraft,
+      branch: baseBranch || manualDraft.branch || "main",
+    });
+    const serializedOverrides = manualDraftToSessionOverrides({
+      ...manualDraft,
+      branch: baseBranch || manualDraft.branch || "main",
+    });
 
     if (inspectReport?.tier === "C" && !confirmTierC) {
       setError(
@@ -262,7 +283,20 @@ export function RepoForm({
         const project = await createGitProject({
           repoUrl: loadedRepoUrl ?? repoUrl.trim(),
           branch: baseBranch || "main",
-          overrides: serialized.overrides,
+          overrides: serializedOverrides,
+          deployMode: "manual",
+          autoDeployOnPush: false,
+          runtime: manualConfig.runtime,
+          rootDirectory: manualConfig.root_directory,
+          installCommand: manualConfig.install_command ?? undefined,
+          buildCommand: manualConfig.build_command ?? undefined,
+          startCommand: manualConfig.start_command ?? undefined,
+          outputDirectory: manualConfig.output_directory ?? undefined,
+          dockerfilePath: manualConfig.dockerfile_path ?? undefined,
+          appPort: manualConfig.app_port,
+          healthcheckPath: manualConfig.healthcheck_path,
+          sourceMode: manualConfig.source_mode,
+          manualConfig,
           autoStart: true,
         });
         onProjectCreated(project);
@@ -275,7 +309,8 @@ export function RepoForm({
         body: JSON.stringify({
           repo_url: loadedRepoUrl ?? repoUrl.trim(),
           branches: chosen,
-          overrides: serialized.overrides,
+          manual_config: manualConfig,
+          overrides: serializedOverrides,
           allow_tier_c: inspectReport?.tier === "C" ? confirmTierC : true,
         }),
       });
@@ -298,7 +333,19 @@ export function RepoForm({
     setLoadedRepoUrl(null);
     setInspectReport(null);
     setConfirmTierC(false);
-    setOverridesDraft(createEmptyOverridesDraft());
+    setManualDraft(
+      createEmptyManualDraft({
+        runtime: "node20",
+        branch: "main",
+        source_mode: "git",
+        root_directory: ".",
+        install_command: "npm ci || npm install",
+        build_command: "",
+        start_command: "npm run dev || npm start",
+        app_port: 3000,
+        healthcheck_path: "/",
+      })
+    );
     setError(null);
   }
 
@@ -457,13 +504,13 @@ export function RepoForm({
               type="button"
               onClick={() => setShowOverrides((v) => !v)}
               className={`inline-flex items-center gap-1 rounded-sm text-[12px] font-medium transition-colors duration-100 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#0891B2] ${
-                hasCustomOverrides || showOverrides
+                showOverrides || Boolean(manualValidationError)
                   ? "text-[#0E7490]"
                   : "text-[#64748B] hover:text-[#111827]"
               }`}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span>{hasCustomOverrides ? "Overrides active" : "Advanced Overrides"}</span>
+              <span>Manual Config ({manualDraft.runtime})</span>
               {showOverrides ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
             </button>
           </div>
@@ -769,11 +816,15 @@ export function RepoForm({
       )}
 
       {showOverrides && (
-        <OverridesEditor
-          draft={overridesDraft}
-          onChange={setOverridesDraft}
-          monorepoApps={inspectReport?.monorepo_apps}
+        <ManualDeployConfigForm
+          title="Sandbox Manual Configuration"
+          value={manualDraft}
+          onChange={setManualDraft}
+          showBranch={false}
+          showSourceMode={false}
+          showEnvVars={true}
           compact={compact}
+          validationError={manualValidationError}
         />
       )}
 

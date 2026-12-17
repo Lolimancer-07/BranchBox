@@ -53,7 +53,11 @@ async def _seed_user_and_project(
                     workspace_volume_name=f"branchbox-ws-{project_id}",
                     workspace_status="sleeping",
                     last_active_at=now,
-                    settings_json=json.dumps({"overrides": {"preview_mode": "fast"}}),
+                    settings_json=json.dumps({"overrides": {"preview_mode": "production"}}),
+                    deploy_mode="manual",
+                    runtime="node20",
+                    start_command="npm start",
+                    app_port=3000,
                     created_at=now,
                 )
             )

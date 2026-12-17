@@ -107,6 +107,8 @@ const sampleLogs: DeploymentLogsResponse = {
 };
 
 const clientMocks = vi.hoisted(() => ({
+  getProject: vi.fn().mockResolvedValue(null),
+  updateProject: vi.fn(),
   getProjectDeployment: vi.fn(),
   triggerProjectDeploy: vi.fn(),
   rollbackProjectDeployment: vi.fn(),

@@ -127,7 +127,7 @@ describe("Plan 2 UI diagnostics, timings, overrides, and preflight", () => {
     expect(invalid.error).toMatch(/1 and 65535/);
   });
 
-  it("renders RepoForm Private Token and Advanced Overrides toggles", () => {
+  it("renders RepoForm Private Token and Manual Config toggles", () => {
     render(<RepoForm onSessionCreated={vi.fn()} />);
 
     fireEvent.click(screen.getByText("Private Token"));
@@ -135,9 +135,12 @@ describe("Plan 2 UI diagnostics, timings, overrides, and preflight", () => {
       screen.getByLabelText("In-Memory Git Token (GitHub / GitLab / Bitbucket / Gitea)")
     ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByText("Advanced Overrides"));
-    expect(screen.getByPlaceholderText("e.g. apps/web")).toBeInTheDocument();
-    expect(screen.getByLabelText("JS/TS Preview Mode")).toBeInTheDocument();
+    const manualToggles = screen.getAllByText(/Manual Config/i);
+    fireEvent.click(manualToggles[0]);
+    expect(screen.getByLabelText(/Root Directory/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Runtime/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Start Command/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Auto-Detect/i)).toBeNull();
   });
 
   it("serializes JS/TS preview_mode override and displays fast-preview chip in RuntimeInspectorPopover", async () => {

@@ -33,6 +33,7 @@ import {
   StageTimings,
   StreamEnvelope,
   GitStatusResponse,
+  ManualDeployConfig,
   ProjectResponse,
   readApiJson,
 } from "../components/types";
@@ -750,6 +751,7 @@ export function useSessionWorkspace(
         body: JSON.stringify({
           repo_url: session.repo_url,
           branches: branches.length > 0 ? branches : [session.base_branch],
+          manual_config: session.manual_config ?? undefined,
         }),
       });
       const data = await readApiJson<SandboxSession>(res, "Failed to re-launch session.");
@@ -764,7 +766,11 @@ export function useSessionWorkspace(
   };
 
   const handleRetrySession = useCallback(
-    async (overrides?: SessionOverrides | null, branches?: string[] | null): Promise<boolean> => {
+    async (
+      overrides?: SessionOverrides | null,
+      branches?: string[] | null,
+      manualConfig?: ManualDeployConfig | null
+    ): Promise<boolean> => {
       if (!session) return false;
       setIsRetrying(true);
       setRetryError(null);
@@ -775,6 +781,7 @@ export function useSessionWorkspace(
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             overrides: overrides ?? null,
+            manual_config: manualConfig ?? session.manual_config ?? null,
             branches: branches ?? null,
           }),
         });

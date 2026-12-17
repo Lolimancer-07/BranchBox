@@ -58,7 +58,11 @@ async def _seed_user_and_project(
                     workspace_volume_name=f"branchbox-ws-{project_id}",
                     workspace_status="sleeping",
                     last_active_at=now,
-                    settings_json=json.dumps({"overrides": {"preview_mode": "fast"}}),
+                    settings_json=json.dumps({"overrides": {"preview_mode": "production"}}),
+                    deploy_mode="manual",
+                    runtime="node20",
+                    start_command="npm start",
+                    app_port=3000,
                     created_at=now,
                 )
             )
@@ -132,11 +136,6 @@ def test_deployment_metrics_logs_ownership_and_crash_sync(
         return "cafebabe"
 
     monkeypatch.setattr(svc, "_stage_project_source", fake_stage_source)
-    monkeypatch.setattr(
-        deploy_service_mod,
-        "detect_stack",
-        lambda _p, **_k: DetectedStack(languages=["node"], frameworks=["nextjs"], primary_web_port=3000),
-    )
 
     async def fake_build(**kwargs: Any) -> str:
         return str(kwargs["img_name"])

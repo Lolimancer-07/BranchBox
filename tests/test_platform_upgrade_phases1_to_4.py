@@ -483,28 +483,25 @@ def test_recipe_failure_does_not_dead_end_in_nixpacks_without_start_cmd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.schemas import DetectedStack, ServiceSpec
+    from app.services import session_orchestrator as so_mod
     from app.services.builder import BuildError
 
     _, _, orch, _, _ = isolated_app
-    recipe_stack = DetectedStack(
-        mode="recipe",
-        source="pyproject",
+    manual_stack = DetectedStack(
+        mode="manual",
+        manual_runtime="python312",
         languages=["Python"],
         has_python=True,
+        start_cmd="streamlit run app.py --server.port 3000",
         services=[ServiceSpec(name="app", cmd="streamlit run app.py --server.port 3000", port=3000, is_primary_web=True)],
     )
 
-    nix_calls: list[dict[str, Any]] = []
+    assert not hasattr(so_mod, "build_with_nixpacks")
 
     async def fake_build_single_disk_full(**_kwargs: Any) -> None:
         raise BuildError("No space left on device")
 
-    async def fake_build_nixpacks(**kwargs: Any) -> None:
-        nix_calls.append(kwargs)
-        raise BuildError("nixpacks plan generation failed (1): No start command could be found.")
-
     monkeypatch.setattr(orch, "_build_single_stack", fake_build_single_disk_full)
-    monkeypatch.setattr("app.services.session_orchestrator.build_with_nixpacks", fake_build_nixpacks)
 
     async def _noop_log(_line: str) -> None:
         return None
@@ -518,7 +515,7 @@ def test_recipe_failure_does_not_dead_end_in_nixpacks_without_start_cmd(
                 branch_slug="main-s1",
                 clone_dir=tmp_path,
                 img_name="img:latest",
-                stack=recipe_stack,
+                stack=manual_stack,
                 secondary_urls={},
                 public_env={},
                 ws_url=None,
@@ -527,22 +524,13 @@ def test_recipe_failure_does_not_dead_end_in_nixpacks_without_start_cmd(
                 sys_log=_noop_log,
             )
         )
-    assert nix_calls == []
 
-    # When fallback DOES run (e.g. non-concrete template error on standard), real start_cmd is passed & real error preserved
-    std_stack = DetectedStack(
-        mode="standard",
-        source="heuristic",
-        languages=["Python"],
-        has_python=True,
-        services=[ServiceSpec(name="web", cmd="streamlit run app.py --server.port 3000", port=3000, is_primary_web=True)],
-    )
+    # Real user/manual command error surfaces directly without falling back to heuristics
+    async def fake_build_manual_cmd_err(**_kwargs: Any) -> None:
+        raise BuildError("Manual command exited with code 1")
 
-    async def fake_build_single_template_err(**_kwargs: Any) -> None:
-        raise BuildError("Standard template build not applicable")
-
-    monkeypatch.setattr(orch, "_build_single_stack", fake_build_single_template_err)
-    with pytest.raises(BuildError, match="Standard template build not applicable"):
+    monkeypatch.setattr(orch, "_build_single_stack", fake_build_manual_cmd_err)
+    with pytest.raises(BuildError, match="Manual command exited with code 1"):
         asyncio.run(
             orch._build_with_fallbacks(
                 session_id="s2",
@@ -551,7 +539,7 @@ def test_recipe_failure_does_not_dead_end_in_nixpacks_without_start_cmd(
                 branch_slug="main-s2",
                 clone_dir=tmp_path,
                 img_name="img:latest",
-                stack=std_stack,
+                stack=manual_stack,
                 secondary_urls={},
                 public_env={},
                 ws_url=None,
@@ -560,6 +548,3 @@ def test_recipe_failure_does_not_dead_end_in_nixpacks_without_start_cmd(
                 sys_log=_noop_log,
             )
         )
-    assert len(nix_calls) == 1
-    assert nix_calls[0]["start_cmd"] == "streamlit run app.py --server.port 3000"
-    assert "python3" in (nix_calls[0]["pkgs"] or [])

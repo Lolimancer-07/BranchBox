@@ -23,6 +23,13 @@ import {
 import AccountMenu from "./AccountMenu";
 import { BrandLogo } from "./BrandLogo";
 import ProjectSecretsModal from "./ProjectSecretsModal";
+import ManualDeployConfigForm from "./ManualDeployConfigForm";
+import {
+  createEmptyManualDraft,
+  manualDraftToConfig,
+  validateManualDeployDraft,
+  type ManualDeployConfigDraft,
+} from "./ManualDeployPresets";
 import { copyTextToClipboard } from "../lib/clipboard";
 import {
   getDeploymentDetail,
@@ -30,7 +37,7 @@ import {
   promoteDeployment,
   subscribeDeploymentStream,
   triggerProjectDeploy,
-  updateProjectDeploymentSettings,
+  updateProject,
   wakeProject,
 } from "../lib/projects-client";
 import type {
@@ -38,7 +45,9 @@ import type {
   AuthUserResponse,
   DeploymentDetailResponse,
   DeploymentReleaseResponse,
+  ManualRuntime,
   ProjectResponse,
+  SourceMode,
 } from "./types";
 
 const STAGE_STEPS: Array<{ id: string; label: string }> = [
@@ -154,6 +163,15 @@ export default function DeploymentDetailView({
   const [showSecretsModal, setShowSecretsModal] = useState(false);
   const [showOverridesPanel, setShowOverridesPanel] = useState(false);
 
+  const [overrideBranch, setOverrideBranch] = useState(
+    initialDetail?.release.branch || initialDetail?.deployment.branch || initialProject?.default_branch || "main"
+  );
+  const [overrideRuntime, setOverrideRuntime] = useState<ManualRuntime>(
+    initialDetail?.deployment.runtime ?? initialProject?.runtime ?? "node20"
+  );
+  const [overrideSourceMode, setOverrideSourceMode] = useState<SourceMode>(
+    initialDetail?.deployment.source_mode ?? initialProject?.source_mode ?? "git"
+  );
   const [overrideRootDir, setOverrideRootDir] = useState(
     initialDetail?.deployment.root_dir || "."
   );
@@ -169,8 +187,35 @@ export default function DeploymentDetailView({
   const [overrideOutputDir, setOverrideOutputDir] = useState(
     initialDetail?.deployment.output_dir || ""
   );
+  const [overrideDockerfilePath, setOverrideDockerfilePath] = useState(
+    initialDetail?.deployment.dockerfile_path || initialProject?.dockerfile_path || "Dockerfile"
+  );
+  const [overrideAppPort, setOverrideAppPort] = useState<number>(
+    initialDetail?.deployment.app_port || initialProject?.app_port || 3000
+  );
+  const [overrideHealthcheckPath, setOverrideHealthcheckPath] = useState(
+    initialDetail?.deployment.healthcheck_path || initialProject?.healthcheck_path || "/"
+  );
   const [overrideReleaseCmd, setOverrideReleaseCmd] = useState(
     initialDetail?.deployment.release_command || ""
+  );
+
+  const syncOverrideStateFromDeployment = useCallback(
+    (res: DeploymentDetailResponse) => {
+      setOverrideBranch(res.release.branch || res.deployment.branch || "main");
+      setOverrideRuntime(res.deployment.runtime ?? "node20");
+      setOverrideSourceMode(res.deployment.source_mode ?? "git");
+      setOverrideRootDir(res.deployment.root_dir || ".");
+      setOverrideInstallCmd(res.deployment.install_cmd || "");
+      setOverrideBuildCmd(res.deployment.build_cmd || "");
+      setOverrideStartCmd(res.deployment.start_cmd || "");
+      setOverrideOutputDir(res.deployment.output_dir || "");
+      setOverrideDockerfilePath(res.deployment.dockerfile_path || "Dockerfile");
+      setOverrideAppPort(res.deployment.app_port || 3000);
+      setOverrideHealthcheckPath(res.deployment.healthcheck_path || "/");
+      setOverrideReleaseCmd(res.deployment.release_command || "");
+    },
+    []
   );
 
   const refreshDetail = useCallback(async () => {
@@ -180,12 +225,7 @@ export default function DeploymentDetailView({
       setLogs((prev) => (res.logs.length >= prev.length ? res.logs : prev));
       setActiveStage(res.release.build_stage || "queued");
       setStreamStatus(res.release.status);
-      setOverrideRootDir(res.deployment.root_dir || ".");
-      setOverrideInstallCmd(res.deployment.install_cmd || "");
-      setOverrideBuildCmd(res.deployment.build_cmd || "");
-      setOverrideStartCmd(res.deployment.start_cmd || "");
-      setOverrideOutputDir(res.deployment.output_dir || "");
-      setOverrideReleaseCmd(res.deployment.release_command || "");
+      syncOverrideStateFromDeployment(res);
       setLoadError(null);
       return res;
     } catch (err) {
@@ -196,14 +236,15 @@ export default function DeploymentDetailView({
     } finally {
       setIsLoading(false);
     }
-  }, [deployId, projectId]);
+  }, [deployId, projectId, syncOverrideStateFromDeployment]);
 
   useEffect(() => {
     let active = true;
-    if (!initialProject) {
-      void getProject(projectId)
+    if (!initialProject && typeof getProject === "function") {
+      void Promise.resolve()
+        .then(() => getProject(projectId))
         .then((p) => {
-          if (active) setProject(p);
+          if (active && p) setProject(p);
         })
         .catch(() => {});
     }
@@ -219,12 +260,7 @@ export default function DeploymentDetailView({
         setLogs((prev) => (res.logs.length >= prev.length ? res.logs : prev));
         setActiveStage(res.release.build_stage || "queued");
         setStreamStatus(res.release.status);
-        setOverrideRootDir(res.deployment.root_dir || ".");
-        setOverrideInstallCmd(res.deployment.install_cmd || "");
-        setOverrideBuildCmd(res.deployment.build_cmd || "");
-        setOverrideStartCmd(res.deployment.start_cmd || "");
-        setOverrideOutputDir(res.deployment.output_dir || "");
-        setOverrideReleaseCmd(res.deployment.release_command || "");
+        syncOverrideStateFromDeployment(res);
         setLoadError(null);
       })
       .catch((err) => {
@@ -241,7 +277,7 @@ export default function DeploymentDetailView({
     return () => {
       active = false;
     };
-  }, [deployId, initialDetail, initialProject, projectId]);
+  }, [deployId, initialDetail, initialProject, projectId, syncOverrideStateFromDeployment]);
 
   const isTerminal =
     streamStatus === "live" ||
@@ -340,21 +376,130 @@ export default function DeploymentDetailView({
     }
   }
 
+  const manualOverrideDraft: ManualDeployConfigDraft = useMemo(
+    () =>
+      createEmptyManualDraft({
+        runtime: overrideRuntime,
+        branch: overrideBranch || "main",
+        source_mode: overrideSourceMode,
+        root_directory: overrideRootDir || ".",
+        install_command: overrideInstallCmd,
+        build_command: overrideBuildCmd,
+        start_command: overrideStartCmd,
+        output_directory: overrideOutputDir || (overrideRuntime === "static" ? "dist" : ""),
+        dockerfile_path: overrideDockerfilePath || "Dockerfile",
+        app_port: overrideAppPort || 3000,
+        healthcheck_path: overrideHealthcheckPath || "/",
+      }),
+    [
+      overrideRuntime,
+      overrideBranch,
+      overrideSourceMode,
+      overrideRootDir,
+      overrideInstallCmd,
+      overrideBuildCmd,
+      overrideStartCmd,
+      overrideOutputDir,
+      overrideDockerfilePath,
+      overrideAppPort,
+      overrideHealthcheckPath,
+    ]
+  );
+
+  const overrideValidationError = useMemo(
+    () => validateManualDeployDraft(manualOverrideDraft),
+    [manualOverrideDraft]
+  );
+
+  function handleOverrideDraftChange(next: ManualDeployConfigDraft) {
+    setOverrideRuntime(next.runtime);
+    setOverrideSourceMode(next.source_mode);
+    setOverrideRootDir(next.root_directory);
+    setOverrideInstallCmd(next.install_command);
+    setOverrideBuildCmd(next.build_command);
+    setOverrideStartCmd(next.start_command);
+    setOverrideOutputDir(next.output_directory);
+    setOverrideDockerfilePath(next.dockerfile_path || "Dockerfile");
+    const portNum = Number(next.app_port);
+    if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) {
+      setOverrideAppPort(portNum);
+    }
+    setOverrideHealthcheckPath(next.healthcheck_path || "/");
+  }
+
+  async function handleSaveProjectConfigOnly() {
+    if (overrideValidationError) {
+      setActionError(overrideValidationError);
+      return;
+    }
+    setBusyAction("save_settings");
+    setActionError(null);
+    try {
+      const cfg = manualDraftToConfig(manualOverrideDraft);
+      const updated = await updateProject(projectId, {
+        default_branch: overrideBranch.trim() || "main",
+        deploy_mode: "manual",
+        auto_deploy_on_push: false,
+        source_mode: overrideSourceMode,
+        runtime: overrideRuntime,
+        root_directory: overrideRootDir.trim() || ".",
+        install_command: overrideInstallCmd.trim() || "",
+        build_command: overrideBuildCmd.trim() || "",
+        start_command: overrideStartCmd.trim() || "",
+        output_directory: overrideOutputDir.trim() || "",
+        dockerfile_path: overrideDockerfilePath.trim() || "Dockerfile",
+        app_port: overrideAppPort,
+        healthcheck_path: overrideHealthcheckPath.trim() || "/",
+        manual_config: cfg,
+      });
+      setProject(updated);
+      await refreshDetail();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to save project settings."
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   async function handleRetryDeploy(withOverrides = false) {
+    if (withOverrides && overrideValidationError) {
+      setActionError(overrideValidationError);
+      return;
+    }
     setBusyAction("retry");
     setActionError(null);
     try {
+      const cfg = manualDraftToConfig(manualOverrideDraft);
       const res = await triggerProjectDeploy(projectId, {
         async_mode: true,
-        branch: release?.branch || deployment?.branch || undefined,
+        branch: overrideBranch.trim() || release?.branch || deployment?.branch || undefined,
         ...(withOverrides
           ? {
+              deploy_mode: "manual",
+              auto_deploy: false,
+              auto_deploy_on_push: false,
+              source_mode: overrideSourceMode,
+              runtime: overrideRuntime,
               root_dir: overrideRootDir.trim() || ".",
+              root_directory: overrideRootDir.trim() || ".",
               install_cmd: overrideInstallCmd.trim(),
+              install_command: overrideInstallCmd.trim() || null,
               build_cmd: overrideBuildCmd.trim(),
+              build_command: overrideBuildCmd.trim() || null,
               start_cmd: overrideStartCmd.trim(),
+              start_command: overrideStartCmd.trim() || null,
               output_dir: overrideOutputDir.trim(),
+              output_directory: overrideOutputDir.trim() || null,
+              dockerfile_path:
+                overrideRuntime === "dockerfile"
+                  ? overrideDockerfilePath.trim() || "Dockerfile"
+                  : undefined,
+              app_port: overrideAppPort,
+              healthcheck_path: overrideHealthcheckPath.trim() || "/",
               release_command: overrideReleaseCmd.trim(),
+              manual_config: cfg,
             }
           : {}),
       });
@@ -378,26 +523,6 @@ export default function DeploymentDetailView({
     } catch (err) {
       setActionError(
         err instanceof Error ? err.message : `Failed to promote v${rel.version}.`
-      );
-    } finally {
-      setBusyAction(null);
-    }
-  }
-
-  async function handleToggleAutoDeploy() {
-    if (!deployment) return;
-    setBusyAction("auto_deploy");
-    setActionError(null);
-    try {
-      const updated = await updateProjectDeploymentSettings(projectId, {
-        auto_deploy: !deployment.auto_deploy,
-      });
-      setDetail((prev) => (prev ? { ...prev, deployment: updated } : prev));
-    } catch (err) {
-      setActionError(
-        err instanceof Error
-          ? err.message
-          : "Failed to toggle auto-deploy setting."
       );
     } finally {
       setBusyAction(null);
@@ -446,9 +571,12 @@ export default function DeploymentDetailView({
             {project && (
               <>
                 <span className="text-[#CBD5E1]">/</span>
-                <span className="truncate text-xs font-medium text-[#111827]">
+                <Link
+                  href={`/projects/${project.id}`}
+                  className="truncate text-xs font-medium text-[#64748B] hover:text-[#111827]"
+                >
                   {project.name}
-                </span>
+                </Link>
               </>
             )}
             {release && (
@@ -534,7 +662,26 @@ export default function DeploymentDetailView({
                     <span className="rounded border border-[#E5E7EB] bg-[#F8FAFC] px-1.5 py-0.5 font-mono text-[10px] text-[#64748B]">
                       {release.trigger_type || "manual"}
                     </span>
+                    <span className="rounded border border-[#A5F3FC] bg-[#ECFEFF] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#0E7490]">
+                      Manual · {deployment.runtime ?? overrideRuntime ?? "node20"}
+                    </span>
                   </div>
+
+                  {(project?.latest_remote_sha || project?.latest_commit_sha) &&
+                    (project.latest_remote_sha || project.latest_commit_sha) !==
+                      release.commit_sha && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-md border border-[#A5F3FC] bg-[#ECFEFF] px-3 py-1.5 text-xs text-[#0E7490]">
+                        <span className="font-semibold">New commit on GitHub:</span>
+                        <span className="font-mono">
+                          @{(project.latest_remote_sha || project.latest_commit_sha || "").slice(0, 7)}
+                        </span>
+                        {(project.latest_remote_commit_msg || project.latest_commit_message) && (
+                          <span className="truncate max-w-sm text-[#111827]">
+                            {project.latest_remote_commit_msg || project.latest_commit_message}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                   {deployment.url ? (
                     <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -614,20 +761,9 @@ export default function DeploymentDetailView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={busyAction === "auto_deploy"}
-                    onClick={() => void handleToggleAutoDeploy()}
-                    className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors ${
-                      deployment.auto_deploy
-                        ? "border-[#A5F3FC] bg-[#ECFEFF] text-[#0E7490]"
-                        : "border-[#E5E7EB] bg-white text-[#64748B] hover:text-[#111827]"
-                    }`}
-                  >
-                    <span>
-                      Auto-Deploy: {deployment.auto_deploy ? "On" : "Off"}
-                    </span>
-                  </button>
+                  <span className="inline-flex h-8 items-center rounded-md border border-[#E5E7EB] bg-[#F8FAFC] px-2.5 font-mono text-[11px] text-[#64748B]">
+                    Manual Trigger Only
+                  </span>
 
                   {effectiveStatus === "live" && deployment.url && (
                     <a
@@ -641,6 +777,24 @@ export default function DeploymentDetailView({
                     </a>
                   )}
 
+                  <input
+                    type="text"
+                    value={overrideBranch}
+                    onChange={(e) => setOverrideBranch(e.target.value)}
+                    aria-label="Target branch for deploy"
+                    placeholder="main"
+                    className="h-8 w-28 rounded-md border border-[#E5E7EB] bg-white px-2.5 font-mono text-xs text-[#111827]"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => setShowOverridesPanel((prev) => !prev)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-white px-2.5 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC]"
+                  >
+                    <Settings2 className="h-3.5 w-3.5 text-[#64748B]" />
+                    <span>Settings</span>
+                  </button>
+
                   <button
                     type="button"
                     disabled={busyAction === "retry"}
@@ -652,10 +806,57 @@ export default function DeploymentDetailView({
                     ) : (
                       <Rocket className="h-3.5 w-3.5 text-[#0891B2]" />
                     )}
-                    <span>Redeploy</span>
+                    <span>Deploy Now</span>
                   </button>
                 </div>
               </div>
+
+                {showOverridesPanel && effectiveStatus !== "failed" && (
+                  <div className="mt-4 border-t border-[#E5E7EB] pt-4 space-y-3">
+                    <ManualDeployConfigForm
+                      title="Manual Build & Runtime Configuration"
+                      value={manualOverrideDraft}
+                      onChange={handleOverrideDraftChange}
+                      showBranch={false}
+                      showSourceMode={true}
+                      showEnvVars={false}
+                      compact={true}
+                      validationError={overrideValidationError}
+                    />
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#64748B]">
+                        Release Command (Migrate)
+                      </label>
+                      <input
+                        type="text"
+                        value={overrideReleaseCmd}
+                        onChange={(e) => setOverrideReleaseCmd(e.target.value)}
+                        placeholder="Optional migration command"
+                        className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] bg-white px-2.5 font-mono text-xs"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={busyAction !== null || Boolean(overrideValidationError)}
+                        onClick={() => void handleSaveProjectConfigOnly()}
+                        className="h-8 rounded-md border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#111827] hover:bg-[#F8FAFC] disabled:opacity-50"
+                      >
+                        {busyAction === "save_settings" ? "Saving..." : "Save Settings"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null || Boolean(overrideValidationError)}
+                        onClick={() => void handleRetryDeploy(true)}
+                        className="h-8 rounded-md bg-[#0891B2] px-3 text-xs font-medium text-white hover:bg-[#0E7490] disabled:opacity-50"
+                      >
+                        Save &amp; Redeploy
+                      </button>
+                    </div>
+                  </div>
+                )}
 
               {/* Structured Build Stage Stepper */}
               <div className="mt-5 grid grid-cols-2 gap-2 border-t border-[#E5E7EB] pt-4 sm:grid-cols-4 lg:grid-cols-8">
@@ -812,84 +1013,37 @@ export default function DeploymentDetailView({
                 </div>
 
                 {showOverridesPanel && (
-                  <div className="mt-3 rounded-md border border-[#E5E7EB] bg-white p-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#64748B]">
-                        Root Directory
-                      </label>
-                      <input
-                        type="text"
-                        value={overrideRootDir}
-                        onChange={(e) => setOverrideRootDir(e.target.value)}
-                        className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] px-2.5 font-mono text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#64748B]">
-                        Output Directory
-                      </label>
-                      <input
-                        type="text"
-                        value={overrideOutputDir}
-                        onChange={(e) => setOverrideOutputDir(e.target.value)}
-                        className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] px-2.5 font-mono text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#64748B]">
-                        Install Command
-                      </label>
-                      <input
-                        type="text"
-                        value={overrideInstallCmd}
-                        onChange={(e) => setOverrideInstallCmd(e.target.value)}
-                        className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] px-2.5 font-mono text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#64748B]">
-                        Build Command
-                      </label>
-                      <input
-                        type="text"
-                        value={overrideBuildCmd}
-                        onChange={(e) => setOverrideBuildCmd(e.target.value)}
-                        className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] px-2.5 font-mono text-xs"
-                      />
-                    </div>
-                    <div className="sm:col-span-2 grid grid-cols-1 gap-3 sm:grid-cols-2 items-end">
-                      <div>
+                  <div className="mt-3 rounded-md border border-[#E5E7EB] bg-white p-4 space-y-3">
+                    <ManualDeployConfigForm
+                      title="Edit Manual Build & Runtime Overrides"
+                      value={manualOverrideDraft}
+                      onChange={handleOverrideDraftChange}
+                      showBranch={false}
+                      showSourceMode={true}
+                      showEnvVars={false}
+                      compact={true}
+                      validationError={overrideValidationError}
+                    />
+                    <div className="flex flex-wrap items-end gap-3">
+                      <div className="flex-1 min-w-[200px]">
                         <label className="block text-[11px] font-medium text-[#64748B]">
-                          Start Command
+                          Release Command (Migrate)
                         </label>
                         <input
                           type="text"
-                          value={overrideStartCmd}
-                          onChange={(e) => setOverrideStartCmd(e.target.value)}
+                          value={overrideReleaseCmd}
+                          onChange={(e) => setOverrideReleaseCmd(e.target.value)}
                           className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] px-2.5 font-mono text-xs"
                         />
                       </div>
-                      <div className="flex items-end gap-2">
-                        <div className="flex-1">
-                          <label className="block text-[11px] font-medium text-[#64748B]">
-                            Release Command (Migrate)
-                          </label>
-                          <input
-                            type="text"
-                            value={overrideReleaseCmd}
-                            onChange={(e) => setOverrideReleaseCmd(e.target.value)}
-                            className="mt-1 h-8 w-full rounded-md border border-[#E5E7EB] px-2.5 font-mono text-xs"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          disabled={busyAction === "retry"}
-                          onClick={() => void handleRetryDeploy(true)}
-                          className="h-8 rounded-md bg-[#0891B2] px-3 text-xs font-medium text-white hover:bg-[#0E7490] disabled:opacity-50"
-                        >
-                          Save &amp; Redeploy
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        disabled={busyAction === "retry" || Boolean(overrideValidationError)}
+                        onClick={() => void handleRetryDeploy(true)}
+                        className="h-8 rounded-md bg-[#0891B2] px-3 text-xs font-medium text-white hover:bg-[#0E7490] disabled:opacity-50"
+                      >
+                        Save &amp; Redeploy
+                      </button>
                     </div>
                   </div>
                 )}

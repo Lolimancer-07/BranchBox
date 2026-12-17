@@ -89,6 +89,10 @@ async def _seed_user_and_project(
                         workspace_volume_name=f"branchbox-ws-{project_id}",
                         workspace_status="stopped",
                         last_active_at=now,
+                        deploy_mode="manual",
+                        runtime="node20",
+                        start_command="npm start",
+                        app_port=3000,
                         created_at=now,
                     )
                 )
@@ -527,7 +531,6 @@ def test_pre_cutover_migration_gate_aborts_on_failure_and_cuts_over_on_success(
         return None
 
     monkeypatch.setattr(svc, "_stage_project_source", fake_stage_source)
-    monkeypatch.setattr(deploy_service_mod, "detect_stack", fake_detect_stack)
     monkeypatch.setattr(svc.orchestrator, "build_production_image", fake_build_prod_image)
     monkeypatch.setattr(svc.sandbox_manager, "start_deploy_release", fake_start_deploy_release)
     monkeypatch.setattr(svc.sandbox_manager, "attach_tenant_infra_to_network", fake_attach_infra)
@@ -554,8 +557,12 @@ def test_pre_cutover_migration_gate_aborts_on_failure_and_cuts_over_on_success(
     monkeypatch.setattr(svc.sandbox_manager, "ensure_deploy_network", fake_ensure_deploy_network)
     monkeypatch.setattr(svc.sandbox_manager, "run_one_off_migration", fake_run_one_off_migration)
 
-    # Deploy v1: auto-detected `npx prisma migrate deploy` passes -> v1 goes live
-    r1 = tc.post("/api/projects/proj_mig_1/deploy", json={"subdomain": "migapp"}, headers=headers)
+    # Deploy v1: explicit manual release_command `npx prisma migrate deploy` passes -> v1 goes live
+    r1 = tc.post(
+        "/api/projects/proj_mig_1/deploy",
+        json={"subdomain": "migapp", "release_command": "npx prisma migrate deploy"},
+        headers=headers,
+    )
     assert r1.status_code == 201, r1.text
     v1_body = r1.json()
     assert v1_body["status"] == "live"
@@ -638,7 +645,6 @@ def test_post_cutover_live_http_failure_triggers_auto_rollback(
         return False, 502, "HTTP 502 Bad Gateway"
 
     monkeypatch.setattr(svc, "_stage_project_source", fake_stage_source)
-    monkeypatch.setattr(deploy_service_mod, "detect_stack", fake_detect_stack)
     monkeypatch.setattr(svc.orchestrator, "build_production_image", fake_build_prod_image)
     monkeypatch.setattr(svc.sandbox_manager, "start_deploy_release", fake_start_deploy_release)
     monkeypatch.setattr(svc.sandbox_manager, "remove_deploy_release_resources", fake_remove_resources)
@@ -788,7 +794,6 @@ def test_multiservice_deploy_internal_dns_routes_and_hash_skip_rebuilds(
         return None
 
     monkeypatch.setattr(svc, "_stage_project_source", fake_stage_source)
-    monkeypatch.setattr(deploy_service_mod, "detect_stack", fake_detect_stack)
     monkeypatch.setattr(svc.orchestrator, "build_production_image", fake_build_prod_image)
     monkeypatch.setattr(svc.sandbox_manager, "ensure_project_network", fake_ensure_proj_net)
     monkeypatch.setattr(svc.sandbox_manager, "attach_tenant_infra_to_network", fake_attach_infra)

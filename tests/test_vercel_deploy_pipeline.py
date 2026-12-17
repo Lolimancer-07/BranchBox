@@ -453,6 +453,10 @@ async def test_async_deploy_sse_stream_persisted_logs_and_promote_rollback(
                     workspace_volume_name="branchbox-ws-stream1",
                     workspace_status="sleeping",
                     last_active_at=now,
+                    deploy_mode="manual",
+                    runtime="node20",
+                    start_command="npm start",
+                    app_port=3000,
                     created_at=now,
                 )
             )
@@ -532,12 +536,12 @@ async def test_async_deploy_sse_stream_persisted_logs_and_promote_rollback(
         resp = await client.post(
             f"/api/projects/{proj_id}/deploy?async=1",
             headers=headers,
-            json={"subdomain": "stream-web", "auto_deploy": True, "async_mode": True},
+            json={"subdomain": "stream-web", "auto_deploy": False, "async_mode": True},
         )
         assert resp.status_code == 201, resp.text
         dep_data = resp.json()
         rel1_id = dep_data["releases"][0]["id"]
-        assert dep_data["auto_deploy"] is True
+        assert dep_data["auto_deploy"] is False
 
         # Stream SSE until done
         sse_events: list[dict[str, Any]] = []
@@ -608,6 +612,10 @@ async def test_github_webhook_hmac_verification_and_auto_deploy(
                     workspace_volume_name="branchbox-ws-wh",
                     workspace_status="sleeping",
                     last_active_at=now,
+                    deploy_mode="manual",
+                    runtime="node20",
+                    start_command="npm start",
+                    app_port=3000,
                     created_at=now,
                 )
             )
@@ -620,6 +628,7 @@ async def test_github_webhook_hmac_verification_and_auto_deploy(
                     domain="webhook-site.apps.localtest.me",
                     status="live",
                     auto_deploy=True,
+                    deploy_mode="auto",
                     branch="main",
                     created_at=now,
                     updated_at=now,
@@ -674,17 +683,17 @@ async def test_github_webhook_hmac_verification_and_auto_deploy(
     )
     assert ok_resp.status_code == 200, ok_resp.text
     res_json = ok_resp.json()
-    assert res_json["triggered_projects"] == [proj_id]
-    assert len(res_json["deployment_ids"]) == 1
+    assert res_json["status"] == "manual_deploy_required"
+    assert res_json["triggered_projects"] == []
+    assert res_json["skipped_projects"] == [proj_id]
+    assert res_json["deployment_ids"] == []
     await asyncio.sleep(0.05)
-    assert len(enqueued_calls) == 1
-    assert enqueued_calls[0]["target_branch"] == "main"
+    assert len(enqueued_calls) == 0
 
     async with app.state.db.session() as s:
-        rel = await s.get(DeploymentRelease, res_json["deployment_ids"][0])
-        assert rel is not None
-        assert rel.trigger_type == "webhook"
-        assert rel.commit_message == "feat: deploy on push"
+        proj = await s.get(Project, proj_id)
+        assert proj is not None
+        assert proj.latest_commit_message == "feat: deploy on push"
 
 
 def test_error_classifier_precedence_and_file_location() -> None:

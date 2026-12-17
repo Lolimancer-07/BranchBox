@@ -17,6 +17,7 @@ from sqlalchemy.orm import selectinload
 from app.config import Settings
 from app.db import DatabaseManager
 from app.models import (
+    Deployment,
     Project,
     ProjectSecret,
     ProjectService as ProjectServiceModel,
@@ -27,23 +28,31 @@ from app.models import (
 from app.schemas import (
     BranchInstance,
     DeleteProjectResponse,
+    DeployMode,
     DetectedStack,
     GitStatusResponse,
+    HostingMode,
+    ManualDeployConfig,
+    ManualRuntime,
     ProjectCreateRequest,
     ProjectResponse,
     ProjectSecretInfo,
     ProjectSecretsResponse,
     ProjectServiceInput,
     ProjectServiceResponse,
+    ProjectUpdateRequest,
     SandboxSession,
     ServiceType,
     SessionOverrides,
+    SourceMode,
     WorkspaceStatus,
+    manual_config_from_overrides,
     validate_env_mapping,
 )
 from app.services.auth_service import AuthPrincipal, enforce_resource_owner
 from app.services.crypto_service import CryptoService
 from app.services.git_credentials import WorkspaceCredentialService
+from app.services.github_service import validate_branch_name
 from app.services.github_auth import GitHubAuthService, GitHubTokenExpiredError
 from app.services.sandbox_manager import SandboxManager
 from app.services.session_orchestrator import SessionOrchestrator
@@ -316,6 +325,23 @@ class ProjectService:
                 self._service_to_response(s)
                 for s in sorted(raw_svcs, key=lambda item: item.sort_order)
             ]
+        raw_deploy_mode = "manual"
+        deploy_mode: Literal["manual"] = "manual"
+        raw_runtime = str(getattr(project, "runtime", "node20") or "node20")
+        runtime: ManualRuntime = (
+            raw_runtime  # type: ignore[assignment]
+            if raw_runtime in {"node20", "python312", "polyglot", "static", "dockerfile"}
+            else "node20"
+        )
+        raw_source_mode = str(getattr(project, "source_mode", "git") or "git")
+        source_mode: SourceMode = "workspace" if raw_source_mode == "workspace" else "git"
+        raw_hosting_mode = str(getattr(project, "hosting_mode", "scale_to_zero") or "scale_to_zero")
+        hosting_mode: HostingMode = "always_on" if raw_hosting_mode == "always_on" else "scale_to_zero"
+        idle_sleep_minutes = max(1, int(getattr(project, "idle_sleep_minutes", 15) or 15))
+        raw_latest_commit_at = getattr(project, "latest_commit_at", None)
+        latest_commit_at_dt = ensure_utc(raw_latest_commit_at) if raw_latest_commit_at is not None else None
+        latest_sha = getattr(project, "latest_commit_sha", None)
+        latest_msg = getattr(project, "latest_commit_message", None)
         return ProjectResponse(
             id=project.id,
             name=project.name,
@@ -340,6 +366,26 @@ class ProjectService:
             managed_pg_db=getattr(project, "managed_pg_db", None),
             managed_redis_enabled=bool(getattr(project, "managed_redis_enabled", False)),
             managed_redis_user=getattr(project, "managed_redis_user", None),
+            deploy_mode=deploy_mode,
+            auto_deploy_on_push=False,
+            runtime=runtime,
+            root_directory=str(getattr(project, "root_directory", None) or "."),
+            install_command=getattr(project, "install_command", None),
+            build_command=getattr(project, "build_command", None),
+            start_command=getattr(project, "start_command", None),
+            output_directory=getattr(project, "output_directory", None),
+            dockerfile_path=getattr(project, "dockerfile_path", None),
+            app_port=int(getattr(project, "app_port", 3000) or 3000),
+            healthcheck_path=str(getattr(project, "healthcheck_path", None) or "/"),
+            source_mode=source_mode,
+            hosting_mode=hosting_mode,
+            idle_sleep_minutes=idle_sleep_minutes,
+            latest_commit_sha=latest_sha,
+            latest_commit_message=latest_msg,
+            latest_remote_sha=latest_sha,
+            latest_remote_commit_msg=latest_msg,
+            latest_commit_branch=getattr(project, "latest_commit_branch", None),
+            latest_commit_at=latest_commit_at_dt.isoformat() if latest_commit_at_dt is not None else None,
             services=svc_list,
         )
 
@@ -456,7 +502,10 @@ class ProjectService:
     ) -> ProjectResponse:
         user = await self._require_account_user(principal)
         await self._check_project_quota(user.id)
-        if payload.auto_start:
+        should_start_workspace = payload.auto_start
+        if payload.deploy_immediately and "auto_start" not in payload.model_fields_set:
+            should_start_workspace = False
+        if should_start_workspace:
             await self._check_running_workspace_quota(user.id)
 
         project_id = f"proj-{secrets.token_hex(6)}"
@@ -464,7 +513,54 @@ class ProjectService:
         tail_name = (payload.repo_url.rstrip("/").rsplit("/", 1)[-1]).removesuffix(".git")
         display_name = (payload.name or tail_name or "workspace").strip()[:120]
         slug = f"{_sanitize_slug_part(display_name)}-{project_id[-6:]}"
-        branch = (payload.branch or "main").strip() or "main"
+        branch = validate_branch_name((payload.branch or "main").strip() or "main")
+
+        eff_root_dir = (
+            payload.root_directory
+            if "root_directory" in payload.model_fields_set or not (payload.overrides and payload.overrides.root_subdir)
+            else (payload.overrides.root_subdir or ".")
+        )
+        eff_install_cmd = (
+            payload.install_command
+            if payload.install_command is not None
+            else (payload.overrides.install_cmd if payload.overrides else None)
+        )
+        eff_build_cmd = (
+            payload.build_command
+            if payload.build_command is not None
+            else (payload.overrides.build_cmd if payload.overrides else None)
+        )
+        eff_start_cmd = (
+            payload.start_command
+            if payload.start_command is not None
+            else (payload.overrides.start_cmd if payload.overrides else None)
+        )
+        eff_output_dir = (
+            payload.output_directory
+            if payload.output_directory is not None
+            else (payload.overrides.output_dir if payload.overrides else None)
+        )
+        eff_dockerfile_path = (
+            payload.dockerfile_path
+            if "dockerfile_path" in payload.model_fields_set
+            else ((payload.overrides.dockerfile_path if payload.overrides and payload.overrides.dockerfile_path else None) or "Dockerfile")
+        )
+        eff_app_port = (
+            payload.app_port
+            if "app_port" in payload.model_fields_set
+            else ((payload.overrides.port if payload.overrides and payload.overrides.port else None) or 3000)
+        )
+        eff_health_path = payload.healthcheck_path or "/"
+
+        if (
+            payload.deploy_immediately
+            and payload.runtime in {"node20", "python312", "polyglot"}
+            and not eff_start_cmd
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"start_command is required when deploying manual {payload.runtime} projects.",
+            )
 
         settings_dict: dict[str, Any] = {}
         if payload.overrides is not None:
@@ -498,6 +594,20 @@ class ProjectService:
                     workspace_status="stopped",
                     last_active_at=now,
                     settings_json=json.dumps(settings_dict),
+                    deploy_mode="manual",
+                    auto_deploy_on_push=False,
+                    runtime=payload.runtime,
+                    root_directory=eff_root_dir or ".",
+                    install_command=eff_install_cmd,
+                    build_command=eff_build_cmd,
+                    start_command=eff_start_cmd,
+                    output_directory=eff_output_dir,
+                    dockerfile_path=eff_dockerfile_path,
+                    app_port=eff_app_port,
+                    healthcheck_path=eff_health_path,
+                    source_mode=payload.source_mode,
+                    hosting_mode=payload.hosting_mode,
+                    idle_sleep_minutes=payload.idle_sleep_minutes,
                     created_at=now,
                 )
                 db_session.add(proj)
@@ -528,7 +638,7 @@ class ProjectService:
             if payload.attach_managed_redis:
                 await self.tenant_infra.ensure_project_redis(project_id)
 
-        if not payload.auto_start:
+        if not should_start_workspace:
             loaded_proj, secret_count = await self._load_project_internal(project_id)
             return self._to_response(loaded_proj, secret_count=secret_count)
 
@@ -539,13 +649,37 @@ class ProjectService:
         )
 
         gh_token = override_github_token or await self._resolve_user_github_token(user.id)
+        ws_manual_cfg = payload.manual_config
+        ws_overrides = payload.overrides
+        if ws_manual_cfg is not None:
+            ws_overrides = ws_manual_cfg.to_session_overrides(ws_overrides)
+        elif proj.start_command or proj.runtime in {"static", "dockerfile"}:
+            ws_manual_cfg = ManualDeployConfig.model_validate(
+                {
+                    "runtime": proj.runtime,
+                    "root_directory": proj.root_directory or ".",
+                    "install_command": proj.install_command,
+                    "build_command": proj.build_command,
+                    "start_command": proj.start_command,
+                    "output_directory": proj.output_directory or ("dist" if proj.runtime == "static" else None),
+                    "dockerfile_path": proj.dockerfile_path or "Dockerfile",
+                    "app_port": proj.app_port or 3000,
+                    "healthcheck_path": proj.healthcheck_path or "/",
+                    "branch": branch,
+                    "source_mode": proj.source_mode,
+                    "hosting_mode": proj.hosting_mode,
+                    "idle_sleep_minutes": proj.idle_sleep_minutes,
+                }
+            )
+            ws_overrides = ws_manual_cfg.to_session_overrides(ws_overrides)
         try:
             session = await self.orchestrator.create_session(
                 proj.repo_url or payload.repo_url,
                 [branch],
                 token=gh_token,
                 owner_id=user.id,
-                overrides=payload.overrides,
+                overrides=ws_overrides,
+                manual_config=ws_manual_cfg,
                 persistent_project_id=project_id,
                 workspace_volume_name=volume_name,
                 extra_env_vars=effective_secrets,
@@ -607,6 +741,9 @@ class ProjectService:
         )
 
         now = utcnow()
+        up_manual_cfg: ManualDeployConfig | None = None
+        if overrides is not None:
+            up_manual_cfg = manual_config_from_overrides(overrides, branch="local", source_mode="workspace")
         async with self.db.session() as db_session:
             async with db_session.begin():
                 proj = Project(
@@ -621,6 +758,18 @@ class ProjectService:
                     workspace_status="starting",
                     last_active_at=now,
                     settings_json=json.dumps(settings_dict),
+                    deploy_mode="manual",
+                    auto_deploy_on_push=False,
+                    runtime=(up_manual_cfg.runtime if up_manual_cfg else "node20"),
+                    root_directory=(up_manual_cfg.root_directory if up_manual_cfg else "."),
+                    install_command=(up_manual_cfg.install_command if up_manual_cfg else None),
+                    build_command=(up_manual_cfg.build_command if up_manual_cfg else None),
+                    start_command=(up_manual_cfg.start_command if up_manual_cfg else None),
+                    output_directory=(up_manual_cfg.output_directory if up_manual_cfg else None),
+                    dockerfile_path=(up_manual_cfg.dockerfile_path if up_manual_cfg else "Dockerfile"),
+                    app_port=(up_manual_cfg.app_port if up_manual_cfg else 3000),
+                    healthcheck_path=(up_manual_cfg.healthcheck_path if up_manual_cfg else "/"),
+                    source_mode="workspace",
                     created_at=now,
                 )
                 db_session.add(proj)
@@ -649,6 +798,7 @@ class ProjectService:
                 compressed_size_bytes=compressed_size_bytes,
                 owner_id=user.id,
                 overrides=overrides,
+                manual_config=up_manual_cfg,
                 persistent_project_id=project_id,
                 workspace_volume_name=volume_name,
                 extra_env_vars=validated_secrets,
@@ -713,6 +863,112 @@ class ProjectService:
         if auto_wake and project.workspace_status in {"sleeping", "stopped"}:
             return await self.wake_project(project_id=project_id, principal=principal)
         return self._to_response(project, secret_count=secret_count)
+
+    async def update_project(
+        self,
+        *,
+        project_id: str,
+        principal: AuthPrincipal,
+        payload: ProjectUpdateRequest,
+    ) -> ProjectResponse:
+        await self._load_owned_project(project_id, principal)
+
+        if self.tenant_infra is not None:
+            if payload.attach_managed_pg is True:
+                await self.tenant_infra.ensure_project_postgres(project_id)
+            if payload.attach_managed_redis is True:
+                await self.tenant_infra.ensure_project_redis(project_id)
+
+        fields = payload.model_fields_set
+        async with self.db.session() as db_session:
+            async with db_session.begin():
+                proj = (
+                    await db_session.execute(
+                        select(Project)
+                        .options(selectinload(Project.services))
+                        .where(Project.id == project_id)
+                    )
+                ).scalar_one()
+                if "name" in fields and payload.name is not None:
+                    proj.name = payload.name.strip()[:120]
+                next_branch = payload.default_branch if "default_branch" in fields else (
+                    payload.branch if "branch" in fields else None
+                )
+                if next_branch is not None and next_branch.strip():
+                    proj.default_branch = validate_branch_name(next_branch.strip())
+                proj.deploy_mode = "manual"
+                proj.auto_deploy_on_push = False
+                if "runtime" in fields and payload.runtime is not None:
+                    proj.runtime = payload.runtime
+                if "root_directory" in fields:
+                    proj.root_directory = payload.root_directory or "."
+                if "install_command" in fields:
+                    proj.install_command = payload.install_command
+                if "build_command" in fields:
+                    proj.build_command = payload.build_command
+                if "start_command" in fields:
+                    proj.start_command = payload.start_command
+                if "output_directory" in fields:
+                    proj.output_directory = payload.output_directory
+                if "dockerfile_path" in fields:
+                    proj.dockerfile_path = payload.dockerfile_path
+                if "app_port" in fields and payload.app_port is not None:
+                    proj.app_port = int(payload.app_port)
+                if "healthcheck_path" in fields and payload.healthcheck_path is not None:
+                    proj.healthcheck_path = payload.healthcheck_path
+                if "source_mode" in fields and payload.source_mode is not None:
+                    proj.source_mode = payload.source_mode
+                if "hosting_mode" in fields and payload.hosting_mode is not None:
+                    proj.hosting_mode = payload.hosting_mode
+                if "idle_sleep_minutes" in fields and payload.idle_sleep_minutes is not None:
+                    proj.idle_sleep_minutes = int(payload.idle_sleep_minutes)
+
+                # Keep deployment configuration synchronized with updated project settings.
+                dep_rows = (
+                    await db_session.execute(select(Deployment).where(Deployment.project_id == project_id))
+                ).scalars().all()
+                now = utcnow()
+                for dep in dep_rows:
+                    if next_branch is not None and next_branch.strip():
+                        dep.branch = proj.default_branch
+                    dep.deploy_mode = "manual"
+                    dep.auto_deploy = False
+                    if "runtime" in fields and payload.runtime is not None:
+                        dep.runtime = proj.runtime
+                        if proj.runtime == "static":
+                            dep.service_type = "static"
+                            dep.scale_to_zero = False
+                        elif dep.service_type == "static":
+                            dep.service_type = "web"
+                    if "root_directory" in fields:
+                        dep.root_dir = proj.root_directory
+                    if "install_command" in fields:
+                        dep.install_cmd = proj.install_command
+                    if "build_command" in fields:
+                        dep.build_cmd = proj.build_command
+                    if "start_command" in fields:
+                        dep.start_cmd = proj.start_command
+                    if "output_directory" in fields:
+                        dep.output_dir = proj.output_directory
+                    if "dockerfile_path" in fields:
+                        dep.dockerfile_path = proj.dockerfile_path
+                    if "app_port" in fields and payload.app_port is not None:
+                        dep.app_port = proj.app_port
+                    if "healthcheck_path" in fields and payload.healthcheck_path is not None:
+                        dep.healthcheck_path = proj.healthcheck_path
+                    if "source_mode" in fields and payload.source_mode is not None:
+                        dep.source_mode = proj.source_mode
+                    if "hosting_mode" in fields and payload.hosting_mode is not None:
+                        dep.hosting_mode = proj.hosting_mode
+                        if dep.service_type not in {"static", "worker"}:
+                            dep.scale_to_zero = proj.hosting_mode == "scale_to_zero"
+                    if "idle_sleep_minutes" in fields and payload.idle_sleep_minutes is not None:
+                        dep.idle_sleep_minutes = proj.idle_sleep_minutes
+                        dep.idle_timeout_seconds = proj.idle_sleep_minutes * 60
+                    dep.updated_at = now
+
+        loaded_proj, secret_count = await self._load_project_internal(project_id)
+        return self._to_response(loaded_proj, secret_count=secret_count)
 
     async def wake_project(
         self,
@@ -781,12 +1037,33 @@ class ProjectService:
                     detail="Uploaded workspace runtime image is unavailable; re-upload the folder to rebuild.",
                 )
             gh_token = override_github_token or await self._resolve_user_github_token(project.user_id)
+            wake_manual_cfg: ManualDeployConfig | None = None
+            if project.start_command or project.runtime in {"static", "dockerfile"}:
+                wake_manual_cfg = ManualDeployConfig.model_validate(
+                    {
+                        "runtime": project.runtime,
+                        "root_directory": project.root_directory or ".",
+                        "install_command": project.install_command,
+                        "build_command": project.build_command,
+                        "start_command": project.start_command,
+                        "output_directory": project.output_directory or ("dist" if project.runtime == "static" else None),
+                        "dockerfile_path": project.dockerfile_path or "Dockerfile",
+                        "app_port": project.app_port or 3000,
+                        "healthcheck_path": project.healthcheck_path or "/",
+                        "branch": project.default_branch,
+                        "source_mode": getattr(project, "source_mode", "git") or "git",
+                        "hosting_mode": getattr(project, "hosting_mode", "scale_to_zero") or "scale_to_zero",
+                        "idle_sleep_minutes": int(getattr(project, "idle_sleep_minutes", 15) or 15),
+                    }
+                )
+                overrides = wake_manual_cfg.to_session_overrides(overrides)
             session = await self.orchestrator.create_session(
                 project.repo_url,
                 [project.default_branch],
                 token=gh_token,
                 owner_id=project.user_id,
                 overrides=overrides,
+                manual_config=wake_manual_cfg,
                 persistent_project_id=project.id,
                 workspace_volume_name=project.workspace_volume_name,
                 extra_env_vars=decrypted_secrets,

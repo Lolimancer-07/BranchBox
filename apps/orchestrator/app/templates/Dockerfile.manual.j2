@@ -1,0 +1,101 @@
+# syntax=docker/dockerfile:1
+{% if is_static %}
+{% if not install_command and not build_command and not export_static_scratch %}
+FROM nginx:1.27-alpine
+RUN rm -f /etc/nginx/conf.d/*.conf \
+    && mkdir -p /tmp/nginx_client_temp /tmp/nginx_proxy_temp /tmp/nginx_fastcgi_temp /tmp/nginx_uwsgi_temp /tmp/nginx_scgi_temp /usr/share/nginx/html \
+    && chown -R nginx:nginx /tmp /usr/share/nginx/html /var/cache/nginx /var/log/nginx
+COPY {{ static_copy_src }} /usr/share/nginx/html
+RUN printf 'worker_processes auto;\npid /tmp/nginx.pid;\nerror_log /dev/stderr notice;\nevents { worker_connections 1024; }\nhttp {\n  include /etc/nginx/mime.types;\n  default_type application/octet-stream;\n  client_body_temp_path /tmp/nginx_client_temp;\n  proxy_temp_path /tmp/nginx_proxy_temp;\n  fastcgi_temp_path /tmp/nginx_fastcgi_temp;\n  uwsgi_temp_path /tmp/nginx_uwsgi_temp;\n  scgi_temp_path /tmp/nginx_scgi_temp;\n  server {\n    listen {{ app_port }};\n    server_name _;\n    root /usr/share/nginx/html;\n    index index.html;\n    location / { try_files $uri $uri/ /index.html; }\n  }\n}\n' > /etc/nginx/nginx.conf
+EXPOSE {{ app_port }}
+USER nginx
+CMD ["nginx", "-g", "daemon off;"]
+{% else %}
+FROM {{ base_image }} AS bb-builder
+
+WORKDIR /app
+{% for key in build_arg_keys %}
+ARG {{ key }}
+{% endfor %}
+
+COPY {{ copy_src }} /app/
+
+{% if install_command %}
+RUN {{ install_command }}
+{% endif %}
+{% if build_command %}
+RUN {{ build_command }}
+{% endif %}
+
+RUN mkdir -p /tmp/bb-manual-static \
+    && if [ ! -d "/app/{{ output_dir_rel }}" ]; then \
+         echo "Configured static output_directory '{{ output_dir_rel }}' does not exist after build." >&2; \
+         exit 1; \
+       fi \
+    && cp -a "/app/{{ output_dir_rel }}/." /tmp/bb-manual-static/
+
+{% if export_static_scratch %}
+FROM scratch
+COPY --from=bb-builder /tmp/bb-manual-static/ /
+{% else %}
+FROM nginx:1.27-alpine
+RUN rm -f /etc/nginx/conf.d/*.conf \
+    && mkdir -p /tmp/nginx_client_temp /tmp/nginx_proxy_temp /tmp/nginx_fastcgi_temp /tmp/nginx_uwsgi_temp /tmp/nginx_scgi_temp /usr/share/nginx/html \
+    && chown -R nginx:nginx /tmp /usr/share/nginx/html /var/cache/nginx /var/log/nginx
+COPY --from=bb-builder /tmp/bb-manual-static /usr/share/nginx/html
+RUN printf 'worker_processes auto;\npid /tmp/nginx.pid;\nerror_log /dev/stderr notice;\nevents { worker_connections 1024; }\nhttp {\n  include /etc/nginx/mime.types;\n  default_type application/octet-stream;\n  client_body_temp_path /tmp/nginx_client_temp;\n  proxy_temp_path /tmp/nginx_proxy_temp;\n  fastcgi_temp_path /tmp/nginx_fastcgi_temp;\n  uwsgi_temp_path /tmp/nginx_uwsgi_temp;\n  scgi_temp_path /tmp/nginx_scgi_temp;\n  server {\n    listen {{ app_port }};\n    server_name _;\n    root /usr/share/nginx/html;\n    index index.html;\n    location / { try_files $uri $uri/ /index.html; }\n  }\n}\n' > /etc/nginx/nginx.conf
+EXPOSE {{ app_port }}
+USER nginx
+CMD ["nginx", "-g", "daemon off;"]
+{% endif %}
+{% endif %}
+{% else %}
+FROM {{ base_image }}
+
+{% if install_polyglot_cold_node %}
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg \
+    && mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g pnpm \
+    && rm -rf /var/lib/apt/lists/*
+{% endif %}
+
+WORKDIR /app
+
+{% for key in build_arg_keys %}
+ARG {{ key }}
+{% endfor %}
+
+COPY {{ copy_src }} /app/
+{% if unify_workspace %}
+COPY .branchbox/branchbox-entry.sh /usr/local/bin/branchbox-entry.sh
+COPY .branchbox/git-credential-branchbox /usr/local/bin/git-credential-branchbox
+RUN chmod +x /usr/local/bin/branchbox-entry.sh /usr/local/bin/git-credential-branchbox
+{% endif %}
+
+{% if install_command %}
+RUN {{ install_command }}
+{% endif %}
+{% if build_command %}
+RUN {{ build_command }}
+{% endif %}
+
+RUN rm -rf /app/.branchbox
+
+ENV PORT={{ app_port }} \
+    HOST=0.0.0.0 \
+    HOSTNAME=0.0.0.0 \
+    HOME=/tmp \
+    MPLCONFIGDIR=/tmp/matplotlib \
+    XDG_CACHE_HOME=/tmp/.cache \
+    npm_config_cache=/tmp/.npm \
+    PIP_CACHE_DIR=/tmp/.pip
+
+EXPOSE {{ app_port }}
+{% if unify_workspace %}
+ENTRYPOINT ["/usr/local/bin/branchbox-entry.sh"]
+{% endif %}
+CMD {{ start_cmd_exec_json }}
+{% endif %}

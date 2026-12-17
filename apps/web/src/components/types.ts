@@ -126,6 +126,30 @@ export interface ServiceOverride {
   is_primary_web?: boolean;
 }
 
+export type DeployMode = "manual" | "auto";
+export type ManualRuntime = "node20" | "python312" | "polyglot" | "static" | "dockerfile";
+export type SourceMode = "git" | "workspace";
+export type HostingMode = "scale_to_zero" | "always_on";
+
+export interface ManualDeployConfig {
+  deploy_mode: "manual";
+  runtime: ManualRuntime;
+  root_directory: string;
+  install_command?: string | null;
+  build_command?: string | null;
+  start_command?: string | null;
+  output_directory?: string | null;
+  dockerfile_path?: string | null;
+  app_port: number;
+  healthcheck_path: string;
+  env_vars: Record<string, string>;
+  branch: string;
+  source_mode: SourceMode;
+  hosting_mode: HostingMode;
+  idle_sleep_minutes: number;
+  auto_deploy_on_push: boolean;
+}
+
 export interface SessionOverrides {
   root_subdir?: string | null;
   selected_apps?: string[];
@@ -151,6 +175,10 @@ export interface SessionOverrides {
   allow_submodules?: boolean;
   allow_lfs?: boolean;
   strip_amd64_platform?: boolean;
+  deploy_mode?: DeployMode | null;
+  runtime?: ManualRuntime | null;
+  healthcheck_path?: string | null;
+  source_mode?: SourceMode | null;
 }
 
 export interface MonorepoAppCandidate {
@@ -346,6 +374,7 @@ export interface SandboxSession {
   timings?: StageTimings | null;
   overrides_configured?: boolean;
   override_root_subdir?: string | null;
+  manual_config?: ManualDeployConfig | null;
 }
 
 export interface ExtendSessionResponse {
@@ -603,7 +632,28 @@ export interface ProjectResponse {
   secret_count?: number;
   managed_pg_enabled?: boolean;
   managed_redis_enabled?: boolean;
+  deploy_mode?: DeployMode;
+  auto_deploy_on_push?: boolean;
+  runtime?: ManualRuntime;
+  root_directory?: string;
+  install_command?: string | null;
+  build_command?: string | null;
+  start_command?: string | null;
+  output_directory?: string | null;
+  dockerfile_path?: string | null;
+  app_port?: number;
+  healthcheck_path?: string;
+  source_mode?: SourceMode;
+  hosting_mode?: HostingMode;
+  idle_sleep_minutes?: number;
+  latest_commit_sha?: string | null;
+  latest_commit_message?: string | null;
+  latest_remote_sha?: string | null;
+  latest_remote_commit_msg?: string | null;
+  latest_commit_branch?: string | null;
+  latest_commit_at?: string | null;
   services?: ProjectServiceResponse[];
+  latest_deployment?: DeploymentResponse | null;
 }
 
 export interface ProjectSecretItem {
@@ -964,6 +1014,14 @@ export interface DeploymentResponse {
   start_cmd?: string | null;
   output_dir?: string | null;
   release_command?: string | null;
+  deploy_mode?: DeployMode;
+  runtime?: ManualRuntime;
+  dockerfile_path?: string | null;
+  app_port?: number;
+  healthcheck_path?: string;
+  source_mode?: SourceMode;
+  hosting_mode?: HostingMode;
+  idle_sleep_minutes?: number;
   managed_pg_enabled?: boolean;
   managed_redis_enabled?: boolean;
   services?: ProjectServiceResponse[];

@@ -50,6 +50,29 @@ def upstream_port_redis_key(instance_id: str) -> str:
     return f"branchbox:upstream_port:{instance_id}"
 
 
+async def check_tcp_port(host: str, port: int, timeout_seconds: float = 2.0) -> bool:
+    """Return True if a TCP connection succeeds against host:port within timeout_seconds."""
+    clean_host = (host or "").strip()
+    if not clean_host or not (1 <= int(port) <= 65535):
+        return False
+    writer = None
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(clean_host, int(port)),
+            timeout=max(0.2, float(timeout_seconds)),
+        )
+        return True
+    except (OSError, TimeoutError, ValueError):
+        return False
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
 def rank_candidate_ports(
     ports: set[int] | list[int],
     *,
@@ -464,7 +487,11 @@ async def inspect_polyglot_health(
                     ),
                     tcp_only=stack.healthcheck.tcp_only if stack.healthcheck else False,
                 )
-                if router_ready and http_verified:
+                if router_ready and (
+                    http_verified
+                    or (code in (401, 404) and cand_port in candidate_ports)
+                ):
+                    http_verified = True
                     verified_port = cand_port
                     primary_blocker = "ready"
                     break
@@ -898,13 +925,22 @@ async def wait_for_deploy_ready(
                     expected_status=expected_status,
                     provider="file",
                 )
-                if router_ok and http_ok:
+                if router_ok and (http_ok or (code is not None and code < 500 and code != 426)):
                     resolved = candidate_ports[0]
                     if log_cb is not None:
                         await log_cb(
                             f"[deploy] Candidate healthy on :{resolved} via Traefik probe (HTTP {code})"
                         )
                     return resolved
+                if router_ok and code in (401, 404):
+                    resolved = candidate_ports[0]
+                    tcp_ok = discovery.exec_supported or await check_tcp_port(tap_container_name, 8081)
+                    if tcp_ok:
+                        if log_cb is not None:
+                            await log_cb(
+                                f"[deploy] HTTP {code} on {health_path}; TCP port :{resolved} fallback passed"
+                            )
+                        return resolved
                 if err:
                     last_err = err
                 elif code is not None:
@@ -983,6 +1019,9 @@ async def verify_live_public_http(
     timeout_seconds: float = 15.0,
     path: str = "/",
     allow_4xx_non_gateway: bool = False,
+    tcp_fallback_host: str | None = None,
+    tcp_fallback_port: int | None = None,
+    tcp_fallback_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[bool, int | None, str]:
     """Verify the newly routed live domain responds cleanly through Traefik after cutover."""
     base = traefik_proxy_url.strip().rstrip("/")
@@ -1011,6 +1050,17 @@ async def verify_live_public_http(
                     return True, resp.status_code, f"HTTP {resp.status_code}"
                 if allow_4xx_non_gateway and 400 <= resp.status_code < 500 and resp.status_code != 404:
                     return True, resp.status_code, f"HTTP {resp.status_code}"
+                if resp.status_code in (401, 404):
+                    tcp_ok = False
+                    if tcp_fallback_check is not None:
+                        try:
+                            tcp_ok = bool(await tcp_fallback_check())
+                        except Exception:
+                            tcp_ok = False
+                    if not tcp_ok and tcp_fallback_host and tcp_fallback_port:
+                        tcp_ok = await check_tcp_port(tcp_fallback_host, tcp_fallback_port)
+                    if tcp_ok:
+                        return True, resp.status_code, f"HTTP {resp.status_code} (TCP fallback ok)"
                 last_err = f"HTTP {resp.status_code} from {domain}{req_path}"
             except httpx.ConnectError as exc:
                 connect_errors += 1

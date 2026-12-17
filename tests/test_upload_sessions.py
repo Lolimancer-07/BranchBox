@@ -87,8 +87,9 @@ def _mock_pipeline(monkeypatch: pytest.MonkeyPatch, orchestrator: Any) -> dict[s
         cache_key: str = "",
         telemetry_out: Any = None,
         heal_opts: Any = None,
+        **kwargs: Any,
     ) -> None:
-        del img_name, public_env, build_log, sys_log, cache_registry, telemetry_out, heal_opts
+        del img_name, public_env, build_log, sys_log, cache_registry, telemetry_out, heal_opts, kwargs
         recorded["clone_dirs"].append(clone_dir)
         recorded["stacks"].append(stack)
         recorded.setdefault("single_stack_cache_keys", []).append(cache_key)
@@ -194,7 +195,7 @@ async def test_upload_lifecycle_rate_limit_cache_git_guards_and_cleanup(
             "my-local-app/server.js": b"console.log('v1');\n",
         }
     )
-    overrides = json.dumps({"preview_mode": "fast", "port": 4100, "env_overrides": {"API_SECRET": "super-secret-value"}})
+    overrides = json.dumps({"deploy_mode": "manual", "runtime": "node20", "start_cmd": "node server.js", "preview_mode": "fast", "port": 4100, "env_overrides": {"API_SECRET": "super-secret-value"}})
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
@@ -352,11 +353,13 @@ async def test_upload_lockfile_change_rotates_cache_key(
             "/api/sessions/upload",
             headers=headers,
             files={"archive": ("demo.zip", zip_v1, "application/zip")},
+            data={"overrides_json": json.dumps({"deploy_mode": "manual", "runtime": "node20", "start_cmd": "node app.js"})},
         )
         r2 = await ac.post(
             "/api/sessions/upload",
             headers=headers,
             files={"archive": ("demo.zip", zip_v2, "application/zip")},
+            data={"overrides_json": json.dumps({"deploy_mode": "manual", "runtime": "node20", "start_cmd": "node app.js"})},
         )
         assert r1.status_code == 201 and r2.status_code == 201
         for sid in (r1.json()["session_id"], r2.json()["session_id"]):
@@ -469,6 +472,7 @@ async def test_upload_rate_limit_enforced(
                 "/api/sessions/upload",
                 headers=headers,
                 files={"archive": ("site.zip", valid_zip, "application/zip")},
+                data={"overrides_json": json.dumps({"deploy_mode": "manual", "runtime": "static", "output_dir": "."})},
             )
             assert ok.status_code == 201
             launched.append(ok.json()["session_id"])
@@ -477,6 +481,7 @@ async def test_upload_rate_limit_enforced(
             "/api/sessions/upload",
             headers=headers,
             files={"archive": ("site.zip", valid_zip, "application/zip")},
+            data={"overrides_json": json.dumps({"deploy_mode": "manual", "runtime": "static", "output_dir": "."})},
         )
         assert limited.status_code == 429
         assert limited.headers["x-ratelimit-remaining"] == "0"

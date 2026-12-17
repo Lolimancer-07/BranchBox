@@ -487,9 +487,12 @@ export default function ProjectsDashboard({
                         >
                           <div className="min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="truncate text-sm font-semibold text-[#111827]">
+                              <Link
+                                href={`/projects/${project.id}`}
+                                className="truncate text-sm font-semibold text-[#111827] hover:text-[#0891B2] hover:underline"
+                              >
                                 {project.name}
-                              </span>
+                              </Link>
                               <WorkspaceStatusBadge status={project.workspace_status} />
                               <span className="inline-flex items-center gap-1 rounded border border-[#E5E7EB] bg-[#F8FAFC] px-1.5 py-0.5 text-[10px] font-medium text-[#475569]">
                                 {project.source_type === "upload" ? (
@@ -508,6 +511,20 @@ export default function ProjectsDashboard({
                                 <GitBranch className="h-2.5 w-2.5 text-[#64748B]" />
                                 {project.default_branch}
                               </span>
+                              <span className="inline-flex items-center rounded border border-[#A5F3FC] bg-[#ECFEFF] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#0E7490]">
+                                Manual · {project.runtime ?? "node20"}
+                              </span>
+                              {project.latest_commit_sha && !project.auto_deploy_on_push && (
+                                <span
+                                  title={project.latest_commit_message || undefined}
+                                  className="inline-flex items-center gap-1 rounded border border-[#A5F3FC] bg-[#ECFEFF] px-1.5 py-0.5 text-[10px] font-medium text-[#0E7490]"
+                                >
+                                  New commit available ·{" "}
+                                  <span className="font-mono">
+                                    @{project.latest_commit_sha.slice(0, 7)}
+                                  </span>
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#64748B]">
@@ -600,7 +617,7 @@ export default function ProjectsDashboard({
                               className="inline-flex h-7 items-center gap-1 rounded-md border border-[#0891B2] bg-[#ECFEFF] px-2.5 text-xs font-medium text-[#0E7490] hover:bg-[#CFFAFE] disabled:opacity-50"
                             >
                               <Rocket className="h-3 w-3 text-[#0891B2]" />
-                              <span>Deploy</span>
+                              <span>Deploy Now</span>
                             </button>
 
                             {isConfirmingDelete ? (
@@ -675,7 +692,14 @@ export default function ProjectsDashboard({
           projectId={deployProject.id}
           projectName={deployProject.name}
           defaultBranch={deployProject.default_branch}
+          project={deployProject}
           isOpen={true}
+          onProjectUpdated={(updatedProj) => {
+            setProjects((prev) =>
+              prev.map((p) => (p.id === updatedProj.id ? updatedProj : p))
+            );
+            setDeployProject(updatedProj);
+          }}
           onClose={() => setDeployProject(null)}
         />
       )}

@@ -311,15 +311,15 @@ async def test_session_orchestrator_auto_heals_ts_error_end_to_end(isolated_app:
         cache_key: str = "",
         telemetry_out: Any = None,
         heal_opts: Any = None,
+        **kwargs: Any,
     ) -> None:
-        del img_name, stack, public_env, sys_log, cache_registry, cache_key, telemetry_out
+        del img_name, stack, public_env, sys_log, cache_registry, cache_key, telemetry_out, kwargs
         build_calls.append(heal_opts)
-        if len(build_calls) == 1:
-            await build_log("components/twin-3d-viewer.tsx(42,10): error TS2322: Property 'skyColor' does not exist.")
-            await build_log('ERROR: failed to solve: process "/bin/sh -c pnpm run build" did not complete successfully: exit code: 1')
-            raise BuildError("pnpm run build failed")
-        assert heal_opts is not None and heal_opts.ts_eslint_bypassed is True
-        assert (clone_dir / "next.config.branchbox_orig.ts").is_file()
+        await build_log("components/twin-3d-viewer.tsx(42,10): error TS2322: Property 'skyColor' does not exist.")
+        await build_log('ERROR: failed to solve: process "/bin/sh -c pnpm run build" did not complete successfully: exit code: 1')
+        # Deterministic manual mode must never inject ignoreBuildErrors or mutate next.config.ts behind user's back
+        assert not (clone_dir / "next.config.branchbox_orig.ts").exists()
+        raise BuildError("pnpm run build failed")
 
     monkeypatch.setattr(orch, "_build_single_stack", fake_build_single_stack)
 
@@ -346,9 +346,18 @@ async def test_session_orchestrator_auto_heals_ts_error_end_to_end(isolated_app:
     monkeypatch.setattr(orch.sandbox_manager, "wait_until_ready", fake_wait_ready)
     monkeypatch.setattr(orch, "_start_runtime_log_stream", lambda *_a, **_kw: None)
 
+    from app.schemas import ManualDeployConfig
+
     session = await orch.create_session(
         repo_url="https://github.com/Lolimancer-07/UAV_Digital_Twin",
         branches=["main"],
+        manual_config=ManualDeployConfig(
+            runtime="node20",
+            install_command="pnpm install",
+            build_command="pnpm run build",
+            start_command="pnpm start",
+            app_port=3000,
+        ),
     )
     session_task = orch._session_tasks.get(session.session_id)
     if session_task is not None:
@@ -357,13 +366,14 @@ async def test_session_orchestrator_auto_heals_ts_error_end_to_end(isolated_app:
     updated_session = await orch.get_session(session.session_id)
     assert updated_session is not None
     updated_inst: BranchInstance = updated_session.instances[0]
-    assert updated_inst.status == "running"
-    assert len(build_calls) == 2
+    assert updated_inst.status == "failed"
+    assert updated_inst.error_code == "typescript_error"
+    assert updated_inst.diagnostic is not None
+    assert updated_inst.diagnostic.error_code == "typescript_error"
+    assert len(build_calls) == 1
     assert any(
-        "[auto-heal] Detected TypeScript error in components/twin-3d-viewer.tsx" in ln
-        for ln in published_logs
+        "error TS2322" in ln for ln in published_logs
     )
-    assert any("TypeScript" in item and "fast-preview" in item for item in updated_inst.auto_heals)
 
 
 @pytest.mark.asyncio
@@ -382,21 +392,16 @@ async def test_session_orchestrator_auto_heal_caps_retries_and_skips_unrecoverab
     async def _noop_build_log(_msg: str) -> None:
         return None
 
-    fast_stack = DetectedStack(mode="standard", preview_mode="fast", has_node=True, resource_profile="polyglot_ml")
+    fast_stack = DetectedStack(mode="manual", preview_mode="fast", has_node=True, resource_profile="polyglot_ml")
 
-    # 1. Capped at max 2 recovery attempts (3 build attempts total: initial + 2 retries)
+    # 1. Deterministic manual builds execute once without guessing or silently retrying
     attempts = 0
 
     async def always_failing_chain(**kwargs: Any) -> None:
         nonlocal attempts
         attempts += 1
         blog = kwargs["build_log"]
-        if attempts == 1:
-            await blog("ERR_PNPM_OUTDATED_LOCKFILE lockfile mismatch")
-        elif attempts == 2:
-            await blog("FATAL ERROR: JavaScript heap out of memory")
-        else:
-            await blog("components/twin-3d-viewer.tsx(1,1): error TS2322: bad")
+        await blog("components/twin-3d-viewer.tsx(1,1): error TS2322: bad")
         raise BuildError(f"fail #{attempts}")
 
     monkeypatch.setattr(orch, "_build_single_stack", always_failing_chain)
@@ -408,7 +413,7 @@ async def test_session_orchestrator_auto_heal_caps_retries_and_skips_unrecoverab
             branch_slug="main",
             clone_dir=base_dir,
             img_name="img-cap",
-            stack=fast_stack.model_copy(update={"mode": "nixpacks"}),
+            stack=fast_stack,
             secondary_urls={},
             public_env={},
             ws_url=None,
@@ -416,7 +421,7 @@ async def test_session_orchestrator_auto_heal_caps_retries_and_skips_unrecoverab
             build_log=_noop_build_log,
             sys_log=_sys_log,
         )
-    assert attempts == 3  # 1 initial + max 2 auto-heals
+    assert attempts == 1  # Strictly deterministic single attempt
 
     # 2. Never retries unrecoverable errors
     unrec_attempts = 0
@@ -436,7 +441,7 @@ async def test_session_orchestrator_auto_heal_caps_retries_and_skips_unrecoverab
             branch_slug="main",
             clone_dir=base_dir,
             img_name="img-unrec",
-            stack=fast_stack.model_copy(update={"mode": "nixpacks"}),
+            stack=fast_stack,
             secondary_urls={},
             public_env={},
             ws_url=None,
@@ -464,7 +469,7 @@ async def test_session_orchestrator_auto_heal_caps_retries_and_skips_unrecoverab
             branch_slug="main",
             clone_dir=base_dir,
             img_name="img-prod",
-            stack=fast_stack.model_copy(update={"mode": "nixpacks", "preview_mode": "production"}),
+            stack=fast_stack.model_copy(update={"preview_mode": "production"}),
             secondary_urls={},
             public_env={},
             ws_url=None,
@@ -474,33 +479,32 @@ async def test_session_orchestrator_auto_heal_caps_retries_and_skips_unrecoverab
         )
     assert prod_attempts == 1
 
-    # 4. OOM recovery passes node_max_old_space_mb=2048 for 3g profile and succeeds on retry
+    # 4. OOM surfaces directly without silent retry/mutation
     oom_opts: list[Any] = []
 
-    async def oom_then_ok(**kwargs: Any) -> None:
+    async def oom_fail(**kwargs: Any) -> None:
         oom_opts.append(kwargs.get("heal_opts"))
-        if len(oom_opts) == 1:
-            await kwargs["build_log"]("JavaScript heap out of memory")
-            raise BuildError("oom")
+        await kwargs["build_log"]("JavaScript heap out of memory")
+        raise BuildError("oom")
 
-    monkeypatch.setattr(orch, "_build_single_stack", oom_then_ok)
-    await orch._build_with_fallbacks(
-        session_id="sess-oom",
-        instance_id="inst-4",
-        branch_name="main",
-        branch_slug="main",
-        clone_dir=base_dir,
-        img_name="img-oom",
-        stack=fast_stack.model_copy(update={"mode": "nixpacks", "resource_profile": "polyglot_ml"}),
-        secondary_urls={},
-        public_env={},
-        ws_url=None,
-        hydrated_vars={},
-        build_log=_noop_build_log,
-        sys_log=_sys_log,
-    )
-    assert len(oom_opts) == 2
-    assert oom_opts[1].node_max_old_space_mb == 2048
+    monkeypatch.setattr(orch, "_build_single_stack", oom_fail)
+    with pytest.raises(BuildError):
+        await orch._build_with_fallbacks(
+            session_id="sess-oom",
+            instance_id="inst-4",
+            branch_name="main",
+            branch_slug="main",
+            clone_dir=base_dir,
+            img_name="img-oom",
+            stack=fast_stack,
+            secondary_urls={},
+            public_env={},
+            ws_url=None,
+            hydrated_vars={},
+            build_log=_noop_build_log,
+            sys_log=_sys_log,
+        )
+    assert len(oom_opts) == 1
 
 
 @pytest.mark.asyncio

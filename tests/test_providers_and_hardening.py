@@ -207,7 +207,14 @@ def test_private_token_endpoints_respect_private_repos_flag(isolated_app: Any) -
     for path, payload in (
         ("/api/repos/branches", {"repo_url": "https://gitlab.com/acme/app"}),
         ("/api/repos/inspect", {"repo_url": "https://gitlab.com/acme/app"}),
-        ("/api/sessions", {"repo_url": "https://gitlab.com/acme/app", "branches": ["main"]}),
+        (
+            "/api/sessions",
+            {
+                "repo_url": "https://gitlab.com/acme/app",
+                "branches": ["main"],
+                "manual_config": {"runtime": "node20", "start_command": "npm start", "app_port": 3000},
+            },
+        ),
     ):
         resp = tc.post(path, headers=auth_headers, json=payload)
         assert resp.status_code == 422

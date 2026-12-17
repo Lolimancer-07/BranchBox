@@ -102,6 +102,39 @@ def validate_safe_relpath(raw: str | None, *, field_name: str = "path", allow_do
         raise ValueError(f"{field_name} cannot be empty.")
     return norm
 
+def validate_healthcheck_path(raw: str | None) -> str:
+    """Validate and normalize an HTTP healthcheck path (always starts with '/')."""
+    if raw is None:
+        return "/"
+    cleaned = raw.strip()
+    if not cleaned:
+        return "/"
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned) or "\x00" in cleaned:
+        raise ValueError("healthcheck_path must not contain whitespace or control characters.")
+    if ".." in PurePosixPath(cleaned).parts:
+        raise ValueError("healthcheck_path must not contain '..'.")
+    if not cleaned.startswith("/"):
+        cleaned = f"/{cleaned}"
+    return cleaned
+
+
+def _clean_optional_cmd(raw: str | None, *, field_name: str = "command") -> str | None:
+    if raw is None:
+        return None
+    if "\x00" in raw:
+        raise ValueError(f"{field_name} contains disallowed NUL bytes.")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _clean_optional_relpath(raw: str | None, *, field_name: str, allow_dot: bool = True) -> str | None:
+    if raw is None:
+        return None
+    if not raw.strip():
+        return None
+    return validate_safe_relpath(raw, field_name=field_name, allow_dot=allow_dot)
+
+
 BranchStatus = Literal[
     "queued",
     "cloning",
@@ -123,8 +156,13 @@ SessionAggregateStatus = Literal[
 
 ResourceProfile = Literal["small", "standard", "large", "ml", "polyglot_ml"]
 PreviewMode = Literal["fast", "production"]
+DeployMode = Literal["manual", "auto"]
+ManualRuntime = Literal["node20", "python312", "polyglot", "static", "dockerfile"]
+SourceMode = Literal["git", "workspace"]
+HostingMode = Literal["scale_to_zero", "always_on"]
 ServiceType = Literal["web", "static", "worker"]
 BuildMode = Literal[
+    "manual",
     "standard",
     "nixpacks",
     "polyglot_supervisor",
@@ -394,6 +432,24 @@ class SessionOverrides(BaseModel):
     services: list[ServiceOverride] = Field(default_factory=list, max_length=8)
     allow_submodules: bool = False
     allow_lfs: bool = False
+    deploy_mode: DeployMode | None = None
+    runtime: ManualRuntime | None = None
+    healthcheck_path: str | None = Field(default=None, max_length=255)
+    source_mode: SourceMode | None = None
+
+    @field_validator("deploy_mode", mode="before")
+    @classmethod
+    def _coerce_deploy_mode(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return "manual"
+
+    @field_validator("healthcheck_path")
+    @classmethod
+    def _validate_hc_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_healthcheck_path(value)
 
     @field_validator("root_subdir", "dockerfile_path", "output_dir")
     @classmethod
@@ -436,15 +492,192 @@ class SessionOverrides(BaseModel):
         return validate_env_mapping(values, max_keys=64, label="env_overrides")
 
 
+class ManualEnvVarItem(BaseModel):
+    key: str = Field(..., min_length=1, max_length=128)
+    value: str = Field(default="", max_length=4096)
+
+
+class ManualDeployConfig(BaseModel):
+    """Unified 100%-manual configuration contract across Projects, Deploys, Sessions, and MCP."""
+
+    deploy_mode: Literal["manual"] = "manual"
+    runtime: ManualRuntime
+    root_directory: str = Field(default=".", max_length=255)
+    install_command: str | None = Field(default=None, max_length=1024)
+    build_command: str | None = Field(default=None, max_length=1024)
+    start_command: str | None = Field(default=None, max_length=1024)
+    output_directory: str | None = Field(default=None, max_length=255)
+    dockerfile_path: str | None = Field(default="Dockerfile", max_length=255)
+    app_port: int = Field(default=3000, ge=1, le=65535)
+    healthcheck_path: str = Field(default="/", max_length=255)
+    env_vars: dict[str, str] = Field(default_factory=dict)
+    branch: str = Field(default="main", min_length=1, max_length=255)
+    source_mode: SourceMode = "git"
+    hosting_mode: HostingMode = "scale_to_zero"
+    idle_sleep_minutes: int = Field(default=15, ge=1, le=1440)
+    auto_deploy_on_push: bool = False
+
+    @field_validator("deploy_mode", mode="before")
+    @classmethod
+    def _normalize_deploy_mode(cls, value: Any) -> Literal["manual"]:
+        if value is not None and str(value).strip().lower() not in {"", "manual", "auto"}:
+            raise ValueError("deploy_mode must be 'manual'.")
+        return "manual"
+
+    @field_validator("root_directory")
+    @classmethod
+    def _validate_root_directory(cls, value: str) -> str:
+        return validate_safe_relpath(value, field_name="root_directory", allow_dot=True) or "."
+
+    @field_validator("output_directory", "dockerfile_path")
+    @classmethod
+    def _validate_optional_paths(cls, value: str | None, info: Any) -> str | None:
+        fname = str(info.field_name)
+        return _clean_optional_relpath(value, field_name=fname, allow_dot=(fname == "output_directory"))
+
+    @field_validator("install_command", "build_command", "start_command")
+    @classmethod
+    def _validate_cmds(cls, value: str | None, info: Any) -> str | None:
+        return _clean_optional_cmd(value, field_name=str(info.field_name))
+
+    @field_validator("healthcheck_path")
+    @classmethod
+    def _validate_healthcheck(cls, value: str) -> str:
+        return validate_healthcheck_path(value)
+
+    @field_validator("branch")
+    @classmethod
+    def _validate_branch(cls, value: str) -> str:
+        clean = (value or "").strip()
+        if not clean:
+            raise ValueError("branch cannot be empty.")
+        return clean[:255]
+
+    @field_validator("env_vars", mode="before")
+    @classmethod
+    def _validate_env_vars(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        raw_map: dict[str, str] = {}
+        if isinstance(value, dict):
+            raw_map = {str(k): str(v) for k, v in value.items()}
+        elif isinstance(value, list):
+            for entry in value:
+                if isinstance(entry, ManualEnvVarItem):
+                    raw_map[entry.key] = entry.value
+                elif isinstance(entry, dict) and "key" in entry:
+                    raw_map[str(entry["key"])] = str(entry.get("value", ""))
+                else:
+                    raise ValueError("env_vars list entries must contain 'key' and 'value'.")
+        else:
+            raise ValueError("env_vars must be a mapping or list of {key, value} items.")
+        return validate_env_mapping(raw_map, max_keys=64, label="env_vars")
+
+    @field_validator("auto_deploy_on_push", mode="before")
+    @classmethod
+    def _normalize_auto_deploy(cls, value: Any) -> bool:
+        return bool(value)
+
+    @model_validator(mode="after")
+    def _enforce_runtime_requirements(self) -> "ManualDeployConfig":
+        if self.runtime in {"node20", "python312", "polyglot"} and not self.start_command:
+            raise ValueError(f"start_command is required for manual '{self.runtime}' deployments.")
+        if self.runtime == "static":
+            if "output_directory" in self.model_fields_set and not self.output_directory:
+                raise ValueError("output_directory is required when runtime is 'static' (use '.' for plain HTML).")
+            if not self.output_directory:
+                self.output_directory = "dist"
+            self.start_command = None
+        elif self.runtime == "dockerfile":
+            self.start_command = None
+            if not self.dockerfile_path:
+                self.dockerfile_path = "Dockerfile"
+        return self
+
+    def to_session_overrides(self, existing: SessionOverrides | None = None) -> SessionOverrides:
+        base_env = dict(existing.env_overrides) if existing else {}
+        base_env.update(self.env_vars)
+        updates: dict[str, Any] = {
+            "deploy_mode": "manual",
+            "runtime": self.runtime,
+            "root_subdir": None if self.root_directory == "." else self.root_directory,
+            "install_cmd": self.install_command,
+            "build_cmd": self.build_command,
+            "start_cmd": self.start_command,
+            "output_dir": self.output_directory,
+            "dockerfile_path": self.dockerfile_path if self.runtime == "dockerfile" else None,
+            "port": self.app_port,
+            "healthcheck_path": self.healthcheck_path,
+            "source_mode": self.source_mode,
+            "env_overrides": base_env,
+        }
+        if existing is not None:
+            return existing.model_copy(update=updates)
+        return SessionOverrides(**updates)
+
+
+def manual_config_from_overrides(
+    overrides: SessionOverrides,
+    *,
+    branch: str = "main",
+    source_mode: SourceMode = "git",
+) -> ManualDeployConfig:
+    """Resolve and strictly validate ManualDeployConfig from SessionOverrides."""
+    runtime: ManualRuntime | None = overrides.runtime
+    if runtime is None:
+        if overrides.service_type == "static" or overrides.output_dir is not None:
+            runtime = "static"
+        elif overrides.dockerfile_path:
+            runtime = "dockerfile"
+        elif overrides.start_cmd:
+            runtime = "node20"
+    if runtime is None:
+        raise ValueError(
+            "Explicit manual runtime is required (node20, python312, polyglot, static, or dockerfile)."
+        )
+    hc_path = overrides.healthcheck_path or (
+        overrides.healthcheck.path if overrides.healthcheck is not None else "/"
+    )
+    payload: dict[str, Any] = {
+        "deploy_mode": "manual",
+        "runtime": runtime,
+        "root_directory": overrides.root_subdir or ".",
+        "install_command": overrides.install_cmd,
+        "build_command": overrides.build_cmd,
+        "start_command": overrides.start_cmd,
+        "dockerfile_path": overrides.dockerfile_path or "Dockerfile",
+        "app_port": overrides.port or 3000,
+        "healthcheck_path": hc_path,
+        "env_vars": dict(overrides.env_overrides),
+        "branch": branch or "main",
+        "source_mode": overrides.source_mode or source_mode,
+    }
+    if overrides.output_dir is not None or runtime == "static":
+        payload["output_directory"] = overrides.output_dir
+    return ManualDeployConfig.model_validate(payload)
+
+
 class CreateSessionRequest(BaseModel):
     repo_url: str = Field(..., min_length=1, max_length=512)
     branches: list[str] = Field(default_factory=list)
     branch: str | None = Field(default=None, max_length=255)
     overrides: SessionOverrides | None = None
+    manual_config: ManualDeployConfig | None = None
+    runtime: ManualRuntime | None = None
+    root_directory: str | None = Field(default=None, max_length=255)
+    install_command: str | None = Field(default=None, max_length=1024)
+    build_command: str | None = Field(default=None, max_length=1024)
+    start_command: str | None = Field(default=None, max_length=1024)
+    output_directory: str | None = Field(default=None, max_length=255)
+    dockerfile_path: str | None = Field(default=None, max_length=255)
+    app_port: int | None = Field(default=None, ge=1, le=65535)
+    healthcheck_path: str | None = Field(default=None, max_length=255)
+    env_vars: dict[str, str] | list[ManualEnvVarItem] | None = None
+    source_mode: SourceMode | None = None
     allow_tier_c: bool = True
 
     @model_validator(mode="after")
-    def _normalize_branches(self) -> "CreateSessionRequest":
+    def _normalize_and_validate_manual(self) -> "CreateSessionRequest":
         raw = list(self.branches)
         if not raw and self.branch:
             raw = [self.branch]
@@ -461,7 +694,43 @@ class CreateSessionRequest(BaseModel):
         if len(cleaned) > 3:
             raise ValueError("At most 3 branches can be launched in a single session.")
         self.branches = cleaned
-        return self
+
+        if self.manual_config is not None:
+            self.overrides = self.manual_config.to_session_overrides(self.overrides)
+            return self
+
+        if self.runtime is not None:
+            cfg_payload: dict[str, Any] = {
+                "runtime": self.runtime,
+                "root_directory": self.root_directory or (self.overrides.root_subdir if self.overrides else None) or ".",
+                "install_command": self.install_command if self.install_command is not None else (self.overrides.install_cmd if self.overrides else None),
+                "build_command": self.build_command if self.build_command is not None else (self.overrides.build_cmd if self.overrides else None),
+                "start_command": self.start_command if self.start_command is not None else (self.overrides.start_cmd if self.overrides else None),
+                "dockerfile_path": self.dockerfile_path or (self.overrides.dockerfile_path if self.overrides else None) or "Dockerfile",
+                "app_port": self.app_port or (self.overrides.port if self.overrides else None) or 3000,
+                "healthcheck_path": self.healthcheck_path or (self.overrides.healthcheck_path if self.overrides else None) or "/",
+                "env_vars": self.env_vars if self.env_vars is not None else (dict(self.overrides.env_overrides) if self.overrides else {}),
+                "branch": cleaned[0],
+                "source_mode": self.source_mode or (self.overrides.source_mode if self.overrides else None) or "git",
+            }
+            if self.output_directory is not None or (self.overrides and self.overrides.output_dir is not None):
+                cfg_payload["output_directory"] = self.output_directory if self.output_directory is not None else self.overrides.output_dir
+            self.manual_config = ManualDeployConfig.model_validate(cfg_payload)
+            self.overrides = self.manual_config.to_session_overrides(self.overrides)
+            return self
+
+        if self.overrides is not None:
+            self.manual_config = manual_config_from_overrides(
+                self.overrides,
+                branch=cleaned[0],
+                source_mode=self.source_mode or "git",
+            )
+            self.overrides = self.manual_config.to_session_overrides(self.overrides)
+            return self
+
+        raise ValueError(
+            "Manual configuration (manual_config or runtime + start_command) is required to launch a session."
+        )
 
 
 class AddCompareBranchRequest(BaseModel):
@@ -557,6 +826,7 @@ class SandboxSession(BaseModel):
     timings: StageTimings | None = None
     overrides_configured: bool = False
     override_root_subdir: str | None = None
+    manual_config: ManualDeployConfig | None = None
 
 
 class InspectRepoRequest(BaseModel):
@@ -606,7 +876,55 @@ class CompatibilityReport(BaseModel):
 
 class RetrySessionRequest(BaseModel):
     overrides: SessionOverrides | None = None
+    manual_config: ManualDeployConfig | None = None
+    runtime: ManualRuntime | None = None
+    root_directory: str | None = Field(default=None, max_length=255)
+    install_command: str | None = Field(default=None, max_length=1024)
+    build_command: str | None = Field(default=None, max_length=1024)
+    start_command: str | None = Field(default=None, max_length=1024)
+    output_directory: str | None = Field(default=None, max_length=255)
+    dockerfile_path: str | None = Field(default=None, max_length=255)
+    app_port: int | None = Field(default=None, ge=1, le=65535)
+    healthcheck_path: str | None = Field(default=None, max_length=255)
+    env_vars: dict[str, str] | list[ManualEnvVarItem] | None = None
+    source_mode: SourceMode | None = None
     branches: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _normalize_retry_manual(self) -> "RetrySessionRequest":
+        if self.manual_config is not None:
+            self.overrides = self.manual_config.to_session_overrides(self.overrides)
+            return self
+        if self.runtime is not None:
+            cfg_payload: dict[str, Any] = {
+                "runtime": self.runtime,
+                "root_directory": self.root_directory or (self.overrides.root_subdir if self.overrides else None) or ".",
+                "install_command": self.install_command if self.install_command is not None else (self.overrides.install_cmd if self.overrides else None),
+                "build_command": self.build_command if self.build_command is not None else (self.overrides.build_cmd if self.overrides else None),
+                "start_command": self.start_command if self.start_command is not None else (self.overrides.start_cmd if self.overrides else None),
+                "dockerfile_path": self.dockerfile_path or (self.overrides.dockerfile_path if self.overrides else None) or "Dockerfile",
+                "app_port": self.app_port or (self.overrides.port if self.overrides else None) or 3000,
+                "healthcheck_path": self.healthcheck_path or (self.overrides.healthcheck_path if self.overrides else None) or "/",
+                "env_vars": self.env_vars if self.env_vars is not None else (dict(self.overrides.env_overrides) if self.overrides else {}),
+                "source_mode": self.source_mode or (self.overrides.source_mode if self.overrides else None) or "git",
+            }
+            if self.output_directory is not None or (self.overrides and self.overrides.output_dir is not None):
+                cfg_payload["output_directory"] = self.output_directory if self.output_directory is not None else self.overrides.output_dir
+            self.manual_config = ManualDeployConfig.model_validate(cfg_payload)
+            self.overrides = self.manual_config.to_session_overrides(self.overrides)
+        elif self.overrides is not None and (
+            self.overrides.runtime is not None
+            or self.overrides.start_cmd is not None
+            or self.overrides.dockerfile_path is not None
+            or self.overrides.output_dir is not None
+        ):
+            self.manual_config = manual_config_from_overrides(
+                self.overrides,
+                branch=(self.branches[0] if self.branches else "main"),
+                source_mode=self.source_mode or "git",
+            )
+            self.overrides = self.manual_config.to_session_overrides(self.overrides)
+        return self
 
 
 class PrewarmResponse(BaseModel):
@@ -1077,15 +1395,192 @@ class ProjectCreateRequest(BaseModel):
     branch: str | None = Field(default=None, max_length=255)
     overrides: SessionOverrides | None = None
     secrets: dict[str, str] = Field(default_factory=dict)
-    auto_start: bool = True
+    auto_start: bool = False
+    deploy_immediately: bool = False
+    manual_config: ManualDeployConfig | None = None
+    deploy_mode: Literal["manual"] = "manual"
+    auto_deploy_on_push: bool = False
+    runtime: ManualRuntime = "node20"
+    root_directory: str = Field(default=".", max_length=255)
+    install_command: str | None = Field(default=None, max_length=1024)
+    build_command: str | None = Field(default=None, max_length=1024)
+    start_command: str | None = Field(default=None, max_length=1024)
+    output_directory: str | None = Field(default=None, max_length=255)
+    dockerfile_path: str | None = Field(default="Dockerfile", max_length=255)
+    app_port: int = Field(default=3000, ge=1, le=65535)
+    healthcheck_path: str = Field(default="/", max_length=255)
+    env_vars: dict[str, str] | list[ManualEnvVarItem] | None = None
+    source_mode: SourceMode = "git"
+    hosting_mode: HostingMode = "scale_to_zero"
+    idle_sleep_minutes: int = Field(default=15, ge=1, le=1440)
     attach_managed_pg: bool = False
     attach_managed_redis: bool = False
     services: list[ProjectServiceInput] = Field(default_factory=list, max_length=8)
+
+    @field_validator("deploy_mode", mode="before")
+    @classmethod
+    def _force_manual_create(cls, value: Any) -> Literal["manual"]:
+        return "manual"
+
+    @model_validator(mode="after")
+    def _sync_manual_config(self) -> "ProjectCreateRequest":
+        if self.manual_config is not None:
+            mc = self.manual_config
+            self.deploy_mode = "manual"
+            self.runtime = mc.runtime
+            self.root_directory = mc.root_directory
+            self.install_command = mc.install_command
+            self.build_command = mc.build_command
+            self.start_command = mc.start_command
+            self.output_directory = mc.output_directory
+            self.dockerfile_path = mc.dockerfile_path
+            self.app_port = mc.app_port
+            self.healthcheck_path = mc.healthcheck_path
+            self.source_mode = mc.source_mode
+            self.hosting_mode = mc.hosting_mode
+            self.idle_sleep_minutes = mc.idle_sleep_minutes
+            if not self.branch and mc.branch:
+                self.branch = mc.branch
+            if mc.env_vars:
+                self.secrets = {**mc.env_vars, **self.secrets}
+            self.auto_deploy_on_push = False
+        elif self.env_vars is not None:
+            normalized_env = ManualDeployConfig._validate_env_vars(self.env_vars)
+            self.secrets = {**normalized_env, **self.secrets}
+        self.auto_deploy_on_push = False
+        if self.deploy_immediately:
+            eff_start = self.start_command if self.start_command is not None else (self.overrides.start_cmd if self.overrides else None)
+            eff_root = self.root_directory or (self.overrides.root_subdir if self.overrides else None) or "."
+            eff_install = self.install_command if self.install_command is not None else (self.overrides.install_cmd if self.overrides else None)
+            eff_build = self.build_command if self.build_command is not None else (self.overrides.build_cmd if self.overrides else None)
+            eff_output = self.output_directory if self.output_directory is not None else (self.overrides.output_dir if self.overrides else None)
+            eff_df = self.dockerfile_path or (self.overrides.dockerfile_path if self.overrides else None) or "Dockerfile"
+            eff_port = self.app_port or (self.overrides.port if self.overrides else None) or 3000
+            ManualDeployConfig.model_validate(
+                {
+                    "runtime": self.runtime,
+                    "root_directory": eff_root,
+                    "install_command": eff_install,
+                    "build_command": eff_build,
+                    "start_command": eff_start,
+                    "output_directory": eff_output,
+                    "dockerfile_path": eff_df,
+                    "app_port": eff_port,
+                    "healthcheck_path": self.healthcheck_path,
+                    "branch": self.branch or "main",
+                    "source_mode": self.source_mode,
+                    "hosting_mode": self.hosting_mode,
+                    "idle_sleep_minutes": self.idle_sleep_minutes,
+                }
+            )
+        return self
+
+    @field_validator("root_directory")
+    @classmethod
+    def _validate_root_dir(cls, value: str) -> str:
+        return validate_safe_relpath(value, field_name="root_directory", allow_dot=True) or "."
+
+    @field_validator("output_directory", "dockerfile_path")
+    @classmethod
+    def _validate_opt_paths(cls, value: str | None, info: Any) -> str | None:
+        return _clean_optional_relpath(
+            value,
+            field_name=str(info.field_name),
+            allow_dot=(str(info.field_name) == "output_directory"),
+        )
+
+    @field_validator("install_command", "build_command", "start_command")
+    @classmethod
+    def _validate_cmds(cls, value: str | None, info: Any) -> str | None:
+        return _clean_optional_cmd(value, field_name=str(info.field_name))
+
+    @field_validator("healthcheck_path")
+    @classmethod
+    def _validate_health_path(cls, value: str) -> str:
+        return validate_healthcheck_path(value)
 
     @field_validator("secrets")
     @classmethod
     def _validate_secrets(cls, values: dict[str, str]) -> dict[str, str]:
         return validate_env_mapping(values, max_keys=64, label="secrets", block_reserved=True)
+
+
+class ProjectUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    default_branch: str | None = Field(default=None, max_length=255)
+    branch: str | None = Field(default=None, max_length=255)
+    manual_config: ManualDeployConfig | None = None
+    deploy_mode: Literal["manual"] | None = None
+    auto_deploy_on_push: bool | None = None
+    runtime: ManualRuntime | None = None
+    root_directory: str | None = Field(default=None, max_length=255)
+    install_command: str | None = Field(default=None, max_length=1024)
+    build_command: str | None = Field(default=None, max_length=1024)
+    start_command: str | None = Field(default=None, max_length=1024)
+    output_directory: str | None = Field(default=None, max_length=255)
+    dockerfile_path: str | None = Field(default=None, max_length=255)
+    app_port: int | None = Field(default=None, ge=1, le=65535)
+    healthcheck_path: str | None = Field(default=None, max_length=255)
+    source_mode: SourceMode | None = None
+    hosting_mode: HostingMode | None = None
+    idle_sleep_minutes: int | None = Field(default=None, ge=1, le=1440)
+    attach_managed_pg: bool | None = None
+    attach_managed_redis: bool | None = None
+
+    @field_validator("deploy_mode", mode="before")
+    @classmethod
+    def _force_manual_update(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return "manual"
+
+    @model_validator(mode="after")
+    def _sync_manual_update(self) -> "ProjectUpdateRequest":
+        if self.manual_config is not None:
+            mc = self.manual_config
+            self.deploy_mode = "manual"
+            self.runtime = mc.runtime
+            self.root_directory = mc.root_directory
+            self.install_command = mc.install_command
+            self.build_command = mc.build_command
+            self.start_command = mc.start_command
+            self.output_directory = mc.output_directory
+            self.dockerfile_path = mc.dockerfile_path
+            self.app_port = mc.app_port
+            self.healthcheck_path = mc.healthcheck_path
+            self.source_mode = mc.source_mode
+            self.hosting_mode = mc.hosting_mode
+            self.idle_sleep_minutes = mc.idle_sleep_minutes
+            self.auto_deploy_on_push = False
+            if mc.branch:
+                self.default_branch = mc.branch
+        return self
+
+    @field_validator("root_directory", "output_directory", "dockerfile_path")
+    @classmethod
+    def _validate_paths(cls, value: str | None, info: Any) -> str | None:
+        fname = str(info.field_name)
+        if fname == "root_directory":
+            if value is None:
+                return None
+            return validate_safe_relpath(value, field_name=fname, allow_dot=True) or "."
+        return _clean_optional_relpath(
+            value,
+            field_name=fname,
+            allow_dot=(fname == "output_directory"),
+        )
+
+    @field_validator("install_command", "build_command", "start_command")
+    @classmethod
+    def _validate_cmds(cls, value: str | None, info: Any) -> str | None:
+        return _clean_optional_cmd(value, field_name=str(info.field_name))
+
+    @field_validator("healthcheck_path")
+    @classmethod
+    def _validate_hc(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_healthcheck_path(value)
 
 
 class ProjectSecretsUpsertRequest(BaseModel):
@@ -1133,7 +1628,28 @@ class ProjectResponse(BaseModel):
     managed_pg_db: str | None = None
     managed_redis_enabled: bool = False
     managed_redis_user: str | None = None
+    deploy_mode: Literal["manual"] = "manual"
+    auto_deploy_on_push: bool = False
+    runtime: ManualRuntime = "node20"
+    root_directory: str = "."
+    install_command: str | None = None
+    build_command: str | None = None
+    start_command: str | None = None
+    output_directory: str | None = None
+    dockerfile_path: str | None = "Dockerfile"
+    app_port: int = 3000
+    healthcheck_path: str = "/"
+    source_mode: SourceMode = "git"
+    hosting_mode: HostingMode = "scale_to_zero"
+    idle_sleep_minutes: int = 15
+    latest_commit_sha: str | None = None
+    latest_commit_message: str | None = None
+    latest_remote_sha: str | None = None
+    latest_remote_commit_msg: str | None = None
+    latest_commit_branch: str | None = None
+    latest_commit_at: str | None = None
     services: list[ProjectServiceResponse] = Field(default_factory=list)
+    latest_deployment: "DeploymentResponse | None" = None
 
 
 class DeleteProjectResponse(BaseModel):
@@ -1298,12 +1814,94 @@ class DeployProjectRequest(BaseModel):
     attach_managed_redis: bool | None = None
     services: list[ProjectServiceInput] | None = Field(default=None, max_length=8)
     commit_message: str | None = Field(default=None, max_length=500)
+    commit_sha: str | None = Field(default=None, max_length=64)
     trigger_type: str | None = Field(default=None, max_length=32)
+    manual_config: ManualDeployConfig | None = None
+    deploy_mode: Literal["manual"] | None = None
+    auto_deploy_on_push: bool | None = None
+    runtime: ManualRuntime | None = None
+    root_directory: str | None = Field(default=None, max_length=255)
+    install_command: str | None = Field(default=None, max_length=1024)
+    build_command: str | None = Field(default=None, max_length=1024)
+    start_command: str | None = Field(default=None, max_length=1024)
+    output_directory: str | None = Field(default=None, max_length=255)
+    dockerfile_path: str | None = Field(default=None, max_length=255)
+    app_port: int | None = Field(default=None, ge=1, le=65535)
+    healthcheck_path: str | None = Field(default=None, max_length=255)
+    env_vars: dict[str, str] | list[ManualEnvVarItem] | None = None
+    source_mode: SourceMode | None = None
+    hosting_mode: HostingMode | None = None
+    idle_sleep_minutes: int | None = Field(default=None, ge=1, le=1440)
 
-    @field_validator("root_dir", "output_dir")
+    @field_validator("deploy_mode", mode="before")
+    @classmethod
+    def _force_manual_deploy_req(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return "manual"
+
+    @model_validator(mode="after")
+    def _apply_manual_config_to_deploy_req(self) -> "DeployProjectRequest":
+        if self.manual_config is not None:
+            mc = self.manual_config
+            self.deploy_mode = "manual"
+            self.runtime = mc.runtime
+            self.root_directory = mc.root_directory
+            self.install_command = mc.install_command
+            self.build_command = mc.build_command
+            self.start_command = mc.start_command
+            self.output_directory = mc.output_directory
+            self.dockerfile_path = mc.dockerfile_path
+            self.app_port = mc.app_port
+            self.healthcheck_path = mc.healthcheck_path
+            self.source_mode = mc.source_mode
+            self.hosting_mode = mc.hosting_mode
+            self.idle_sleep_minutes = mc.idle_sleep_minutes
+            self.scale_to_zero = mc.hosting_mode == "scale_to_zero"
+            self.idle_timeout_seconds = int(mc.idle_sleep_minutes) * 60
+            if not self.branch and mc.branch:
+                self.branch = mc.branch
+            if mc.env_vars:
+                self.env_vars = dict(mc.env_vars)
+            self.auto_deploy_on_push = False
+            self.auto_deploy = False
+        else:
+            if self.hosting_mode is not None:
+                self.scale_to_zero = self.hosting_mode == "scale_to_zero"
+            if self.idle_sleep_minutes is not None:
+                self.idle_timeout_seconds = int(self.idle_sleep_minutes) * 60
+        return self
+
+    @field_validator("root_dir", "output_dir", "root_directory", "output_directory", "dockerfile_path")
     @classmethod
     def _validate_deploy_paths(cls, value: str | None, info: Any) -> str | None:
-        return validate_safe_relpath(value, field_name=str(info.field_name), allow_dot=True)
+        fname = str(info.field_name)
+        if fname in {"output_dir", "output_directory", "dockerfile_path"}:
+            return _clean_optional_relpath(
+                value,
+                field_name=fname,
+                allow_dot=(fname in {"output_dir", "output_directory"}),
+            )
+        return validate_safe_relpath(value, field_name=fname, allow_dot=True)
+
+    @field_validator(
+        "install_cmd",
+        "build_cmd",
+        "start_cmd",
+        "install_command",
+        "build_command",
+        "start_command",
+    )
+    @classmethod
+    def _validate_deploy_cmds(cls, value: str | None, info: Any) -> str | None:
+        return _clean_optional_cmd(value, field_name=str(info.field_name))
+
+    @field_validator("healthcheck_path")
+    @classmethod
+    def _validate_deploy_hc(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_healthcheck_path(value)
 
 
 class DeploymentRollbackRequest(BaseModel):
@@ -1375,6 +1973,14 @@ class DeploymentResponse(BaseModel):
     start_cmd: str | None = None
     output_dir: str | None = None
     release_command: str | None = None
+    deploy_mode: Literal["manual"] = "manual"
+    runtime: ManualRuntime = "node20"
+    dockerfile_path: str | None = "Dockerfile"
+    app_port: int = 3000
+    healthcheck_path: str = "/"
+    source_mode: SourceMode = "git"
+    hosting_mode: HostingMode = "scale_to_zero"
+    idle_sleep_minutes: int = 15
     managed_pg_enabled: bool = False
     managed_redis_enabled: bool = False
     services: list[ProjectServiceResponse] = Field(default_factory=list)
@@ -1398,9 +2004,11 @@ class DeploymentDetailResponse(BaseModel):
 
 class GitHubWebhookResponse(BaseModel):
     ok: bool = True
+    status: str = "ok"
     event: str
     triggered_projects: list[str] = Field(default_factory=list)
     deployment_ids: list[str] = Field(default_factory=list)
+    skipped_projects: list[str] = Field(default_factory=list)
     ignored_reason: str | None = None
 
 
@@ -1422,19 +2030,66 @@ class DeploymentUpdateRequest(BaseModel):
     scale_to_zero: bool | None = None
     idle_timeout_seconds: int | None = Field(default=None, ge=60, le=86400)
     auto_deploy: bool | None = None
+    auto_deploy_on_push: bool | None = None
+    deploy_mode: Literal["manual"] | None = None
+    runtime: ManualRuntime | None = None
     branch: str | None = Field(default=None, max_length=255)
     root_dir: str | None = Field(default=None, max_length=255)
+    root_directory: str | None = Field(default=None, max_length=255)
     framework_preset: str | None = Field(default=None, max_length=64)
     install_cmd: str | None = Field(default=None, max_length=1024)
+    install_command: str | None = Field(default=None, max_length=1024)
     build_cmd: str | None = Field(default=None, max_length=1024)
+    build_command: str | None = Field(default=None, max_length=1024)
     start_cmd: str | None = Field(default=None, max_length=1024)
+    start_command: str | None = Field(default=None, max_length=1024)
     output_dir: str | None = Field(default=None, max_length=255)
+    output_directory: str | None = Field(default=None, max_length=255)
+    dockerfile_path: str | None = Field(default=None, max_length=255)
+    app_port: int | None = Field(default=None, ge=1, le=65535)
+    healthcheck_path: str | None = Field(default=None, max_length=255)
+    source_mode: SourceMode | None = None
+    hosting_mode: HostingMode | None = None
+    idle_sleep_minutes: int | None = Field(default=None, ge=1, le=1440)
     release_command: str | None = Field(default=None, max_length=1024)
 
-    @field_validator("root_dir", "output_dir")
+    @field_validator("deploy_mode", mode="before")
+    @classmethod
+    def _force_manual_dep_update(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return "manual"
+
+    @field_validator("root_dir", "output_dir", "root_directory", "output_directory", "dockerfile_path")
     @classmethod
     def _safe_paths(cls, value: str | None, info: Any) -> str | None:
-        return validate_safe_relpath(value, field_name=str(info.field_name), allow_dot=True)
+        fname = str(info.field_name)
+        if fname in {"output_dir", "output_directory", "dockerfile_path"}:
+            return _clean_optional_relpath(
+                value,
+                field_name=fname,
+                allow_dot=(fname in {"output_dir", "output_directory"}),
+            )
+        return validate_safe_relpath(value, field_name=fname, allow_dot=True)
+
+    @field_validator(
+        "install_cmd",
+        "build_cmd",
+        "start_cmd",
+        "install_command",
+        "build_command",
+        "start_command",
+    )
+    @classmethod
+    def _safe_cmds(cls, value: str | None, info: Any) -> str | None:
+        return _clean_optional_cmd(value, field_name=str(info.field_name))
+
+    @field_validator("healthcheck_path")
+    @classmethod
+    def _safe_hc(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_healthcheck_path(value)
 
 
 class CustomDomainCreateRequest(BaseModel):
@@ -1649,3 +2304,6 @@ def sanitize_snapshot_for_client(record: SnapshotRecord, *, include_owner: bool 
     if include_owner:
         return record
     return record.model_copy(update={"owner_id": "redacted", "share_token": None})
+
+
+ProjectResponse.model_rebuild()

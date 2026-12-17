@@ -6,8 +6,17 @@ from contextvars import ContextVar, Token
 from typing import Any
 
 from fastmcp import FastMCP
+from pydantic import ValidationError
 
-from app.schemas import DeployProjectRequest, DeploymentRollbackRequest
+from app.schemas import (
+    DeployProjectRequest,
+    DeploymentRollbackRequest,
+    HostingMode,
+    ManualDeployConfig,
+    ManualRuntime,
+    ProjectCreateRequest,
+    SourceMode,
+)
 from app.services.auth_service import AuthPrincipal
 
 mcp = FastMCP("branchbox")
@@ -130,19 +139,158 @@ async def inspect_repo(
 
 
 @mcp.tool
+async def create_project(
+    repo_url: str,
+    runtime: ManualRuntime,
+    branch: str = "main",
+    name: str | None = None,
+    root_directory: str = ".",
+    install_command: str | None = None,
+    build_command: str | None = None,
+    start_command: str | None = None,
+    output_directory: str | None = None,
+    dockerfile_path: str = "Dockerfile",
+    app_port: int = 3000,
+    healthcheck_path: str = "/",
+    env_vars: dict[str, str] | None = None,
+    source_mode: SourceMode = "git",
+    hosting_mode: HostingMode = "scale_to_zero",
+    idle_sleep_minutes: int = 15,
+    deploy_immediately: bool = False,
+) -> dict[str, Any]:
+    """Create a BranchBox project with explicit deterministic ManualDeployConfig (never auto-detects)."""
+    principal = _require_principal()
+    if _project_service is None:
+        raise RuntimeError("Project service is not initialized.")
+
+    try:
+        cfg_payload: dict[str, Any] = {
+            "deploy_mode": "manual",
+            "runtime": runtime,
+            "root_directory": root_directory,
+            "install_command": install_command,
+            "build_command": build_command,
+            "start_command": start_command,
+            "dockerfile_path": dockerfile_path,
+            "app_port": app_port,
+            "healthcheck_path": healthcheck_path,
+            "env_vars": env_vars or {},
+            "branch": branch,
+            "source_mode": source_mode,
+            "hosting_mode": hosting_mode,
+            "idle_sleep_minutes": idle_sleep_minutes,
+            "auto_deploy_on_push": False,
+        }
+        if output_directory is not None or runtime == "static":
+            cfg_payload["output_directory"] = output_directory if output_directory is not None else "dist"
+        manual_cfg = ManualDeployConfig.model_validate(cfg_payload)
+    except ValidationError as exc:
+        raise ValueError(str(exc)) from exc
+
+    create_req = ProjectCreateRequest(
+        repo_url=repo_url,
+        name=name,
+        branch=manual_cfg.branch,
+        auto_start=False,
+        deploy_immediately=False,
+        manual_config=manual_cfg,
+    )
+    proj = await _project_service.create_git_project(
+        principal=principal,
+        payload=create_req,
+    )
+    dep_info: dict[str, Any] | None = None
+    if deploy_immediately and _deploy_service is not None:
+        dep = await _deploy_service.deploy_project(
+            project_id=proj.id,
+            principal=principal,
+            payload=DeployProjectRequest(
+                branch=manual_cfg.branch,
+                async_mode=False,
+                manual_config=manual_cfg,
+            ),
+        )
+        dep_info = {
+            "deployment_id": dep.id,
+            "status": dep.status,
+            "url": dep.url,
+        }
+    return {
+        "project_id": proj.id,
+        "name": proj.name,
+        "deploy_mode": "manual",
+        "runtime": proj.runtime,
+        "branch": proj.default_branch,
+        "deployment": dep_info,
+    }
+
+
+@mcp.tool
 async def deploy_project(
     project_id: str,
     branch: str | None = None,
     async_mode: bool = False,
+    runtime: ManualRuntime | None = None,
+    root_directory: str | None = None,
+    install_command: str | None = None,
+    build_command: str | None = None,
+    start_command: str | None = None,
+    output_directory: str | None = None,
+    dockerfile_path: str | None = None,
+    app_port: int | None = None,
+    healthcheck_path: str | None = None,
+    env_vars: dict[str, str] | None = None,
+    source_mode: SourceMode | None = None,
+    hosting_mode: HostingMode | None = None,
+    idle_sleep_minutes: int | None = None,
 ) -> dict[str, Any]:
-    """Trigger a production deployment for a persistent project."""
+    """Trigger a deterministic manual production deployment for a persistent project."""
     principal = _require_principal()
-    if _deploy_service is None:
-        raise RuntimeError("Deploy service is not initialized.")
+    if _deploy_service is None or _project_service is None:
+        raise RuntimeError("Deploy/Project service is not initialized.")
+
+    proj = await _project_service.get_project(project_id=project_id, principal=principal)
+    eff_runtime: ManualRuntime = runtime or proj.runtime
+    merged_cfg: dict[str, Any] = {
+        "deploy_mode": "manual",
+        "runtime": eff_runtime,
+        "root_directory": root_directory if root_directory is not None else proj.root_directory,
+        "install_command": install_command if install_command is not None else proj.install_command,
+        "build_command": build_command if build_command is not None else proj.build_command,
+        "start_command": start_command if start_command is not None else proj.start_command,
+        "dockerfile_path": dockerfile_path if dockerfile_path is not None else (proj.dockerfile_path or "Dockerfile"),
+        "app_port": app_port if app_port is not None else proj.app_port,
+        "healthcheck_path": healthcheck_path if healthcheck_path is not None else proj.healthcheck_path,
+        "env_vars": env_vars or {},
+        "branch": (branch.strip() if isinstance(branch, str) and branch.strip() else proj.default_branch) or "main",
+        "source_mode": source_mode or getattr(proj, "source_mode", "git") or "git",
+        "hosting_mode": hosting_mode or getattr(proj, "hosting_mode", "scale_to_zero") or "scale_to_zero",
+        "idle_sleep_minutes": idle_sleep_minutes if idle_sleep_minutes is not None else int(getattr(proj, "idle_sleep_minutes", 15) or 15),
+        "auto_deploy_on_push": False,
+    }
+    if output_directory is not None:
+        merged_cfg["output_directory"] = output_directory
+    elif proj.output_directory is not None or eff_runtime == "static":
+        merged_cfg["output_directory"] = proj.output_directory or "dist"
+
+    try:
+        validated_cfg = ManualDeployConfig.model_validate(merged_cfg)
+    except ValidationError as exc:
+        raise ValueError(
+            f"Missing or invalid manual deploy configuration for project '{project_id}': {exc}"
+        ) from exc
+
+    if env_vars:
+        await _project_service.upsert_secrets(
+            project_id=project_id,
+            principal=principal,
+            secrets_map=env_vars,
+        )
 
     req = DeployProjectRequest(
-        branch=branch.strip() if isinstance(branch, str) and branch.strip() else None,
+        branch=validated_cfg.branch,
         async_mode=bool(async_mode),
+        manual_config=validated_cfg,
     )
     dep = await _deploy_service.deploy_project(
         project_id=project_id,

@@ -101,12 +101,10 @@ describe("Phase 4 FolderDropzone & upload workspace UI integration", () => {
       screen.getByText("Skipped .env for safety — add secrets in Overrides")
     ).toBeInTheDocument();
 
-    // Open Overrides and set Fast Preview + custom port before launching
-    fireEvent.click(screen.getByText("Build & Env Overrides"));
-    fireEvent.change(screen.getByLabelText("JS/TS Preview Mode"), {
-      target: { value: "fast" },
-    });
-    fireEvent.change(screen.getAllByPlaceholderText("auto")[0], {
+    // Open Manual Config inside FolderDropzone and set custom port before launching
+    const manualToggles = screen.getAllByText(/Manual Config/i);
+    fireEvent.click(manualToggles[manualToggles.length - 1]);
+    fireEvent.change(screen.getByLabelText(/App Port/i), {
       target: { value: "4321" },
     });
     fireEvent.change(screen.getByLabelText("Local project name"), {
@@ -128,7 +126,8 @@ describe("Phase 4 FolderDropzone & upload workspace UI integration", () => {
     expect(sentForms[0].get("project_name")).toBe("Custom Local App");
     const submittedOverrides = JSON.parse(String(sentForms[0].get("overrides_json")));
     expect(submittedOverrides).toMatchObject({
-      preview_mode: "fast",
+      deploy_mode: "manual",
+      runtime: "node20",
       port: 4321,
     });
   });

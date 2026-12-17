@@ -246,11 +246,13 @@ def test_projects_crud_ownership_quotas_secrets_sleep_wake_and_delete(
         *,
         owner_id: str = "local",
         overrides: Any = None,
+        manual_config: Any = None,
         persistent_project_id: str | None = None,
         workspace_volume_name: str | None = None,
         extra_env_vars: dict[str, str] | None = None,
+        **kwargs: Any,
     ) -> SandboxSession:
-        del token, overrides
+        del token, overrides, manual_config, kwargs
         sid = f"sess-proj-{len(launched_sessions) + 1}"
         now = datetime.now(UTC).isoformat()
         sess = SandboxSession(
@@ -317,6 +319,7 @@ def test_projects_crud_ownership_quotas_secrets_sleep_wake_and_delete(
             "name": "My Demo App",
             "branch": "main",
             "secrets": {"API_SECRET": "super-secret-value-123"},
+            "auto_start": True,
         },
     )
     assert create_resp.status_code == 201

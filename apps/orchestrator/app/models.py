@@ -137,6 +137,108 @@ class Project(Base):
         server_default=false(),
     )
     managed_redis_user: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    deploy_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="manual",
+        server_default="manual",
+    )
+    auto_deploy_on_push: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
+    runtime: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="node20",
+        server_default="node20",
+    )
+    root_directory: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+        default=".",
+        server_default=".",
+    )
+    install_command: Mapped[str | None] = mapped_column(Text, nullable=True)
+    build_command: Mapped[str | None] = mapped_column(Text, nullable=True)
+    start_command: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output_directory: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    dockerfile_path: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        default="Dockerfile",
+        server_default="Dockerfile",
+    )
+    app_port: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=3000,
+        server_default="3000",
+    )
+    healthcheck_path: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+        default="/",
+        server_default="/",
+    )
+    source_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="git",
+        server_default="git",
+    )
+    hosting_mode: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="scale_to_zero",
+        server_default="scale_to_zero",
+    )
+    idle_sleep_minutes: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=15,
+        server_default="15",
+    )
+    latest_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    latest_commit_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    latest_commit_branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    latest_commit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="git",
+        server_default="git",
+    )
+    hosting_mode: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="scale_to_zero",
+        server_default="scale_to_zero",
+    )
+    idle_sleep_minutes: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=15,
+        server_default="15",
+    )
+
+    @property
+    def latest_remote_sha(self) -> str | None:
+        return self.latest_commit_sha
+
+    @latest_remote_sha.setter
+    def latest_remote_sha(self, value: str | None) -> None:
+        self.latest_commit_sha = value
+
+    @property
+    def latest_remote_commit_msg(self) -> str | None:
+        return self.latest_commit_message
+
+    @latest_remote_commit_msg.setter
+    def latest_remote_commit_msg(self, value: str | None) -> None:
+        self.latest_commit_message = value
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     user: Mapped[User] = relationship(back_populates="projects")
@@ -309,6 +411,54 @@ class Deployment(Base):
     start_cmd: Mapped[str | None] = mapped_column(Text, nullable=True)
     output_dir: Mapped[str | None] = mapped_column(String(255), nullable=True)
     release_command: Mapped[str | None] = mapped_column(Text, nullable=True)
+    deploy_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="manual",
+        server_default="manual",
+    )
+    runtime: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="node20",
+        server_default="node20",
+    )
+    dockerfile_path: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        default="Dockerfile",
+        server_default="Dockerfile",
+    )
+    app_port: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=3000,
+        server_default="3000",
+    )
+    healthcheck_path: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+        default="/",
+        server_default="/",
+    )
+    source_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="git",
+        server_default="git",
+    )
+    hosting_mode: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="scale_to_zero",
+        server_default="scale_to_zero",
+    )
+    idle_sleep_minutes: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=15,
+        server_default="15",
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 

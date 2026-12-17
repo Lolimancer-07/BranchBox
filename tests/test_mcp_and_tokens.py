@@ -318,6 +318,7 @@ def test_mcp_streamable_http_auth_user_isolation_and_tools(isolated_app) -> None
             tool_names = {t["name"] for t in tools_payload["result"]["tools"]}
             assert tool_names == {
                 "list_projects",
+                "create_project",
                 "inspect_repo",
                 "deploy_project",
                 "get_deploy_diagnosis",

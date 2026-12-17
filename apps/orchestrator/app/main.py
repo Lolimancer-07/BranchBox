@@ -85,6 +85,8 @@ from app.schemas import (
     IgnoreKeysRequest,
     IgnoreKeysResponse,
     InspectRepoRequest,
+    ManualDeployConfig,
+    manual_config_from_overrides,
     PaginatedLogsResponse,
     PaginatedSnapshotsResponse,
     PrewarmResponse,
@@ -93,6 +95,7 @@ from app.schemas import (
     ProjectResponse,
     ProjectSecretsResponse,
     ProjectSecretsUpsertRequest,
+    ProjectUpdateRequest,
     RateLimitStatus,
     RelaunchSnapshotResponse,
     ReplayRequest,
@@ -1401,6 +1404,7 @@ async def create_session(
             token=token,
             owner_id=principal.user_id,
             overrides=payload.overrides,
+            manual_config=payload.manual_config,
         )
         return sanitize_session_for_client(session, include_internals=principal.is_admin)
     except (GitHubValidationError, SecurityPolicyError, BranchboxConfigError) as exc:
@@ -1409,12 +1413,42 @@ async def create_session(
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
+def _normalize_raw_upload_manual(raw_overrides: dict[str, Any]) -> tuple[SessionOverrides, ManualDeployConfig]:
+    """Normalize upload `overrides_json` (supports both SessionOverrides and ManualDeployConfig keys)."""
+    alias_to_ov: dict[str, str] = {
+        "root_directory": "root_subdir",
+        "install_command": "install_cmd",
+        "build_command": "build_cmd",
+        "start_command": "start_cmd",
+        "output_directory": "output_dir",
+        "app_port": "port",
+        "env_vars": "env_overrides",
+    }
+    ov_input = dict(raw_overrides)
+    for src_key, dst_key in alias_to_ov.items():
+        if src_key in ov_input and dst_key not in ov_input:
+            ov_input[dst_key] = ov_input.pop(src_key)
+    for drop_key in ("branch", "hosting_mode", "idle_sleep_minutes", "auto_deploy_on_push"):
+        ov_input.pop(drop_key, None)
+    overrides = SessionOverrides.model_validate(ov_input)
+    manual_cfg = manual_config_from_overrides(overrides, branch="local", source_mode="workspace")
+    synced_overrides = manual_cfg.to_session_overrides(overrides)
+    return synced_overrides, manual_cfg
+
+
 def _parse_upload_overrides_json(
     raw_overrides_json: str | None,
     active_settings: Any,
-) -> SessionOverrides | None:
+    *,
+    require_manual: bool = False,
+) -> tuple[SessionOverrides | None, ManualDeployConfig | None]:
     if not raw_overrides_json:
-        return None
+        if require_manual:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Manual configuration (overrides_json with runtime and start_command / output_directory) is required.",
+            )
+        return None, None
     if not active_settings.session_overrides_enabled:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -1433,11 +1467,12 @@ def _parse_upload_overrides_json(
             detail="Invalid overrides_json payload: expected a JSON object.",
         )
     try:
-        return SessionOverrides.model_validate(raw_overrides)
-    except ValidationError as exc:
+        return _normalize_raw_upload_manual(raw_overrides)
+    except (ValidationError, ValueError) as exc:
+        msg = exc.errors()[0].get("msg", str(exc)) if isinstance(exc, ValidationError) else str(exc)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Invalid overrides_json configuration: {exc.errors()[0].get('msg', str(exc))}",
+            detail=f"Invalid overrides_json configuration: {msg}",
         ) from exc
 
 
@@ -1506,7 +1541,11 @@ async def create_upload_session(
         active_settings=active_settings,
     )
     try:
-        parsed_overrides = _parse_upload_overrides_json(upload_res.overrides_json, active_settings)
+        parsed_overrides, parsed_manual_cfg = _parse_upload_overrides_json(
+            upload_res.overrides_json,
+            active_settings,
+            require_manual=True,
+        )
         raw_project_name = upload_res.project_name or upload_res.filename
         session = await orchestrator.create_upload_session(
             staged_zip_path=upload_res.zip_path,
@@ -1514,6 +1553,7 @@ async def create_upload_session(
             compressed_size_bytes=upload_res.compressed_bytes,
             owner_id=principal.user_id,
             overrides=parsed_overrides,
+            manual_config=parsed_manual_cfg,
         )
         return sanitize_session_for_client(session, include_internals=principal.is_admin)
     except UploadError as exc:
@@ -1530,6 +1570,7 @@ async def create_project(
     response: Response,
     principal: Annotated[AuthPrincipal, Depends(require_auth)],
     project_service: ProjectService = Depends(get_project_service),
+    deploy_service: DeployService = Depends(get_deploy_service),
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
     github_token_header: Annotated[str | None, Header(alias="GITHUB_TOKEN")] = None,
     x_github_token: Annotated[str | None, Header(alias="X-GitHub-Token")] = None,
@@ -1545,7 +1586,11 @@ async def create_project(
             active_settings=active_settings,
         )
         try:
-            parsed_overrides = _parse_upload_overrides_json(upload_res.overrides_json, active_settings)
+            parsed_overrides, _parsed_manual_cfg = _parse_upload_overrides_json(
+                upload_res.overrides_json,
+                active_settings,
+                require_manual=False,
+            )
             raw_project_name = upload_res.project_name or upload_res.filename
             return await project_service.create_upload_project(
                 principal=principal,
@@ -1583,7 +1628,7 @@ async def create_project(
             detail="Private repository tokens are disabled on this server (PRIVATE_REPOS_ENABLED=false).",
         )
     try:
-        return await project_service.create_git_project(
+        proj_resp = await project_service.create_git_project(
             principal=principal,
             payload=payload,
             override_github_token=provided_token,
@@ -1592,6 +1637,18 @@ async def create_project(
         raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
     except GitHubAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    if payload.deploy_immediately:
+        dep_resp = await deploy_service.deploy_project(
+            project_id=proj_resp.id,
+            principal=principal,
+            payload=DeployProjectRequest(
+                branch=proj_resp.default_branch,
+                async_mode=False,
+            ),
+        )
+        return proj_resp.model_copy(update={"latest_deployment": dep_resp})
+    return proj_resp
 
 
 @app.get("/api/projects", response_model=list[ProjectResponse])
@@ -1614,6 +1671,23 @@ async def get_project(
         principal=principal,
         auto_wake=auto_wake,
     )
+
+
+@app.patch("/api/projects/{project_id}", response_model=ProjectResponse)
+async def update_project(
+    project_id: str,
+    payload: ProjectUpdateRequest,
+    principal: Annotated[AuthPrincipal, Depends(require_auth)],
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectResponse:
+    try:
+        return await project_service.update_project(
+            project_id=project_id,
+            principal=principal,
+            payload=payload,
+        )
+    except GitHubValidationError as exc:
+        raise HTTPException(status_code=getattr(exc, "status_code", 422), detail=str(exc)) from exc
 
 
 @app.delete("/api/projects/{project_id}", response_model=DeleteProjectResponse)
@@ -2299,6 +2373,7 @@ async def retry_session(
         updated = await orchestrator.retry_session(
             session_id,
             overrides=payload.overrides,
+            manual_config=payload.manual_config,
             branches=payload.branches,
         )
     except BranchboxConfigError as exc:

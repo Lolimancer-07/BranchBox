@@ -19,12 +19,14 @@ import { AuthGate } from "../../../components/AuthGate";
 import { BrandLogo } from "../../../components/BrandLogo";
 import { ErrorBoundary } from "../../../components/ErrorBoundary";
 import { MultiBranchLogDrawer } from "../../../components/MultiBranchLogDrawer";
+import ManualDeployConfigForm from "../../../components/ManualDeployConfigForm";
 import {
-  OverridesDraft,
-  OverridesEditor,
-  createEmptyOverridesDraft,
-  serializeOverridesDraft,
-} from "../../../components/OverridesEditor";
+  createEmptyManualDraft,
+  manualDraftToConfig,
+  manualDraftToSessionOverrides,
+  validateManualDeployDraft,
+  type ManualDeployConfigDraft,
+} from "../../../components/ManualDeployPresets";
 import { PreviewToolbar } from "../../../components/PreviewToolbar";
 import { ResizableSplit } from "../../../components/ResizableSplit";
 import { SplitPreviewWorkspace } from "../../../components/SplitPreviewWorkspace";
@@ -228,7 +230,14 @@ function SessionWorkspaceView({
   const [deployModalOpen, setDeployModalOpen] = useState(false);
   const [stopCurrentOnNewRepo, setStopCurrentOnNewRepo] = useState(false);
   const [retryModalOpen, setRetryModalOpen] = useState(false);
-  const [retryDraft, setRetryDraft] = useState<OverridesDraft>(() => createEmptyOverridesDraft());
+  const [retryDraft, setRetryDraft] = useState<ManualDeployConfigDraft>(() =>
+    createEmptyManualDraft({
+      runtime: "node20",
+      install_command: "npm ci || npm install",
+      start_command: "npm run dev || npm start",
+      app_port: 3000,
+    })
+  );
   const [retryValidationError, setRetryValidationError] = useState<string | null>(null);
 
   const [viewport, setViewport] = useState<ViewportMode>("full");
@@ -292,27 +301,55 @@ function SessionWorkspaceView({
   const openRetryWithOverrides = (instance?: BranchInstance) => {
     setRetryError(null);
     setRetryValidationError(null);
+    const saved = session?.manual_config;
+    const savedEnv: Record<string, string> = {};
+    if (saved?.env_vars) {
+      if (Array.isArray(saved.env_vars)) {
+        for (const item of saved.env_vars) {
+          if (item?.key) savedEnv[item.key] = item.value ?? "";
+        }
+      } else {
+        Object.assign(savedEnv, saved.env_vars);
+      }
+    }
     setRetryDraft(
-      createEmptyOverridesDraft({
-        root_subdir:
+      createEmptyManualDraft({
+        runtime: saved?.runtime ?? "node20",
+        branch: saved?.branch ?? instance?.branch_name ?? session?.base_branch ?? "main",
+        source_mode: saved?.source_mode ?? "git",
+        root_directory:
+          saved?.root_directory ??
           session?.override_root_subdir ??
           (instance?.detected_stack?.root_subdir && instance.detected_stack.root_subdir !== "."
             ? instance.detected_stack.root_subdir
-            : undefined),
-        port: instance?.detected_upstream_port ?? instance?.detected_stack?.primary_web_port ?? undefined,
+            : "."),
+        install_command: saved?.install_command ?? "npm ci || npm install",
+        build_command: saved?.build_command ?? "",
+        start_command: saved?.start_command ?? "npm run dev || npm start",
+        output_directory: saved?.output_directory ?? "",
+        dockerfile_path: saved?.dockerfile_path ?? "Dockerfile",
+        app_port:
+          saved?.app_port ??
+          instance?.detected_upstream_port ??
+          instance?.detected_stack?.primary_web_port ??
+          3000,
+        healthcheck_path: saved?.healthcheck_path ?? "/",
+        env_vars: savedEnv,
       })
     );
     setRetryModalOpen(true);
   };
 
   const handleSubmitRetryOverrides = async () => {
-    const serialized = serializeOverridesDraft(retryDraft);
-    if (serialized.error) {
-      setRetryValidationError(serialized.error);
+    const err = validateManualDeployDraft(retryDraft);
+    if (err) {
+      setRetryValidationError(err);
       return;
     }
     setRetryValidationError(null);
-    const ok = await handleRetrySession(serialized.overrides);
+    const cfg = manualDraftToConfig(retryDraft);
+    const overrides = manualDraftToSessionOverrides(retryDraft);
+    const ok = await handleRetrySession(overrides, null, cfg);
     if (ok) {
       setRetryModalOpen(false);
     }
@@ -832,7 +869,19 @@ function SessionWorkspaceView({
                 and re-run <code className="font-mono text-[11px]">{session.owner}/{session.repo_name}</code>.
               </p>
 
-              <OverridesEditor draft={retryDraft} onChange={setRetryDraft} compact />
+              <ManualDeployConfigForm
+                title="Manual Retry Configuration"
+                value={retryDraft}
+                onChange={(next) => {
+                  setRetryDraft(next);
+                  setRetryValidationError(validateManualDeployDraft(next));
+                }}
+                showBranch={false}
+                showSourceMode={false}
+                showEnvVars={true}
+                compact
+                validationError={retryValidationError}
+              />
 
               {(retryValidationError || retryError) && (
                 <div
